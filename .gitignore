@@ -1,0 +1,70 @@
+# Build artifacts
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+build/
+dist/
+*.out
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Firmware
+.pio/
+.platformio/
+*.elf
+*.bin
+*.hex
+
+# Mobile app
+node_modules/
+.gradle/
+.flutter-plugins
+.packages
+*.apk
+*.aab
+*.ipa
+*.app/
+build/
+.dart_tool/
+
+# Secrets & env
+.env
+.env.local
+*.key
+*.pem
+secrets/
+
+# Temporary
+*.tmp
+*.log
+.cache/
+temp/
+
+# OS
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+Desktop.ini
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+venv/
+env/
+
+# Documentation build
+docs/_build/
+site/
