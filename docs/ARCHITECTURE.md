@@ -270,6 +270,12 @@ value event — it goes to a PSRAM ring and only a *handle* is published.
   absent, **zero code paths elsewhere change** (gossip has a transport-registration
   hook; no transport registered = LoRa never referenced).
 - **Core:** 1 + SPI.
+- **⚠ Pin caveat (§3.4):** the Xiao's default SPI is IO8/IO9/IO10, but **IO9/IO10 are
+  flash-connected** — do not assume the default bus is free for the SX1262. The WIO
+  SX1262 is a plug-on module for the Xiao header, so Seeed routes it deliberately;
+  `mod/lora` must take its CS/BUSY/DIO/RESET + SPI pins from **Seeed's official WIO
+  SX1262 wiring guide**, verified against the actual GPIO numbers (board silkscreen
+  labels do not always match ESP32-S3 GPIOs), not from the default-SPI assumption.
 
 ---
 
@@ -369,6 +375,22 @@ automatically on low battery / inactivity:
 - **Stasis is DORMANT's vpet face:** no permadeath — a dormant BEE gains nothing, loses
   nothing, and "breaks out" to PATROL/ACTIVE the moment it scans or is handled. One
   underlying state, two vocabularies (power / game).
+
+### 3.4 Board-specific pin & RF constraints
+Firmware-relevant facts from the Xiao ESP32-S3 hardware reference. These bound what the
+architecture can assume about GPIO and radio reach.
+- **Safe GPIOs for new peripherals** (buttons, LEDs, status pins): IO2, IO4, IO5, IO6,
+  IO7, IO8, IO21. **Avoid** IO3 (JTAG strapping), IO9/IO10 (flash-connected), IO20 (USB
+  D+). Any module wiring a pin must draw from the safe list, and pin definitions must use
+  real ESP32-S3 GPIO numbers, not board silkscreen labels (they differ).
+- **LoRa SPI** overlaps flash pins — see §2.12; take pins from Seeed's WIO SX1262 guide.
+- **Antenna is the RF risk (see §8.6).** The built-in PCB antenna is weak for an
+  RF-heavy tool, the 3D case attenuates further, and pre-Aug-2025 stock has a known
+  antenna defect. The mesh design (home-channel rendezvous, relay depth, "long-range"
+  LoRa hubs) assumes *adequate* reach; on the bare PCB antenna, expect shorter ESP-NOW
+  range than the nominal ~100 m and size `max_relay_depth` accordingly. Relay/LoRa hub
+  units should carry an external U.FL antenna. The U.FL connector is rated ~30 mates and
+  is fragile — solder once, don't hot-swap during dev.
 
 ---
 
@@ -574,6 +596,17 @@ BLE notifications are small (≈ MTU−3 bytes). Big tables use an app-layer fra
    **Cheaper:** **snaplen truncation + prefilter + rate cap** on by default; market it as
    "targeted/filtered capture," not wire-speed tcpdump. A clean truncated capture beats a
    stuttering full one.
+
+6. **Weak PCB antenna vs. an RF-heavy swarm (hardware, §3.4).** The Xiao's onboard
+   antenna is marginal for heavy scanning, the 3D case attenuates it, and pre-Aug-2025
+   stock has a known antenna defect — so the swarm can be range-starved on stage even
+   though the firmware is correct, which reads as "the mesh doesn't work." This one bites
+   at the venue, not in the codebase. **Cheaper:** bench-test RF range on all 50 units
+   before DEFCON (flag old/secondhand stock); fit **U.FL external antennas** on the
+   relay/LoRa hub units that carry the swarm; vent or use RF-transparent filament near
+   the antenna zone and test signal with the case on before finalizing the print; keep
+   `max_relay_depth` and beacon interval tunable so range can be traded for coverage in
+   the field.
 
 *Baked-in deferral:* **OTA** is v1.1 (dual-slot flash cost at 8 MB, §3.2) — USB-C
 flashing covers the 50 units, so it's a safe cut.
