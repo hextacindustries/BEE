@@ -1,275 +1,622 @@
-# PROJECT BEE — System Architecture
+# PROJECT BEE — Firmware & System Architecture
 
-## High-Level View
+*Status: v1.0 (MVP / DEFCON launch). Role: systems architect. Target: Seeed Xiao
+ESP32-S3 + optional WIO SX1262. Supersedes the earlier high-level sketch; see §11 for
+the two decisions this revises in [`PROTOCOL.md`](PROTOCOL.md).*
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│ Mobile App (BLE Queen Bee)                                   │
-│  - Network visualization                                      │
-│  - Swarm aggregation                                          │
-│  - VPet display                                               │
-│  - Control panel                                              │
-└──────────────────┬──────────────────────────────────────────┘
-                   │ BLE (GATT Services)
-                   │
-        ┌──────────┴──────────────────┐
-        │                             │
-    ┌───▼────┐  ESP-NOW Mesh  ┌──────▼──┐
-    │ BEE #1 │◄──────────────►│ BEE #2  │
-    └────────┘                └─────────┘
-        │                         │
-        │     Optional LoRa       │
-        └────────────────────────┘
-```
+This is the actual architecture — component boundaries, interfaces, data flows, and the
+reasoning behind each call. It is written to be built by one person in four weeks.
+Wherever cleanly-abstracted and shippable-fast conflict, it picks shippable and says so.
 
-## Component Architecture
+## 0. The two load-bearing ideas
 
-### Firmware (ESP32 S3)
+Everything below rests on two decisions. Read these first; the rest is detail.
 
-**Core modules:**
+**A. One shared radio, arbitrated by a Radio Manager.** WiFi (2.4 GHz) and BLE share a
+single physical radio. Almost every MVP module wants that radio in a *mutually
+exclusive* mode: promiscuous sniffing (PCAP, CSI, WiFi enum), STA-connected (active
+port scan, CSI off an associated AP), raw TX (deauth), a fixed channel (ESP-NOW mesh),
+or coexistence time-slices (BLE). These cannot all run at once. If modules touch
+`esp_wifi_*` directly they will fight and the core loop will crash. So a **Radio
+Manager** owns radio mode and channel and hands out time. This is not elegance — it is
+the difference between shipping and not. It is the highest-risk component (§8.1).
 
-1. **WiFi Scanner** (`wifi_scanner/`)
-   - Passive scanning (SSID, MAC, RSSI, channel)
-   - Optional active mode (connect to open networks)
-   - Deauth frame injection (proof-of-concept)
-   - Handles channel hopping, packet sniffing
+**B. Modules never call each other — they publish to an Event Bus.** Loose coupling is
+a hard requirement ("each can be ripped out without breaking the core loop"). We get it
+by forbidding direct inter-module calls. A module publishes typed events to a central
+pub/sub bus and subscribes to what it needs. Delete a module and it simply stops
+publishing; no consumer has a compile- or run-time dependency on it. The BLE bridge,
+the gossip engine, and the vpet all consume the same observation stream without knowing
+who produced it.
 
-2. **BLE Scanner** (`ble_scanner/`)
-   - Passive BLE device discovery
-   - Advertisement sniffing
-   - Device fingerprinting (MAC, service UUIDs)
-
-3. **Network Scanner** (`network_scanner/`)
-   - Connect to discovered networks (open or pre-configured)
-   - nmap-like port enumeration
-   - Service detection
-   - Alive host discovery
-
-4. **PCAP Streaming** (`pcap/`)
-   - Capture WiFi/BLE frames
-   - Real-time USB-C streaming to phone
-   - Doesn't buffer locally (8MB flash constraint)
-
-5. **CSI Motion Detection** (`csi/`)
-   - Passive WiFi CSI analysis from nearby APs
-   - Tripwire detection (movement in monitored space)
-   - Real-time alerts to mesh
-   - Toggleable feature
-
-6. **ESP-NOW Mesh** (`mesh/`)
-   - Neighbor discovery
-   - Gossip protocol (novelty-only relay)
-   - Message routing with TTL
-   - Deduplication
-
-7. **Encryption** (`encryption/`)
-   - AES-128-CTR for mesh payloads
-   - Key exchange via QR code pairing
-   - Per-session key management
-
-8. **VPet System** (`vpet/`)
-   - Personality stats (Alertness, Threat Sense, Courage, Resonance)
-   - Mood calculation (based on activity, threat level, swarm proximity)
-   - Stasis/amber mechanics (no permadeath)
-   - Experience gains from network activities
-
-9. **BLE GATT Server** (`ble_server/`)
-   - Advertises services for phone connection
-   - Handles scan data reads
-   - Receives control commands (start scan, set channel)
-   - Streams PCAP data
-   - Syncs vpet state
-   - Sends/receives encrypted messages
-
-10. **Power Management** (`power/`)
-    - Active mode (continuous scanning, ~200mA)
-    - Balanced mode (periodic scanning)
-    - Power-save mode (~20mA, periodic mesh beaconing)
-    - Battery level tracking
-    - Sleep/wake scheduling
-
-11. **Storage** (`storage/`)
-    - LittleFS for local logging
-    - Persistent settings (WiFi creds, pairing keys, vpet state)
-    - Session caching
-
-### Mobile App (BLE Queen Bee)
-
-**Layers:**
-
-1. **BLE Service** (`services/ble_service.dart`)
-   - Connection management
-   - GATT characteristic read/write
-   - Real-time data sync
-
-2. **Data Models** (`models/`)
-   - BEE (connected device, stats, battery)
-   - Network (SSID, MAC, RSSI, security)
-   - Message (encrypted chat)
-   - VPet (personality, mood)
-
-3. **Screens**
-   - Home/dashboard (swarm overview)
-   - Network graph (interactive visualization)
-   - VPet (character + mood display)
-   - Chat (encrypted messaging)
-   - Settings (scan params, power mode, etc.)
-
-4. **Widgets** (`widgets/`)
-   - BEE character renderer
-   - Network card displays
-   - RSSI heatmap
-   - Stats panels
-
-### Optional: LoRa Module
-
-When WIO SX1262 is connected:
-- Extends gossip mesh range (up to 10km vs. 100m ESP-NOW)
-- Acts as relay hub for dense swarms
-- Gracefully disabled if absent (firmware detects on boot)
-
-## Data Flow
-
-### Network Discovery → Gossip
-
-```
-BEE #1 WiFi Scan
-  ├─ Finds SSID "Cafe-Guest", MAC XX:XX:XX
-  ├─ Records RSSI -45dBm, Channel 6
-  ├─ Creates scan message
-  └─ Broadcasts via ESP-NOW
-       │
-BEE #2 (neighbor)
-  ├─ Receives message
-  ├─ Deduplicates (is this new?)
-  ├─ Stores locally
-  ├─ Relays to BEE #3 (TTL--)
-  └─ Updates BLE GATT for phone
-       │
-Phone (connected to BEE #2)
-  ├─ Reads updated scan characteristic
-  ├─ Shows "Cafe-Guest" on network graph
-  └─ Increments Queen mood
-```
-
-### Threat Alert → Swarm Reaction
-
-```
-BEE #1 detects deauth flood
-  ├─ Creates threat message
-  ├─ Broadcasts via ESP-NOW
-  ├─ Updates own vpet (Threat Sense ↑)
-  └─ Decreases Resonance (less social mood)
-       │
-BEE #2 receives alert
-  ├─ Stores threat
-  ├─ Relays to neighbors
-  ├─ Updates own vpet (mood infection from #1)
-  └─ Broadcasts CSI motion alert if triggered
-       │
-Phone (Queen)
-  ├─ Receives threat from both BEEs
-  ├─ Displays alert on map
-  ├─ VPet reacts (alarmed emoji)
-  └─ Updates leaderboard
-```
-
-### Encrypted Message → Cross-Swarm Comms
-
-```
-User #1 phone app
-  ├─ Scans QR code from User #2 BEE
-  ├─ Establishes shared session key
-  ├─ Types message in chat UI
-  └─ Phone encrypts + sends to BEE #1
-       │
-BEE #1 (User #1)
-  ├─ Receives encrypted message
-  ├─ Adds routing header (recipient = User #2 BEE MAC)
-  ├─ Broadcasts via ESP-NOW
-  └─ Relays via neighbors if out of direct range
-       │
-BEE #2 (User #2)
-  ├─ Receives encrypted packet
-  ├─ Checks if it's for me (recipient MAC matches)
-  ├─ Decrypts with shared key
-  └─ Buffers message, notifies phone
-       │
-User #2 phone
-  ├─ Reads message from BEE #2
-  ├─ Decrypts + displays in chat UI
-  └─ User can reply (repeats cycle)
-```
-
-## Modularity & Extension Points
-
-### Adding a New Feature
-
-Example: "WiFi deauthentication detection"
-
-```cpp
-// 1. Create new module
-firmware/src/threat_detection/deauth_detector.h
-
-// 2. Implement detection logic
-void deauth_detector_init();
-void deauth_detector_update();
-// Exports: deauth_threat_t* deauth_get_alerts();
-
-// 3. Register with mesh in src/mesh/gossip.cpp
-#include "threat_detection/deauth_detector.h"
-// In loop: if (deauth_detector_update()) {
-//   broadcast_threat_alert(THREAT_DEAUTH_FLOOD, ...);
-// }
-
-// 4. Update PROTOCOL.md with new threat type (0x02)
-
-// 5. Mobile app reads threat messages and renders UI
-```
-
-No changes needed to:
-- WiFi scanner (independent)
-- VPet system (just receives threat context)
-- BLE server (passes through threat messages)
-
-## Performance & Constraints
-
-**Flash (16MB):** ~12MB available (4MB reserved for boot/OTA)
-- Firmware binary: ~2-3MB
-- LittleFS: ~4MB (log buffering, settings)
-- Headroom: ~5MB (future features)
-
-**PSRAM (8MB):** 
-- Active buffers: ~2MB (mesh queue, scan results, PCAP buffer)
-- Available: ~6MB
-
-**Radio bandwidth:**
-- WiFi + BLE concurrent: No (time-multiplexed by radio)
-- ESP-NOW: ~1Mbps effective (with encryption/retry)
-- LoRa: ~50-250 kbps (depends on spreading factor)
-
-**Power:**
-- Active scanning: ~200mA (WiFi + BLE)
-- Idle with mesh: ~50mA
-- Power-save (beaconing only): ~20mA
-- Sleep: ~10mA
-
-## Error Handling
-
-**Mesh reliability:**
-- No guaranteed delivery (gossip is best-effort)
-- Duplicate handling via message IDs
-- Timeouts + retry for critical commands (not in MVP)
-
-**Phone disconnection:**
-- BEE continues scanning/mesh independently
-- Resync when phone reconnects
-- Local logging for replay
-
-**Encryption key loss:**
-- Fall back to plaintext (user re-pairs via QR)
-- Optionally warn on insecure comms
+Everything else — the module map, the data flows, the budgets — is the consequence of
+these two choices.
 
 ---
 
-See [`PROTOCOL.md`](PROTOCOL.md) for message formats and [`../firmware/README.md`](../firmware/README.md) for build details.
+## 1. Core runtime (the part no module may remove)
+
+The core loop that must never crash is small and boring on purpose: four components
+plus the FreeRTOS scheduler. If every feature module is stripped out, this still boots,
+blinks, beacons on the mesh, and talks to the phone.
+
+### 1.1 Event Bus (`core/bus`)
+- **What:** in-process publish/subscribe over FreeRTOS queues.
+- **Interface:**
+  - `bus_publish(topic, const evt_t* e)` — copies a fixed-size event into subscriber
+    queues. Non-blocking; if a subscriber queue is full it drops (with a counter) and
+    never blocks the publisher.
+  - `bus_subscribe(topic_mask) -> QueueHandle_t` — a queue the module drains on its own task.
+- **Contract:** events are **plain-old-data, fixed max size** (`evt_t`, §2.1). No
+  pointers to caller-owned memory cross the bus except PSRAM-backed, ref-counted **blob
+  handles** used only for bulk payloads (PCAP frames, raw CSI) — never for small records.
+- **Why copy, not zero-copy:** zero-copy needs shared ownership and lifetime rules that
+  eat days of debugging. Copying a ≤64-byte event is free. Shippable beats clever.
+
+### 1.2 Radio Manager (`core/radio`)
+- **What:** sole owner of `esp_wifi_set_mode`, `esp_wifi_set_channel`, promiscuous
+  enable, and raw TX. Runs a **superframe scheduler**: a repeating cycle divided into
+  slices, each slice granting one radio mode to one requester.
+- **Interface (modules request, never command):**
+  - `radio_request(mode, channel, min_dwell_ms, priority) -> lease_id`
+  - `radio_release(lease_id)`
+  - `radio_on_slice(cb)` — fired at the start of each slice the module owns: "you have
+    the radio on channel N for D ms, go."
+  - `radio_current() -> {mode, channel}` — read-only (ESP-NOW TX must match current channel).
+- **Superframe (default 1000 ms, tunable):**
+  ```
+  |<-- MESH -->|<---- SNIFF/SCAN ---->|<-- MESH -->|<---- BLE coexist ---->|
+     home ch        hop or dwell         home ch      (continuous, throttled
+     ESP-NOW        (promisc / STA)       ESP-NOW       during WiFi-TX-heavy
+     TX+RX          one active consumer   TX+RX         slices via backpressure)
+  ```
+  - **Mesh rendezvous windows** pin the radio to the swarm's *home channel* (1/6/11) so
+    all BEEs hear each other's ESP-NOW. Without this, channel-hopping scans silently
+    break the mesh (risk §8.2).
+  - **Sniff/scan slices** belong to whichever WiFi-consuming module is active — **only
+    one at a time**, enforced by the scheduler. CSI/PCAP dwell; WiFi-enum hops.
+  - **BLE** is not a slice; it runs through the ESP32-S3 coexistence layer continuously,
+    but the Radio Manager throttles WiFi TX while a BLE bulk transfer is in flight
+    (backpressure from `ble_bridge`).
+- **Degradation:** if a mode is unavailable (two modules want promiscuous), the
+  lower-priority requester simply isn't granted a slice this cycle. No error; it waits.
+- **Shippable call:** the superframe is **modal and coarse**, not a fine real-time
+  scheduler. Two WiFi sniffing modes never run concurrently — the app picks one active
+  WiFi consumer. We ship documented modal exclusivity, not flaky pretend-concurrency.
+
+### 1.3 Module lifecycle & registry (`core/module`)
+Every feature module implements one vtable, so the core drives them uniformly and
+removal is a one-line registry edit:
+```c
+typedef struct {
+  const char* name;
+  uint32_t    caps;                 // RADIO_WIFI | RADIO_BLE | USES_PSRAM | NEEDS_LORA ...
+  bool  (*init)(void);              // allocate, subscribe; return false to disable cleanly
+  void  (*start)(void);             // begin work (may radio_request)
+  void  (*stop)(void);              // release radio, stop producing; crash-safe, idempotent
+  void  (*tick)(uint32_t now_ms);   // optional periodic hook on Core 1
+  cJSON*(*status)(void);            // optional introspection for BLE/telemetry
+} bee_module_t;
+```
+- **Contract:** `init()` returning `false` (LoRa absent, PSRAM alloc failed) removes the
+  module from the active set with zero effect on others. `stop()` always leaves the
+  radio released. Modules live in a static registry array; deleting a feature = deleting
+  its file and one array entry.
+
+### 1.4 Config & persistence (`core/config`)
+- Wraps NVS (toggles, counters) and LittleFS (larger blobs: vpet state, identity keys,
+  fingerprint cache, log — §3.2).
+- `config_get/set(key)`; changes publish `EVT_CONFIG` so live modules react (toggle
+  deauth test-mode, change home channel, scan intensity).
+
+### 1.5 Task/core layout
+FreeRTOS, pinned deliberately. **Core 0 (PRO_CPU)** hosts the ESP-IDF WiFi/BT stack and
+its interrupts — kept for radio-time-critical work only. **Core 1 (APP_CPU)** runs all
+application logic.
+
+| Task | Core | Prio | Role |
+|---|---|---|---|
+| WiFi/BT stack (IDF) | 0 | high | radio driver, promiscuous RX callbacks (ISR-like) |
+| `radio_mgr` | 0 | high | superframe timing, mode/channel switching |
+| `rx_pump` | 0 | high | drains raw-frame ring → minimal parse → `bus_publish` |
+| `espnow_io` | 0 | med | ESP-NOW TX/RX during mesh windows |
+| `bus_dispatch` | 1 | med | fan-out to subscriber queues |
+| `gossip` | 1 | med | dedup, relay, TTL, mood merge |
+| `vpet` | 1 | low | stat integration, mood, stasis |
+| `ble_bridge` | 1 | med | GATT server, chunking, backpressure |
+| `usb_pcap` | 1 | med | drains capture ring → USB CDC |
+| feature modules | 1 | low–med | scan orchestration, CSI DSP, BLE-scan |
+
+**The hard rule for Core 0:** promiscuous/ESP-NOW RX callbacks run high-priority,
+near-ISR. They must **only copy the frame into a lock-free ring and return**. All
+parsing, dedup, serialization, and math happen on Core 1. Blocking or heavy work in an
+RX callback drops frames and destabilizes the WiFi stack. This is the top firmware
+footgun and the reason for the `rx_pump` indirection.
+
+---
+
+## 2. Module map
+
+Per module: **inputs → outputs**, **interface contract** (how it plugs into bus/radio
+so it's swappable), **core**.
+
+### 2.1 The one canonical record: `bee_observation_t`
+All sensing modules emit the *same* type. This is what lets one pipeline serve BLE,
+gossip, and vpet with no per-module glue.
+```c
+typedef enum { OBS_WIFI_AP, OBS_WIFI_STA, OBS_BLE_DEV, OBS_PORT,
+               OBS_CSI_EVENT, OBS_ANOMALY } obs_kind_t;
+
+typedef struct {                 // <= 48 bytes, fits in evt_t
+  obs_kind_t kind;
+  uint8_t    mac[6];             // AP/STA/BLE addr (or target for PORT)
+  int8_t     rssi;
+  uint8_t    channel;
+  uint32_t   ts_ms;              // local monotonic
+  uint16_t   flags;             // enc type, hidden, is_rogue_suspect, ...
+  union {
+    struct { char ssid[33]; }                 wifi_ap;
+    struct { uint16_t port; uint8_t proto; }  port;
+    struct { uint16_t appearance; }           ble;
+    struct { int16_t doppler_cq; }            csi;   // compact CSI-derived metric
+  };
+} bee_observation_t;
+```
+`evt_t` is a tagged wrapper (topic + `bee_observation_t`, or a small control struct, or
+a PSRAM blob handle). Bulk data (raw PCAP frames, full CSI matrices) never travels as a
+value event — it goes to a PSRAM ring and only a *handle* is published.
+
+### 2.2 WiFi Enumeration (`mod/wifi_enum`)
+- **In:** parsed beacon/probe frames from `rx_pump`; scan-intensity config.
+- **Out:** `EVT_OBSERVATION{OBS_WIFI_AP|OBS_WIFI_STA}`.
+- **Contract:** requests `RADIO_WIFI` promiscuous with **hop** dwell; keeps an AP/STA
+  table in PSRAM (dedup by MAC, update RSSI/last-seen); publishes only *novel or
+  changed* entries (rate-limited). Removing it just stops AP observations.
+- **Core:** parse on `rx_pump` (0); table + publish on 1.
+
+### 2.3 Active Connect + Port/Alive Scan (`mod/netscan`)
+- **In:** target network / open-network auto-connect toggle.
+- **Out:** `EVT_OBSERVATION{OBS_PORT}`, connection-state events.
+- **Contract:** requests `RADIO_WIFI` **STA-connected** (exclusive — cannot co-run with
+  promiscuous sniffers; scheduler enforces). lwIP sockets for TCP-connect scans +
+  ICMP/ARP alive sweeps. Async, bounded concurrency to cap RAM. Auto-connect to open
+  APs is **off by default**, config-gated, consent-logged.
+- **Core:** 1, radio via manager.
+- **Shippable call:** "nmap-like" = TCP-connect + top-N ports + ARP alive sweep. No
+  SYN-stealth or OS fingerprinting in MVP (v1.1).
+
+### 2.4 Deauth TX (`mod/deauth`)
+- **In:** target BSSID/client (from app), **test-mode gate** (hard flag + UX confirm).
+- **Out:** TX status events; `EVT_OBSERVATION{OBS_ANOMALY}` when observing others' deauth.
+- **Contract:** requests a short `RADIO_WIFI` raw-TX slice on a channel. **Refuses to
+  arm unless `deauth.test_mode == true`.** Rate-limited, bounded burst, self-logs every
+  TX. Absent module = feature gone.
+- **Core:** 0 for TX timing (short), orchestration on 1.
+- **Ethics/legal:** ships disabled; explicit enable each session; never auto-targets — a
+  proof-of-concept control, not a weapon, per project intent (Goons monitor the venue).
+
+### 2.5 BLE Scanning (`mod/ble_scan`)
+- **In:** scan enable/interval.
+- **Out:** `EVT_OBSERVATION{OBS_BLE_DEV}` + small ad payload inline.
+- **Contract:** BLE controller in **observer** role. Coexists with WiFi via the
+  coexistence layer but yields to `ble_bridge` — if the phone is transferring, scan
+  interval backs off. Removable with no effect.
+- **Core:** 1.
+- **Note:** `ble_scan` (observer) and `ble_bridge` (GATT peripheral) share one BLE
+  controller; both live behind one BLE subsystem lock that arbitrates scan vs advertise/connect.
+
+### 2.6 PCAP Capture → USB-C (`mod/pcap`)
+- **In:** promiscuous frames (shares the `rx_pump` feed), snaplen + filter config.
+- **Out:** framed PCAP records over **USB CDC-ACM** (not the bus, not flash).
+- **Contract:** requests `RADIO_WIFI` promiscuous **dwell** (exclusive WiFi consumer).
+  Frames land in a PSRAM ring; `usb_pcap` drains to USB. **Applies snaplen truncation +
+  prefilter** before enqueue to survive throughput limits. If USB absent or ring
+  overflows → drop with counter, never block RX.
+- **Core:** copy on 0, drain on 1.
+- **Shippable call:** truncated/filtered capture, not wire-speed. Full-rate capture over
+  CDC will overflow in a dense room (§8.5); we cap it and say so.
+
+### 2.7 CSI Motion Detection (`mod/csi`)
+- **In:** CSI records from the driver (`esp_wifi_set_csi`), off associated-AP beacons
+  (STA) or overheard beacons (promiscuous), locked to one channel.
+- **Out:** `EVT_OBSERVATION{OBS_CSI_EVENT}` tripwire alerts (compact metric, not raw matrix).
+- **Contract:** requests `RADIO_WIFI` with a **fixed channel + long dwell** — motion
+  needs a stable reference AP; hopping destroys the baseline. Windowed variance/Doppler
+  estimator on Core 1; only threshold-crossing events publish. Raw CSI stays in a PSRAM
+  scratch buffer and never leaves the device.
+- **Core:** 1 (DSP).
+- **Constraint surfaced:** CSI's stable-channel need competes with enum's hopping and
+  PCAP's dwell. The scheduler treats CSI as an exclusive WiFi consumer: run CSI *or*
+  full-band enum, not both (interleaving is v1.1).
+
+### 2.8 Gossip Mesh (`mod/gossip`)
+- **In:** `EVT_OBSERVATION`, `EVT_VPET_MOOD`, `EVT_ANOMALY`; inbound ESP-NOW frames.
+- **Out:** ESP-NOW broadcasts (via `espnow_io`); re-published inbound records as
+  origin-tagged `EVT_OBSERVATION` so local BLE/vpet see swarm data too.
+- **Contract:** owns the gossip packet format (§4), seen-cache (loop avoidance),
+  TTL/relay logic, and the LoRa bridge hook. TX only during mesh windows on the home
+  channel. Novelty-only. Removable — swarm just loses this relay.
+- **Core:** 1 (logic), 0 (`espnow_io`).
+
+### 2.9 Encrypted Messaging / Identity (`mod/crypto`)
+- **In:** QR-paired identity material; plaintext to protect; ciphertext in.
+- **Out:** AEAD-wrapped payloads; decrypted payloads inbound.
+- **Contract:** `crypto_seal(buf)` / `crypto_open(buf)` used by `gossip` before TX /
+  after RX. Holds swarm key + identity keypair (§5). If disabled, gossip falls back to
+  authenticated-plaintext or drops per config — core loop unaffected.
+- **Core:** 1; uses ESP32-S3 hardware AES.
+
+### 2.10 VPet (`mod/vpet`)
+- **In:** the event bus (scans, threats, deauth, gossip proximity, user interaction).
+- **Out:** `EVT_VPET_MOOD` / `EVT_VPET_STATS`.
+- **Contract:** pure consumer/integrator — **never touches the radio**. Maps event types
+  to the 4 stats, computes mood, enforces stasis (§6). Persists to LittleFS. Fully
+  removable; nothing depends on it.
+- **Core:** 1 (low prio).
+
+### 2.11 BLE Bridge / Queen link (`mod/ble_bridge`)
+- **In:** `EVT_OBSERVATION`, vpet, telemetry; phone control writes.
+- **Out:** GATT notifications (chunked scan data, telemetry, vpet); publishes
+  `EVT_CONFIG`/`EVT_COMMAND` from phone writes.
+- **Contract:** GATT peripheral (§7). Chunks/paginates large datasets; raises
+  backpressure to the Radio Manager during bulk transfer. Removable → device runs
+  headless (still meshes and scans).
+- **Core:** 1.
+
+### 2.12 LoRa Relay (`mod/lora`, optional)
+- **In:** hot-detected SX1262 on SPI at boot; gossip records to bridge.
+- **Out:** LoRa frames carrying the *same* gossip TLVs (§4.4); inbound LoRa → gossip.
+- **Contract:** `init()` returns `false` if no SX1262 on the bus → module silently
+  absent, **zero code paths elsewhere change** (gossip has a transport-registration
+  hook; no transport registered = LoRa never referenced).
+- **Core:** 1 + SPI.
+
+---
+
+## 3. Data flow, memory & power
+
+### 3.1 One scan result → three destinations
+A single beacon becomes a phone payload, a gossip packet, and a stat tick. The key
+point: **serialization/compression happens at each boundary, not at the source.** The
+source emits one canonical record; each consumer serializes for its own transport.
+
+```
+  802.11 beacon (air)
+        │  promiscuous RX callback  [Core 0, ISR-like: COPY ONLY]
+        ▼
+  raw-frame ring (internal RAM, DMA)
+        │  rx_pump: minimal parse → bee_observation_t   [Core 0→1]
+        ▼
+  bus_publish(EVT_OBSERVATION)             ← ONE record, no serialization yet
+        │
+        ├───────────────► ble_bridge   [Core 1]
+        │                   • dedup vs phone's last-sent set
+        │                   • pack compact TLV, batch N records
+        │                   • CHUNK to fit BLE MTU, seq-number, notify
+        │                   → (a) BLE payload to phone
+        │
+        ├───────────────► gossip       [Core 1]
+        │                   • (origin,seq) novel? else drop
+        │                   • encode TLV, crypto_seal (AES-128-GCM, swarm key)
+        │                   • fit 250B ESP-NOW frame, set TTL/hop
+        │                   • TX during mesh window on home channel
+        │                   → (b) gossip packet to peers
+        │
+        └───────────────► vpet         [Core 1]
+                            • OBS_WIFI_AP & novel      → Alertness  += f()
+                            • flags.is_rogue_suspect   → Threat Sense += f()
+                            • no serialization; just integrates
+                            → (c) vpet stat update
+```
+- **Compression/pagination** lives entirely in `ble_bridge` (batch + TLV + chunk) and
+  `gossip` (TLV + seal + MTU-fit). Producer and bus stay format-agnostic, so a new
+  consumer or producer needs no changes elsewhere.
+- **Inbound symmetry:** a gossip record from a peer is decoded, re-published as
+  origin-tagged `EVT_OBSERVATION`, and flows to `ble_bridge` and `vpet` exactly like a
+  local one. The phone sees the *whole swarm* through one pipeline — this is what
+  "JUICES" the Queen.
+
+### 3.2 Memory budget
+**Internal SRAM (~320 KB usable) — hot, DMA-capable, scarce.** WiFi/BT stack (~50–80 KB),
+task stacks, DMA raw-frame ring (64–128 KB), lwIP buffers for netscan. Rule: only
+DMA-touching and latency-critical data here. WiFi/SPI DMA generally can't target PSRAM
+directly, so RX buffers are internal and *copied* to PSRAM for staging.
+
+**PSRAM (8 MB) — bulk, bursty, non-DMA.**
+| Consumer | Budget | Notes |
+|---|---|---|
+| PCAP ring | 512 KB–1 MB | streamed out fast; sized to bridge USB stalls |
+| CSI scratch + history | 256 KB | windowed matrices; never persisted |
+| AP/STA/BLE tables | 128–256 KB | dedup maps, LRU-evicted |
+| Gossip seen-cache | 64 KB | (origin,seq) LRU, thousands of entries |
+| BLE tx staging | 64 KB | pending chunk queues |
+| Headroom | remainder | fragmentation slack; never assume all 8 MB usable |
+
+**Flash — verify the part before flashing 50 units.** The hardware line lists 16 MB but
+the dev-constraints line says 8 MB; the base Xiao ESP32-S3 actually ships **8 MB**. This
+layout is written for **16 MB** (matching the stated spec) with an 8 MB fallback noted:
+```
+16 MB layout:                         8 MB fallback:
+  nvs        24K                        nvs        24K
+  phy_init    4K                        phy_init    4K
+  app0      ~2.5M  (OTA slot A)         factory   ~2.5M  (single image, OTA deferred)
+  app1      ~2.5M  (OTA slot B)         littlefs  ~5M
+  littlefs  ~8M
+```
+On **8 MB, OTA is deferred to v1.1** (dual slots need ~2× the app image, too tight
+alongside LittleFS). MVP flashes over USB-C — not a bottleneck per the brief — so the
+flash buys LittleFS instead of a second slot. On 16 MB, dual-slot OTA fits and can ship
+if time allows.
+
+**LittleFS holds only what must survive reboot:** vpet stats/mood/last-active, identity
+keypair + paired-peer public keys, optional AP-fingerprint cache, small rolling event
+log. **Never PCAP** (streamed) and **never raw CSI** (ephemeral).
+
+### 3.3 Power model & how power-save meets active scanning
+Three modes, each a coherent (radio + vpet) posture, chosen by config/app or entered
+automatically on low battery / inactivity:
+
+| Mode | Radio | Draw / life | VPet |
+|---|---|---|---|
+| **ACTIVE** | full superframe, continuous scan/PCAP/CSI | ~200 mA, ~2–4 h | full gains |
+| **PATROL** | short scan bursts + mesh windows, modem-sleep between | ~50 mA, extended | reduced gains |
+| **DORMANT** | radio off except periodic ESP-NOW beacon (heartbeat every N s), light-sleep otherwise | ~20 mA, long | **stasis** |
+
+- Power-save = **light sleep**, not deep sleep: light sleep retains RAM and BLE/mesh
+  state and wakes fast for the next beacon window. Deep sleep would drop BLE and lose
+  swarm presence — reserved for shipping/storage.
+- **Interaction with scanning:** the superframe *is* the power lever. PATROL lengthens
+  the sleep portion of each cycle and shortens scan dwell, but preserves the mesh
+  rendezvous window so the BEE stays a swarm member while mostly asleep. DORMANT keeps
+  only the beacon window.
+- **Stasis is DORMANT's vpet face:** no permadeath — a dormant BEE gains nothing, loses
+  nothing, and "breaks out" to PATROL/ACTIVE the moment it scans or is handled. One
+  underlying state, two vocabularies (power / game).
+
+---
+
+## 4. Gossip protocol spec
+
+Transport-agnostic records inside a **250-byte ESP-NOW payload**. LoRa carries the
+identical records over a different frame; the core protocol never changes. Message-type
+codes match [`PROTOCOL.md`](PROTOCOL.md) (`0x01` scan, `0x02` threat, `0x03` vpet,
+`0x04` message).
+
+### 4.1 Frame layout (ESP-NOW, ≤250 B)
+```
+ offset  size  field
+ 0       1     magic   0xBE
+ 1       1     version (4b) | flags (4b: encrypted, has_lora_origin, batched, ...)
+ 2       1     msg_type          (0x01 scan | 0x02 threat | 0x03 vpet | 0x04 message)
+ 3       2     origin_id         (16-bit short id assigned at pairing; maps to MAC)
+ 5       2     seq               (per-origin monotonic; wraps — seen-cache handles it)
+ 7       1     ttl               (max relay hops remaining)
+ 8       1     hop_count         (hops so far; diagnostics / relay-depth guard)
+ 9       ...   payload           TLV records, packed
+ ...     12    nonce             (if encrypted)
+ ...     16    AEAD tag          (if encrypted)
+```
+Header 9 B; AES-128-GCM overhead 28 B (nonce+tag) → **~213 B** for TLV payload. Room for
+several observations per frame; batching amortizes header + crypto cost.
+
+### 4.2 Payload TLVs
+Each record: `type(1) len(1) value(len)`, mirroring `obs_kind_t` plus MOOD/STAT/THREAT.
+A compact AP record ≈ 6 (MAC) + 1 (rssi) + 1 (ch) + up to 32 (ssid, often omitted for
+already-shared APs) ≈ 8–40 B → 5–20 records/frame. `gossip` prefers MAC-only deltas for
+known APs (novelty = only the new thing).
+
+### 4.3 Loop avoidance & relay
+- **Seen-cache:** LRU set keyed on `(origin_id, seq)`. On RX: present → **drop, don't
+  relay** (this is both loop avoidance *and* novelty filtering); absent → insert, process
+  locally, consider relaying.
+- **Relay/TTL:** if `ttl > 0` and `hop_count < config.max_relay_depth`, decrement `ttl`,
+  increment `hop_count`, rebroadcast in the *next* mesh window with **random jitter** to
+  avoid the collision storm of everyone relaying at once. `max_relay_depth` is
+  configurable (default 3) to bound swarm-wide chatter.
+- **Timestamps:** records carry origin's local `ts_ms`; receivers store relative age, not
+  absolute time (no global clock). Ordering/novelty use `seq`, not wall-clock. (This
+  supersedes the "clock sync" section of `PROTOCOL.md`; phone-set time is display-only.)
+
+### 4.4 LoRa extension (no core-protocol change)
+A LoRa node registers as a second **transport** in the gossip engine. On a novel record
+it emits both an ESP-NOW frame and a LoRa frame carrying the *same TLV payload* (LoRa's
+larger MTU aggregates more records + a `has_lora_origin` flag). Inbound LoRa records
+enter the *same* seen-cache keyed on `(origin,seq)`, so ESP-NOW and LoRa copies dedup
+against each other automatically. LoRa nodes become long-range relay hubs bridging
+ESP-NOW islands; a swarm with zero LoRa modules behaves identically minus the range. The
+engine only knows "transports" — it never special-cases LoRa.
+
+---
+
+## 5. Encrypted messaging spec
+
+**Threat model for MVP:** keep swarm traffic confidential + **authenticated** among
+paired BEEs, resist casual sniffing/injection at DEFCON. *Not* a nation-state-grade
+routed private-messaging system — that's v1.1.
+
+### 5.1 Identity & pairing (QR, out-of-band)
+- Each BEE holds a long-term **X25519** keypair (identity). The public key (+ short_id)
+  is the QR code. Pairing = the phone scans the QR (BEE↔BEE via the phone as courier) and
+  provisions public keys. Physical proximity is the authentication (you photographed the
+  actual badge) — Reticulum-style self-authenticating identities.
+- **Swarm key:** for MVP the whole swarm shares one symmetric **swarm key** derived
+  (HKDF) from a pairing secret distributed at hand-out. Gossip is sealed under the swarm
+  key so any member can read/verify swarm traffic. Pragmatic: broadcast gossip to N peers
+  with per-pair keys is an N² key-management nightmare in four weeks.
+
+### 5.2 Encryption scheme — revises `PROTOCOL.md`
+- **AEAD: AES-128-GCM** (upgrade from the AES-128-CTR named in `PROTOCOL.md`). CTR is
+  **unauthenticated** — anyone can flip bits or inject frames into the mesh, which is
+  unacceptable in a hostile RF room. GCM adds authentication/tamper-detection at
+  negligible cost because the **ESP32-S3 has a hardware AES accelerator** driving the GCM
+  core. Same 128-bit key family already chosen; 12-byte nonce (counter + origin salt,
+  never reused per key), 16-byte tag, ~28 B overhead fits the 250-B budget.
+- **Key agreement (pairwise, for v1.1 directed messages):** X25519 ECDH → HKDF-SHA256 →
+  per-peer transport key. X25519/HKDF run in software (mbedTLS/monocypher) but only at
+  pairing, so no hot-path cost; SHA is hardware-accelerated.
+- **Why not ChaCha20-Poly1305:** correct choice *without* AES hardware; here the S3's AES
+  engine makes AES-GCM faster and lower-power. ChaCha20-Poly1305 is the documented
+  fallback for board variants lacking the accelerator.
+- **Why not full Reticulum:** we borrow its identity/self-authentication model, not its
+  transport/routing stack — weeks of work, unnecessary for broadcast gossip. Out of scope.
+
+### 5.3 Ships vs deferred
+- **MVP:** swarm-key AES-128-GCM sealed gossip + QR identity provisioning + replay
+  resistance via `(origin,seq)` + nonce discipline.
+- **v1.1:** pairwise X25519 sessions for private directed messages (`0x04`), key rotation,
+  forward secrecy. Deferred because pairwise routed messaging is the biggest crypto
+  time-sink and isn't needed for the launch demo. The `0x04` recipient-routed message in
+  `PROTOCOL.md` is v1.1; MVP messaging is swarm-broadcast only.
+
+---
+
+## 6. VPet ↔ gossip integration (no competing protocol)
+
+Rule: **mood and stats are just more gossip record types, carried by the same engine.**
+There is no second network.
+
+- **Stat gains are local.** `vpet` subscribes to the existing bus. Local scans, threat
+  detections, deauth actions, gossip-proximity (receiving peer records = swarm nearby),
+  and user interaction each map to one of the 4 stats (Alertness / Threat Sense / Courage
+  / Resonance). Earning stats generates **no** network traffic — it's a side effect of
+  events already flowing.
+- **Mood propagates as a `0x03` vpet TLV.** Periodically and on significant change `vpet`
+  publishes `EVT_VPET_MOOD`; `gossip` treats it exactly like an observation — dedup by
+  `(origin,seq)`, TTL, relay, seal. Nothing vpet-specific touches the wire beyond a type
+  byte.
+- **Mood contagion = a merge on receive.** When a peer's mood record arrives, `vpet`
+  nudges its own mood toward the neighbor's by a **Resonance-weighted** factor (higher
+  Resonance = more influence spread *and* more susceptibility). A bounded exponential
+  moving average — moods converge across the swarm without oscillating and without any
+  dedicated sync protocol. Resonance thereby literally *is* "swarm influence," closing the
+  loop between stat and mechanic.
+- **Stasis in the mesh:** a DORMANT BEE still emits heartbeat/mood beacons (so the swarm
+  and the Queen know it exists) but its stats don't move. It reads as "encased in amber"
+  on the app and resumes on activity — same state, no special protocol.
+
+---
+
+## 7. BLE app interface contract (Flutter Queen)
+
+GATT peripheral. MTU negotiated up front (target 247–517) to shrink chunk counts. Custom
+128-bit UUIDs (base `BEE0xxxx-…`); standard chars where they exist.
+
+### 7.1 Services & characteristics
+**Control Service** (`BEE0-0001`)
+- `Command` (write w/resp) — `{op, args}`: start/stop scan, set mode
+  (ACTIVE/PATROL/DORMANT), channel hop/lock, scan intensity, arm deauth test-mode,
+  trigger pairing. Publishes `EVT_COMMAND`.
+- `Config` (read/write) — toggles, home channel, thresholds.
+- `Status` (notify) — mode, active modules, current channel, health/error flags.
+
+**Scan Data Service** (`BEE0-0002`) — bulk path
+- `ScanStream` (notify) — chunked record frames (§7.2).
+- `ScanControl` (write) — pagination/backpressure: `{request_page, ack_upto_seq,
+  reset_cursor, filter}`. The phone drives the pace.
+
+**Telemetry Service** (`BEE0-0003`)
+- `Battery` (notify) — standard Battery Level `0x2A19`.
+- `Metrics` (notify) — RSSI summary, uptime, swarm-peer count, frame-drop counters.
+
+**VPet Service** (`BEE0-0004`)
+- `Stats` (read/notify) — 4 stats + mood + stasis flag.
+- `Interact` (write) — user interaction events feeding stat gains.
+
+*(Messaging maps onto Control/ScanStream in MVP; a dedicated Messaging service is v1.1
+alongside pairwise crypto.)*
+
+### 7.2 Chunking large scan datasets
+BLE notifications are small (≈ MTU−3 bytes). Big tables use an app-layer frame:
+```
+ byte 0    flags        (FIRST | LAST | MORE)
+ byte 1    chunk_seq
+ byte 2-3  total_chunks (0xFFFF = streaming/unknown)
+ byte 4-5  payload_crc16
+ byte 6..  TLV records  (same TLV vocabulary as gossip — one serializer reused)
+```
+- **Batching:** `ble_bridge` accumulates novel records and ships MTU-sized chunks; the
+  phone reassembles by `chunk_seq` until `LAST`.
+- **Backpressure:** the phone `ack`s via `ScanControl`; the bridge holds further chunks
+  until acked (bounded PSRAM staging). Prevents notification overrun and signals the
+  Radio Manager to throttle WiFi TX during transfer (§1.2).
+- **Reuse:** the TLV format is *identical* to gossip's — one serializer serves both phone
+  and mesh. Fewer code paths for a solo dev.
+- **L2CAP CoC** (connection-oriented bulk channel) would be faster for large dumps but is
+  **v1.1** — notification-chunking is simpler and enough for MVP volumes.
+
+---
+
+## 8. Risk list — what bites in week 3–4, and the cheaper way out
+
+1. **Radio Manager / superframe (highest risk).** A real time-sliced scheduler keeping
+   sniffing, mesh, and BLE all happy is the hardest thing here and most likely to eat
+   week 3. **Cheaper:** ship **modal, not concurrent** — one active WiFi consumer chosen
+   by the app, fixed coarse mesh windows. You lose "scan + CSI simultaneously"; you gain a
+   thing that works. Build modal first; add concurrency only if time remains.
+
+2. **ESP-NOW channel vs channel-hopping scans.** ESP-NOW needs all peers on one channel;
+   enum wants to hop; CSI wants to lock. Get it wrong and the mesh silently dies whenever
+   scanning runs — a brutal week-4 "why is the swarm empty" bug. **Cheaper:** a fixed
+   **home channel** for the mesh; scanning hops only inside its slice and always returns
+   home for the rendezvous window. If that slips, restrict the demo to "mesh OR
+   deep-scan," toggled.
+
+3. **BLE + WiFi coexistence under load.** Heavy WiFi TX (deauth bursts, PCAP promiscuous)
+   starves the shared radio and drops the phone's BLE link mid-transfer — very visible on
+   stage. **Cheaper:** the backpressure flag (§1.2/§7.2) throttling WiFi TX during BLE
+   bulk transfer, plus transferring scan data in bursts *between* scan windows. Prioritize
+   the Queen link over raw scan throughput.
+
+4. **Crypto scope creep.** Pairwise sessions + swarm key + Reticulum routing + rotation is
+   a swamp, and subtle crypto bugs surface exactly when you're out of time. **Cheaper:**
+   MVP ships **one swarm key, AES-128-GCM, QR-provisioned** (§5.3). Defer all
+   pairwise/routed private messaging to v1.1. Don't invent routing.
+
+5. **PCAP throughput over USB-C.** Full-rate promiscuous capture in DEFCON's RF soup
+   overruns the CDC pipe and the PSRAM ring, dropping frames or hanging the drain task.
+   **Cheaper:** **snaplen truncation + prefilter + rate cap** on by default; market it as
+   "targeted/filtered capture," not wire-speed tcpdump. A clean truncated capture beats a
+   stuttering full one.
+
+*Baked-in deferral:* **OTA** is v1.1 on the 8 MB fallback (dual-slot flash cost, §3.2) —
+USB-C flashing covers the 50 units, so it's a safe cut.
+
+---
+
+## 9. Explicitly deferred to v1.1 (and why)
+- SYN-stealth / OS-fingerprint scanning — raw-socket complexity; connect-scan ships.
+- Pairwise encrypted directed messaging (`0x04` routed), key rotation, forward secrecy — crypto time-sink.
+- L2CAP CoC bulk BLE channel — notification-chunking suffices for MVP volumes.
+- OTA-over-BLE — flash budget on 8 MB; USB-C flashing covers launch.
+- Concurrent multi-consumer WiFi (CSI + enum together) — needs the full scheduler.
+- DNS sniffing, rogue-AP heuristics, geolocation, raid boss, leaderboard — post-launch per
+  the roadmap; each attaches as a new module + new TLV type with **no core changes**,
+  which is the whole point of the bus/gossip design.
+
+## 10. Build order (solo, 4 weeks)
+Front-loads the risky shared plumbing; features land incrementally on top.
+1. Core: bus, module registry, config, **Radio Manager (modal version)**.
+2. `wifi_enum` + `ble_bridge` end-to-end — prove the pipeline (air → phone).
+3. `gossip` + `espnow_io` + swarm-key crypto — prove the swarm.
+4. `vpet` (pure consumer — cheap, high demo value).
+5. `csi`, `pcap`, `deauth`, `netscan` as independent modules (any that slip are cut
+   without breaking 1–4).
+6. `lora` last (optional by construction).
+
+Everything after step 2 is additive and removable, so a slipped module trims scope
+instead of sinking the launch. That property — not any single feature — is what this
+architecture optimizes for.
+
+## 11. What this document revises in `PROTOCOL.md`
+- **Encryption:** AES-128-**CTR** → AES-128-**GCM** (adds authentication; §5.2).
+- **Clock sync:** global time-sync demoted to display-only; ordering/dedup use per-origin
+  `seq`, not wall-clock (§4.3).
+- **Header:** adds explicit `magic`, `version`, `hop_count`, and AEAD nonce/tag framing
+  (§4.1) while keeping the `0x01–0x04` type codes.
+
+Update `PROTOCOL.md` to match before firmware freeze.
+
+---
+
+*See [`PROTOCOL.md`](PROTOCOL.md) for message-type bodies and
+[`FUNCTIONAL_REQUIREMENTS.md`](FUNCTIONAL_REQUIREMENTS.md) for the feature contract.*
