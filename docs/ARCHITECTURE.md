@@ -90,7 +90,7 @@ removal is a one-line registry edit:
 ```c
 typedef struct {
   const char* name;
-  uint32_t    caps;                 // RADIO_WIFI | RADIO_BLE | USES_PSRAM | NEEDS_LORA ...
+  uint32_t    caps;                 // RADIO_WIFI | RADIO_BLE | USES_PSRAM | USES_USB | NEEDS_LORA ...
   bool  (*init)(void);              // allocate, subscribe; return false to disable cleanly
   void  (*start)(void);             // begin work (may radio_request)
   void  (*stop)(void);              // release radio, stop producing; crash-safe, idempotent
@@ -124,7 +124,8 @@ application logic.
 | `gossip` | 1 | med | dedup, relay, TTL, mood merge |
 | `vpet` | 1 | low | stat integration, mood, stasis |
 | `ble_bridge` | 1 | med | GATT server, chunking, backpressure |
-| `usb_pcap` | 1 | med | drains capture ring → USB CDC |
+| `usb_pcap` | 1 | med | drains capture ring → USB CDC (CDC mode only) |
+| `badusb` | 1 | med | DuckyScript parse → USB HID reports (HID mode only) |
 | feature modules | 1 | low–med | scan orchestration, CSI DSP, BLE-scan |
 
 **The hard rule for Core 0:** promiscuous/ESP-NOW RX callbacks run high-priority,
@@ -215,6 +216,9 @@ value event — it goes to a PSRAM ring and only a *handle* is published.
 - **Core:** copy on 0, drain on 1.
 - **Shippable call:** truncated/filtered capture, not wire-speed. Full-rate capture over
   CDC will overflow in a dense room (§8.5); we cap it and say so.
+- **USB is modal:** holds the port in **CDC-ACM** only and yields to `badusb` HID mode
+  (§2.13) when the app selects it — mutually-exclusive USB consumers, mirroring the
+  radio's modal exclusivity.
 
 ### 2.7 CSI Motion Detection (`mod/csi`)
 - **In:** CSI records from the driver (`esp_wifi_set_csi`), off associated-AP beacons
@@ -276,6 +280,36 @@ value event — it goes to a PSRAM ring and only a *handle* is published.
   `mod/lora` must take its CS/BUSY/DIO/RESET + SPI pins from **Seeed's official WIO
   SX1262 wiring guide**, verified against the actual GPIO numbers (board silkscreen
   labels do not always match ESP32-S3 GPIOs), not from the default-SPI assumption.
+
+### 2.13 BadUSB / HID Injection (`mod/badusb`, optional)
+- **In:** DuckyScript payloads in LittleFS (`/ducky/*.txt`, loaded at flash time or
+  pushed over BLE); an **arm gate** (hard flag + UX confirm, like `deauth`) and a
+  run/stop command from the app.
+- **Out:** USB HID keyboard/mouse reports to the host the BEE is plugged into; run
+  status/progress events on the bus.
+- **Contract:** claims **USB in HID mode** — mutually exclusive with `pcap`'s CDC-ACM
+  (§2.6). Parses DuckyScript (`STRING`, `DELAY`, `GUI/CTRL/ALT/SHIFT` combos, `REM`, raw
+  keycodes) on Core 1 and emits HID reports via TinyUSB. Payloads live in LittleFS, never
+  the PSRAM/PCAP ring. `caps = USES_USB`; no radio, no bus producers beyond status — fully
+  removable, nothing else references USB HID.
+- **Core:** 1.
+- **USB is a modal resource — mirror the radio (§0).** CDC-ACM (PCAP + serial console)
+  and HID (BadUSB) are two mutually-exclusive *roles* of the one USB-C port; charging is
+  electrical and works in either. The role is a boot-honored NVS flag (`usb.mode =
+  cdc|hid`), default **cdc**. Switching re-enumerates the device; **MVP switches via the
+  flag + a controlled re-enumeration** (a quick reboot into the target role is the robust
+  path) because runtime composite CDC↔HID swapping under TinyUSB is fiddly and eats
+  debugging days. Payload finishes → revert to `cdc`. Seamless no-reboot switching is
+  v1.1 (§9). This preserves a clean "one active USB consumer" rule, the exact analogue of
+  the radio's "one active WiFi consumer."
+- **Fire it from your pocket.** Radio/BLE is independent of the USB role, so the Queen
+  phone can arm and trigger a payload over BLE *while the BEE is plugged into the target*
+  — same `EVT_COMMAND` plumbing as every other control, no new mechanism.
+- **Ethics/legal:** ships **disabled**, requires explicit per-session arm, runs only
+  user-loaded scripts against a machine you own or have consent to test. Keystroke
+  injection into arbitrary venue machines is exactly what the Goons shut down — a
+  proof-of-concept control like `deauth` (§2.4), never auto-fire. Self-logs every run. An
+  optional physical-button trigger, if fitted, must use a safe GPIO from §3.4.
 
 ---
 
@@ -342,7 +376,7 @@ directly, so RX buffers are internal and *copied* to PSRAM for staging.
 was wrong and has been corrected in `CLAUDE.md`). Single-image layout — there is no room
 for dual OTA slots alongside a useful LittleFS:
 ```
-  nvs        24K   | toggles, counters, home channel
+  nvs        24K   | toggles, counters, home channel, usb.mode
   phy_init    4K
   factory   ~2.5M  | single app image
   littlefs  ~5M    | vpet state, identity+peer keys, fingerprint cache, rolling log
@@ -352,8 +386,9 @@ image, which does not fit at 8 MB alongside LittleFS. MVP flashes over USB-C (no
 bottleneck per the brief), so the flash buys LittleFS instead of a second slot.
 
 **LittleFS holds only what must survive reboot:** vpet stats/mood/last-active, identity
-keypair + paired-peer public keys, optional AP-fingerprint cache, small rolling event
-log. **Never PCAP** (streamed) and **never raw CSI** (ephemeral).
+keypair + paired-peer public keys, optional AP-fingerprint cache, DuckyScript payloads
+(`/ducky/*.txt`), small rolling event log. **Never PCAP** (streamed) and **never raw
+CSI** (ephemeral).
 
 ### 3.3 Power model & how power-save meets active scanning
 Three modes, each a coherent (radio + vpet) posture, chosen by config/app or entered
@@ -524,7 +559,8 @@ GATT peripheral. MTU negotiated up front (target 247–517) to shrink chunk coun
 **Control Service** (`BEE0-0001`)
 - `Command` (write w/resp) — `{op, args}`: start/stop scan, set mode
   (ACTIVE/PATROL/DORMANT), channel hop/lock, scan intensity, arm deauth test-mode,
-  trigger pairing. Publishes `EVT_COMMAND`.
+  select USB mode (cdc/hid), arm + run/stop BadUSB payload, trigger pairing. Publishes
+  `EVT_COMMAND`.
 - `Config` (read/write) — toggles, home channel, thresholds.
 - `Status` (notify) — mode, active modules, current channel, health/error flags.
 
@@ -619,6 +655,9 @@ flashing covers the 50 units, so it's a safe cut.
 - L2CAP CoC bulk BLE channel — notification-chunking suffices for MVP volumes.
 - OTA-over-BLE — flash budget on 8 MB; USB-C flashing covers launch.
 - Concurrent multi-consumer WiFi (CSI + enum together) — needs the full scheduler.
+- Seamless runtime USB mode switch (CDC↔HID composite, no re-enumeration/reboot) — fiddly
+  under TinyUSB; MVP switches via the `usb.mode` NVS flag + re-enumeration (§2.13). The
+  BadUSB module itself ships in v1.0 (optional).
 - DNS sniffing, rogue-AP heuristics, geolocation, raid boss, leaderboard — post-launch per
   the roadmap; each attaches as a new module + new TLV type with **no core changes**,
   which is the whole point of the bus/gossip design.
@@ -629,8 +668,8 @@ Front-loads the risky shared plumbing; features land incrementally on top.
 2. `wifi_enum` + `ble_bridge` end-to-end — prove the pipeline (air → phone).
 3. `gossip` + `espnow_io` + swarm-key crypto — prove the swarm.
 4. `vpet` (pure consumer — cheap, high demo value).
-5. `csi`, `pcap`, `deauth`, `netscan` as independent modules (any that slip are cut
-   without breaking 1–4).
+5. `csi`, `pcap`, `deauth`, `netscan`, `badusb` as independent modules (any that slip are
+   cut without breaking 1–4).
 6. `lora` last (optional by construction).
 
 Everything after step 2 is additive and removable, so a slipped module trims scope

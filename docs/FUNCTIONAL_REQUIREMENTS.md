@@ -155,7 +155,7 @@ Solo dev, 4-week sprint to DEFCON. Ship what's ready; iterate post-launch.
 - **Priority:** LAUNCH
 
 ### F3.5: Lightweight Encryption — Mesh (MUST HAVE)
-- **Description:** AES-128-CTR for gossip payloads; pre-shared keys
+- **Description:** AES-128-GCM (authenticated) for gossip payloads; pre-shared swarm key
 - **Complexity:** Medium
 - **Effort:** ~4 days
 - **Subsystem:** `firmware/src/encryption/`
@@ -208,7 +208,16 @@ Solo dev, 4-week sprint to DEFCON. Ship what's ready; iterate post-launch.
 - **Test:** Send deauth flood, BEE detects and gossips alert
 - **Priority:** POST-LAUNCH (v1.1)
 
-**Phase 3 Checkpoint:** Full security toolkit, encrypted mesh. ~24 days total (~53 days cumulative).
+### F3.11: BadUSB / HID Injection (OPTIONAL v1.0)
+- **Description:** DuckyScript keystroke injection via native USB HID (keyboard emulation); no external chip
+- **Complexity:** Low-Medium
+- **Effort:** ~2-3 days
+- **Subsystem:** `firmware/src/badusb/`
+- **Dependencies:** F1.5 (BLE trigger), core USB-mode arbitration (CDC↔HID)
+- **Test:** Plug into test machine, run a harmless STRING payload, verify keystrokes; confirm USB reverts to CDC mode for PCAP afterward
+- **Priority:** OPTIONAL v1.0 (independent, cuttable; ships disabled + per-session arm gate like deauth; not on the critical path)
+
+**Phase 3 Checkpoint:** Full security toolkit, encrypted mesh. ~24 days total (~53 days cumulative). *(F3.11 BadUSB is +2-3 days, optional, not counted in the critical-path total.)*
 
 ---
 

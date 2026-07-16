@@ -27,6 +27,9 @@ Must ship day one:
 9. **VPet system** — 4 stats max (Alertness, Threat Sense, Courage, Resonance), **no permadeath** (stasis/amber mechanics: dormant BEEs gain no experience but never fail)
 10. **Mobile app (BLE)** — Queen Bee aggregator, real-time scan display, network graph viz, RSSI heatmaps, swarm status, control panel (start/stop scans, channel hopping, intensity), battery indicator, vpet interaction
 
+## Optional v1.0 (ship if ready; not launch-blocking)
+- **BadUSB / HID injection** — DuckyScript keystroke injection via the Xiao's native USB-OTG (no external ATmega, unlike Marauder 7). USB is a modal resource: CDC-ACM (PCAP) ↔ HID (BadUSB) are mutually exclusive, selected by an `usb.mode` NVS flag. Ships disabled with a per-session arm gate (same ethics model as deauth); DuckyScript payloads stored in LittleFS; can be armed/triggered over BLE from the phone while plugged into a target. See ARCHITECTURE.md §2.13.
+
 ## Post-Launch Features (v1.1+)
 Progressively add during dev; ship what's ready by DEFCON:
 - DNS sniffing (on connected networks)
