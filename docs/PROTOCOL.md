@@ -1,8 +1,13 @@
 # PROJECT BEE — Protocol Specification
 
+*[`ARCHITECTURE.md`](ARCHITECTURE.md) is authoritative for the on-wire frame layout
+(§4.1), encryption (§5), routing/dedup (§4.3), and BLE GATT services (§7). This document
+details the **message-type body layouts** (0x01–0x04) that ride inside that frame; where
+the two differ, ARCHITECTURE.md wins.*
+
 ## Overview
 
-**Gossip protocol** for ESP-NOW mesh communication. BEEs share network intelligence, threat alerts, and vpet information with neighbors. Encrypted end-to-end; only recipient can decrypt messages.
+**Gossip protocol** for ESP-NOW mesh communication. BEEs share network intelligence, threat alerts, and vpet information with neighbors. For MVP, gossip is sealed under a single shared **swarm key** (AES-128-GCM), so any swarm member can read and verify it; per-recipient directed encryption is a v1.1 feature (see `0x04` below and ARCHITECTURE.md §5).
 
 ## Message Format
 
@@ -56,7 +61,8 @@ Body:
   - Activity (1 byte) — last scan time offset (minutes)
 ```
 
-### 0x04 — Encrypted Message
+### 0x04 — Encrypted Message (v1.1 — not in MVP)
+*Directed chat needs pairwise X25519 sessions (ARCHITECTURE.md §5.3); MVP messaging is swarm-broadcast only. Reserved body layout:*
 ```
 Type: Person-to-person chat
 Body:
@@ -83,17 +89,17 @@ sketched above (it adds magic/version/hop-count and the nonce+tag framing).
 
 1. **Local broadcast:** BEE sends to all neighbors (ESP-NOW range ~100m)
 2. **Relay:** If TTL > 0, neighbors decrement TTL and rebroadcast
-3. **Deduplication:** Track (Sender ID, Message ID) for 5 minutes; drop duplicates
+3. **Deduplication:** LRU seen-cache keyed on `(origin_id, seq)`; a seen record is dropped and not relayed (ARCHITECTURE.md §4.3)
 4. **Novelty:** Only relay if payload is new to this BEE
 
 ## Phone Integration (BLE)
 
-**GATT Services TBD:**
-- Scan data service (phone reads recent discoveries)
-- Control service (phone sends commands: start scan, set channel, etc.)
-- PCAP service (real-time packet streaming)
-- VPet service (vpet state/personality)
-- Messaging service (send/receive encrypted messages)
+GATT services are defined authoritatively in ARCHITECTURE.md §7. Summary:
+- **Control** — commands: scan start/stop, power mode, channel, USB mode, arm deauth/BadUSB, trigger pairing
+- **Scan Data** — chunked/paginated scan records
+- **Telemetry** — battery level, metrics (uptime, peer count, drop counters)
+- **VPet** — stats, mood, user interaction
+- *(PCAP streams over USB-C CDC, not BLE; directed messaging is v1.1)*
 
 ## Backpressure & Flow Control
 
@@ -102,12 +108,11 @@ If BEE is overwhelmed:
 2. Local buffering (up to N messages in LittleFS)
 3. Resume when queue drops below threshold
 
-## Clock Synchronization
+## Ordering (supersedes clock synchronization)
 
-BEEs sync time via:
-1. Phone app (BLE sets time on connect)
-2. Beacon analysis (extract timestamp from AP beacons)
-3. Fallback: local timer (less accurate but works offline)
+There is **no global clock**. Ordering and deduplication use a per-origin monotonic
+`seq` counter, not wall-clock time (ARCHITECTURE.md §4.3). Phone-set time is
+**display-only** — it labels events for the user and never drives protocol decisions.
 
 ## Future Extensions
 

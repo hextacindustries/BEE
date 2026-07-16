@@ -164,12 +164,12 @@ Solo dev, 4-week sprint to DEFCON. Ship what's ready; iterate post-launch.
 - **Priority:** LAUNCH
 
 ### F3.6: QR Code Pairing (MUST HAVE)
-- **Description:** Phone app displays QR (contains session key); BEE scans to establish friendship
-- **Complexity:** Medium-High
-- **Effort:** ~5 days (QR generation + camera)
-- **Subsystem:** `firmware/src/ble_server/` + `mobile-app/` (camera)
+- **Description:** Each BEE's identity (X25519 public key + short_id) renders as a QR on the phone it's linked to; the *other* person's phone camera scans it and provisions the peer key to their BEE over BLE. Phone is the courier — the standard Xiao has no camera or screen (Sense features are out of scope for v1.0).
+- **Complexity:** Medium
+- **Effort:** ~4 days (in-app QR gen + camera scan, BLE key provisioning)
+- **Subsystem:** `mobile-app/` (QR display + camera scan) + `firmware/src/crypto/` (peer key store, provisioned via BLE)
 - **Dependencies:** F1.5, F3.5
-- **Test:** Phone shows QR, BEE camera scans, friends can message
+- **Test:** Phone A shows its BEE's QR, Phone B scans it, both BEEs store the peer key; sealed gossip verifies between the paired BEEs
 - **Priority:** LAUNCH
 
 ### F3.7: Encrypted Messaging (MUST HAVE)
