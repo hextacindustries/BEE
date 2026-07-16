@@ -68,3 +68,4 @@ env/
 # Documentation build
 docs/_build/
 site/
+.claude/
