@@ -69,9 +69,15 @@ Body:
 
 **Key exchange:** QR code pairing (user scans QR from phone app). Pre-shared session key for mesh.
 
-**Algorithm:** AES-128-CTR (lightweight, hardware accelerated on ESP32)
+**Algorithm:** AES-128-**GCM** — authenticated encryption, hardware-accelerated AES on
+the ESP32-S3. GCM is used over plain CTR so mesh frames are **tamper-evident**: an
+attacker in RF range cannot inject or bit-flip gossip without the auth tag failing.
+Overhead is a 12-byte nonce (per-origin salt + counter, never reused under a key) plus a
+16-byte auth tag (~28 B), which fits inside the 250-byte ESP-NOW MTU.
 
-**Implementation TBD** — See `firmware/src/encryption/`
+See [`ARCHITECTURE.md`](ARCHITECTURE.md) §5 for key exchange (X25519 QR pairing → swarm
+key) and §4.1 for the authoritative frame layout, which **supersedes** the 8-byte header
+sketched above (it adds magic/version/hop-count and the nonce+tag framing).
 
 ## Routing
 

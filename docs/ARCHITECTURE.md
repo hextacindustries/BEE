@@ -332,21 +332,18 @@ directly, so RX buffers are internal and *copied* to PSRAM for staging.
 | BLE tx staging | 64 KB | pending chunk queues |
 | Headroom | remainder | fragmentation slack; never assume all 8 MB usable |
 
-**Flash — verify the part before flashing 50 units.** The hardware line lists 16 MB but
-the dev-constraints line says 8 MB; the base Xiao ESP32-S3 actually ships **8 MB**. This
-layout is written for **16 MB** (matching the stated spec) with an 8 MB fallback noted:
+**Flash — 8 MB, confirmed.** The Xiao ESP32-S3 ships **8 MB** (the "16 MB" hardware line
+was wrong and has been corrected in `CLAUDE.md`). Single-image layout — there is no room
+for dual OTA slots alongside a useful LittleFS:
 ```
-16 MB layout:                         8 MB fallback:
-  nvs        24K                        nvs        24K
-  phy_init    4K                        phy_init    4K
-  app0      ~2.5M  (OTA slot A)         factory   ~2.5M  (single image, OTA deferred)
-  app1      ~2.5M  (OTA slot B)         littlefs  ~5M
-  littlefs  ~8M
+  nvs        24K   | toggles, counters, home channel
+  phy_init    4K
+  factory   ~2.5M  | single app image
+  littlefs  ~5M    | vpet state, identity+peer keys, fingerprint cache, rolling log
 ```
-On **8 MB, OTA is deferred to v1.1** (dual slots need ~2× the app image, too tight
-alongside LittleFS). MVP flashes over USB-C — not a bottleneck per the brief — so the
-flash buys LittleFS instead of a second slot. On 16 MB, dual-slot OTA fits and can ship
-if time allows.
+**OTA-over-BLE is therefore v1.1** — a firm cut, not a maybe: dual slots need ~2× the app
+image, which does not fit at 8 MB alongside LittleFS. MVP flashes over USB-C (not a
+bottleneck per the brief), so the flash buys LittleFS instead of a second slot.
 
 **LittleFS holds only what must survive reboot:** vpet stats/mood/last-active, identity
 keypair + paired-peer public keys, optional AP-fingerprint cache, small rolling event
@@ -578,8 +575,8 @@ BLE notifications are small (≈ MTU−3 bytes). Big tables use an app-layer fra
    "targeted/filtered capture," not wire-speed tcpdump. A clean truncated capture beats a
    stuttering full one.
 
-*Baked-in deferral:* **OTA** is v1.1 on the 8 MB fallback (dual-slot flash cost, §3.2) —
-USB-C flashing covers the 50 units, so it's a safe cut.
+*Baked-in deferral:* **OTA** is v1.1 (dual-slot flash cost at 8 MB, §3.2) — USB-C
+flashing covers the 50 units, so it's a safe cut.
 
 ---
 
@@ -609,12 +606,13 @@ architecture optimizes for.
 
 ## 11. What this document revises in `PROTOCOL.md`
 - **Encryption:** AES-128-**CTR** → AES-128-**GCM** (adds authentication; §5.2).
+  ✅ *Applied to `PROTOCOL.md`.*
 - **Clock sync:** global time-sync demoted to display-only; ordering/dedup use per-origin
-  `seq`, not wall-clock (§4.3).
+  `seq`, not wall-clock (§4.3). *`PROTOCOL.md` frame header pointer updated; body wording
+  still to reconcile before firmware freeze.*
 - **Header:** adds explicit `magic`, `version`, `hop_count`, and AEAD nonce/tag framing
-  (§4.1) while keeping the `0x01–0x04` type codes.
-
-Update `PROTOCOL.md` to match before firmware freeze.
+  (§4.1) while keeping the `0x01–0x04` type codes. `PROTOCOL.md` now points here as the
+  authoritative frame layout.
 
 ---
 

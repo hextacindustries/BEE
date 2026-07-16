@@ -4,7 +4,7 @@
 A modular, open-source security/recon tool disguised as a gamified "bee waifu" vpet that runs on Seeed Studio Xiao ESP32 S3. Multiple BEEs form a cooperative swarm via ESP-NOW mesh, sharing threat intel and network discoveries through a gossip protocol. Mobile app connects via BLE and acts as the "Queen Bee" aggregator. Optional LoRa module extends range. Launch product at DEFCON 2026 (4 weeks out), selling/distributing grassroots to create a live swarm proof-of-concept.
 
 ## Hardware
-- **Primary:** Seeed Studio Xiao ESP32 S3 (8MB PSRAM, 16MB Flash, dual-core, USB-C charging via onboard battery pads)
+- **Primary:** Seeed Studio Xiao ESP32 S3 (8MB PSRAM, 8MB Flash, dual-core, USB-C charging via onboard battery pads)
 - **Optional:** WIO SX1262 LoRa module (pops on, no soldering required; graceful degradation if absent)
 - **Power:** LiPo battery soldered to Xiao pads; few hours continuous scan, longer in power-save mode
 - **Form Factor:** 3D-printed hexagonal case, keychain/lanyard badge style (~50 units for DEFCON)
