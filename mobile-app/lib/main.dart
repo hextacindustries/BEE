@@ -1,5 +1,13 @@
 // PROJECT BEE — Queen Bee controller. Entry point + home dashboard (v1 scaffold).
 // One BleService instance drives everything; the UI is ListenableBuilder over it.
+//
+// The private widgets below read the mutable global `bee` directly, so they must
+// NOT be const: a const child is canonicalized to a single instance and the parent
+// ListenableBuilder's rebuild would short-circuit on identical(old,new), freezing
+// the subtree. We deliberately forgo const here and silence the const-preference
+// lints for this file. (A later refactor could pass state down as params or give
+// each card its own ListenableBuilder, restoring const.)
+// ignore_for_file: prefer_const_constructors_in_immutables, prefer_const_constructors
 import 'package:flutter/material.dart';
 
 import 'services/ble_service.dart';
@@ -54,7 +62,11 @@ class HomeScreen extends StatelessWidget {
                 ),
             ],
           ),
-          body: connected ? const _Dashboard() : const _ScanList(),
+          // NOT const: these read the mutable global `bee`. A const child is
+          // canonicalized to one instance, so ListenableBuilder would see
+          // identical(old,new) and skip rebuilding it — freezing the body at its
+          // first render while the app bar (built inline) keeps updating.
+          body: connected ? _Dashboard() : _ScanList(),
           floatingActionButton: connected
               ? FloatingActionButton.extended(
                   onPressed: bee.disconnect,
@@ -78,7 +90,7 @@ class HomeScreen extends StatelessWidget {
 
 // ---- pre-connect: list of discovered BEEs -----------------------------------
 class _ScanList extends StatelessWidget {
-  const _ScanList();
+  _ScanList(); // non-const: reads mutable global `bee`, must rebuild on notify
   @override
   Widget build(BuildContext context) {
     if (bee.found.isEmpty) {
@@ -108,15 +120,16 @@ class _ScanList extends StatelessWidget {
 
 // ---- connected dashboard ----------------------------------------------------
 class _Dashboard extends StatelessWidget {
-  const _Dashboard();
+  _Dashboard(); // non-const: reads mutable global `bee`, must rebuild on notify
   @override
   Widget build(BuildContext context) {
     return ListView(
       padding: const EdgeInsets.all(12),
       children: [
-        const _VpetCard(),
+        // NOT const: they read bee.vpet / bee.metrics and must rebuild on notify.
+        _VpetCard(),
         const SizedBox(height: 8),
-        const _TelemetryCard(),
+        _TelemetryCard(),
         const SizedBox(height: 8),
         const _ControlCard(),
         const SizedBox(height: 8),
@@ -138,7 +151,7 @@ class _Dashboard extends StatelessWidget {
 }
 
 class _VpetCard extends StatelessWidget {
-  const _VpetCard();
+  _VpetCard(); // non-const: reads bee.vpet
   @override
   Widget build(BuildContext context) {
     final v = bee.vpet;
@@ -175,7 +188,7 @@ class _VpetCard extends StatelessWidget {
 }
 
 class _TelemetryCard extends StatelessWidget {
-  const _TelemetryCard();
+  _TelemetryCard(); // non-const: reads bee.metrics / bee.radioStatus
   @override
   Widget build(BuildContext context) {
     final m = bee.metrics;

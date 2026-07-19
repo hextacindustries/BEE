@@ -57,14 +57,17 @@ class BleService extends ChangeNotifier {
     _scanSub?.cancel();
     _scanSub = FlutterBluePlus.scanResults.listen((results) {
       for (final r in results) {
-        final name = r.device.platformName;
-        final advName = r.advertisementData.advName;
-        // Match the firmware's advertised name; also surface anything advertising our
-        // Control service UUID (covers platforms that hide the name pre-connect).
+        // Names can arrive with stray whitespace / null padding, and platformName is
+        // often empty pre-connect — normalize before comparing.
+        final name = r.device.platformName.trim();
+        final advName = r.advertisementData.advName.trim();
+        final want = BeeGatt.advertisedName.toLowerCase();
+        // Also surface anything advertising our Control service UUID (covers platforms
+        // that hide the name pre-connect).
         final advertisesControl = r.advertisementData.serviceUuids
             .any((g) => g.str128.toLowerCase() == BeeGatt.svcControl.toLowerCase());
-        if (name == BeeGatt.advertisedName ||
-            advName == BeeGatt.advertisedName ||
+        if (name.toLowerCase() == want ||
+            advName.toLowerCase() == want ||
             advertisesControl) {
           _found[r.device.remoteId.str] = ScannedBee(r.device, r.rssi);
         }
@@ -234,8 +237,10 @@ class BleService extends ChangeNotifier {
   }
 
   Future<void> petBee() async {
-    // Any write to the interact characteristic counts as a pet.
-    await _vpetInteract?.write([1], withoutResponse: true);
+    // Any write to the interact characteristic counts as a pet. The firmware declares
+    // it WRITE (with response), not WRITE_NR — so withoutResponse must be false, or
+    // flutter_blue_plus throws "WRITE_NO_RESPONSE property is not supported".
+    await _vpetInteract?.write([1], withoutResponse: false);
   }
 
   void _setLink(LinkState s) {
