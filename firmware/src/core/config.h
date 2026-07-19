@@ -13,6 +13,7 @@ typedef enum : uint16_t {
   CFG_SCAN_INTENSITY,     // 0..3
   CFG_DEAUTH_TEST_MODE,   // hard ethics gate; false unless explicitly armed
   CFG_USB_MODE,           // 0=cdc 1=hid
+  CFG_MAX_RELAY_DEPTH,    // gossip relay hop bound (§4.3, default 3)
 } config_key_t;
 
 void config_init(void);

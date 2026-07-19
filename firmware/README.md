@@ -75,8 +75,8 @@ This allows:
 - [ ] BLE scanning
 - [ ] PCAP real-time streaming (USB-C)
 - [ ] CSI motion detection
-- [ ] ESP-NOW gossip mesh
-- [ ] Lightweight encryption
+- [x] ESP-NOW gossip mesh — seen-cache dedup, TTL relay, batched TLV frames (step 3)
+- [x] Lightweight encryption — swarm-key AES-128-GCM sealed gossip (step 3)
 - [ ] VPet system
 
 ### Post-Launch (v1.1+)

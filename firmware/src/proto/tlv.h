@@ -24,3 +24,10 @@ typedef enum : uint8_t {
 // Append one observation as a TLV record at buf (cap = bytes free there). Returns
 // bytes written, or 0 if it would not fit (caller flushes its chunk and retries).
 uint16_t tlv_encode_obs(const bee_observation_t* o, uint8_t* buf, uint16_t cap);
+
+// Decode one TLV record at buf (avail bytes there) — the inverse used by gossip on RX.
+// Returns bytes consumed so the caller can advance its cursor; 0 means truncated/garbage
+// (stop). *produced is true when o was filled with a publishable observation, false for
+// records that don't map to one yet (MOOD/STAT, unknown types) — still consumed, skip.
+uint16_t tlv_decode_obs(const uint8_t* buf, uint16_t avail, bee_observation_t* o,
+                        bool* produced);

@@ -10,10 +10,12 @@ static const char* TAG = "registry";
 // and then list &mod_wifi_enum, &mod_ble_bridge below. Empty is valid: the core
 // boots, holds the radio idle on the home channel, and does nothing else.
 extern const bee_module_t mod_wifi_enum;   // mod/wifi_enum
+extern const bee_module_t mod_gossip;      // mod/gossip
 extern const bee_module_t mod_ble_bridge;  // mod/ble_bridge
 
 static const bee_module_t* const s_modules[] = {
   &mod_wifi_enum,    // producer: AP observations onto the bus
+  &mod_gossip,       // producer+consumer: bus ↔ swarm (ESP-NOW)
   &mod_ble_bridge,   // consumer: bus → phone (Queen link)
 };
 static const uint8_t s_count = sizeof(s_modules) / sizeof(s_modules[0]);

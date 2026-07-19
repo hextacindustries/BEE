@@ -1,6 +1,8 @@
 #include "proto/tlv.h"
 #include <string.h>
 
+static inline uint16_t rd16(const uint8_t* p) { return p[0] | (p[1] << 8); }
+
 static uint16_t put(uint8_t* b, uint16_t cap, uint8_t type, const uint8_t* val, uint8_t len) {
   uint16_t need = 2 + len;
   if (need > cap) return 0;
@@ -53,4 +55,55 @@ uint16_t tlv_encode_obs(const bee_observation_t* o, uint8_t* buf, uint16_t cap) 
       return put(buf, cap, TLV_ANOM, v, n);
   }
   return 0;
+}
+
+uint16_t tlv_decode_obs(const uint8_t* buf, uint16_t avail, bee_observation_t* o,
+                        bool* produced) {
+  *produced = false;
+  if (avail < 2) return 0;
+  uint8_t type = buf[0], len = buf[1];
+  if ((uint16_t)2 + len > avail) return 0;              // truncated → stop the parse
+  const uint8_t* v = buf + 2;
+  memset(o, 0, sizeof(*o));
+  switch (type) {
+    case TLV_AP: {
+      if (len < 10) return 2 + len;                     // malformed-but-framed → skip
+      o->kind = OBS_WIFI_AP;
+      memcpy(o->mac, v, 6);
+      o->rssi = (int8_t)v[6]; o->channel = v[7]; o->flags = v[8];
+      uint8_t sl = v[9]; if (sl > 32) sl = 32;
+      if ((uint16_t)10 + sl > len) return 2 + len;
+      memcpy(o->wifi_ap.ssid, v + 10, sl); o->wifi_ap.ssid[sl] = 0;
+      break;
+    }
+    case TLV_STA:
+      if (len < 8) return 2 + len;
+      o->kind = OBS_WIFI_STA;
+      memcpy(o->mac, v, 6); o->rssi = (int8_t)v[6]; o->channel = v[7];
+      break;
+    case TLV_BLE:
+      if (len < 9) return 2 + len;
+      o->kind = OBS_BLE_DEV;
+      memcpy(o->mac, v, 6); o->rssi = (int8_t)v[6]; o->ble.appearance = rd16(v + 7);
+      break;
+    case TLV_PORT:
+      if (len < 9) return 2 + len;
+      o->kind = OBS_PORT;
+      memcpy(o->mac, v, 6); o->port.port = rd16(v + 6); o->port.proto = v[8];
+      break;
+    case TLV_CSI:
+      if (len < 8) return 2 + len;
+      o->kind = OBS_CSI_EVENT;
+      memcpy(o->mac, v, 6); o->csi.doppler_cq = (int16_t)rd16(v + 6);
+      break;
+    case TLV_ANOM:
+      if (len < 8) return 2 + len;
+      o->kind = OBS_ANOMALY;
+      memcpy(o->mac, v, 6); o->flags = rd16(v + 6);
+      break;
+    default:
+      return 2 + len;                                   // MOOD/STAT/unknown → skip cleanly
+  }
+  *produced = true;
+  return 2 + len;
 }
