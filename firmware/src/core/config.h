@@ -15,7 +15,9 @@ typedef enum : uint16_t {
   CFG_USB_MODE,           // 0=cdc 1=hid
   CFG_MAX_RELAY_DEPTH,    // gossip relay hop bound (§4.3, default 3)
   CFG_VPET_STATS,         // vpet stats packed alert|threat<<8|courage<<16|reson<<24
-  CFG_CSI_ENABLED,        // csi motion tripwire on/off (toggleable, default on)
+  CFG_CSI_ENABLED,        // csi motion tripwire on/off (toggleable, opt-in default off)
+  CFG_PCAP_ENABLED,       // pcap USB capture arm/disarm (exclusive WiFi consumer, default off)
+  CFG_PCAP_CHANNEL,       // channel pcap dwells on while armed (0 = home channel)
 } config_key_t;
 
 void config_init(void);

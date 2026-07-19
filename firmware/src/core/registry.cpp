@@ -11,6 +11,7 @@ static const char* TAG = "registry";
 // boots, holds the radio idle on the home channel, and does nothing else.
 extern const bee_module_t mod_wifi_enum;   // mod/wifi_enum
 extern const bee_module_t mod_csi;         // mod/csi
+extern const bee_module_t mod_pcap;        // mod/pcap
 extern const bee_module_t mod_gossip;      // mod/gossip
 extern const bee_module_t mod_vpet;        // mod/vpet
 extern const bee_module_t mod_ble_bridge;  // mod/ble_bridge
@@ -18,6 +19,7 @@ extern const bee_module_t mod_ble_bridge;  // mod/ble_bridge
 static const bee_module_t* const s_modules[] = {
   &mod_wifi_enum,    // producer: AP observations onto the bus
   &mod_csi,          // producer: CSI motion events onto the bus
+  &mod_pcap,         // producer: promiscuous capture → USB-C (exclusive WiFi consumer when armed)
   &mod_gossip,       // producer+consumer: bus ↔ swarm (ESP-NOW)
   &mod_vpet,         // consumer: bus → mood/stats (personality + contagion)
   &mod_ble_bridge,   // consumer: bus → phone (Queen link)

@@ -29,12 +29,16 @@ static void promisc_cb(void* buf, wifi_promiscuous_pkt_type_t type) {
   if (xQueueSend(s_ring, &f, 0) != pdTRUE) s_dropped++;
 }
 
-void rx_init(void) {
-  if (s_inited) return;
-  s_ring = xQueueCreate(RX_RING_DEPTH, sizeof(rx_frame_t));
+void rx_install_default(void) {
   wifi_promiscuous_filter_t filt = { .filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT };
   esp_wifi_set_promiscuous_filter(&filt);   // data-plane tap; radio owns promisc enable
   esp_wifi_set_promiscuous_rx_cb(&promisc_cb);
+}
+
+void rx_init(void) {
+  if (s_inited) return;
+  s_ring = xQueueCreate(RX_RING_DEPTH, sizeof(rx_frame_t));
+  rx_install_default();
   s_inited = true;
   ESP_LOGI(TAG, "promiscuous pump ready (mgmt filter, ring=%d)", RX_RING_DEPTH);
 }

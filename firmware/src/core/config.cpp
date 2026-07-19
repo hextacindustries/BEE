@@ -18,6 +18,8 @@ static const char* nvs_key(config_key_t k) {
     case CFG_MAX_RELAY_DEPTH:  return "relay_dep";
     case CFG_VPET_STATS:       return "vpet_st";
     case CFG_CSI_ENABLED:      return "csi_en";
+    case CFG_PCAP_ENABLED:     return "pcap_en";
+    case CFG_PCAP_CHANNEL:     return "pcap_ch";
     default:                   return "unknown";
   }
 }

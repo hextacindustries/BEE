@@ -25,3 +25,8 @@ typedef struct {
 void          rx_init(void);    // create ring, register promiscuous cb + mgmt filter (idempotent)
 QueueHandle_t rx_ring(void);    // the single modal consumer drains rx_frame_t here
 uint32_t      rx_dropped(void); // frames dropped because the ring was full
+
+// Restore core/rx's own promiscuous cb + mgmt filter. A foreign exclusive consumer
+// (mod/pcap) that swaps the single global promiscuous_rx_cb for its own wide capture
+// calls this on disarm to hand the mgmt data-plane back to wifi_enum. No-op before rx_init.
+void          rx_install_default(void);
