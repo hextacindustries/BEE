@@ -73,7 +73,7 @@ This allows:
 - [x] Network scanning (nmap-like)
 - [x] Deauth frame injection (PoC)
 - [x] BLE scanning
-- [ ] PCAP real-time streaming (USB-C)
+- [x] PCAP real-time streaming (USB-C) — promiscuous capture → USB-C (step 5)
 - [x] CSI motion detection (step 5)
 - [x] ESP-NOW gossip mesh — seen-cache dedup, TTL relay, batched TLV frames (step 3)
 - [x] Lightweight encryption — swarm-key AES-128-GCM sealed gossip (step 3)
@@ -100,6 +100,75 @@ feature, delete its `mod/<name>/` folder and its one line in
 [`src/core/registry.cpp`](src/core/registry.cpp) — the core still boots. Runtime settings
 (home channel, scan intensity, ethics gates) live in the NVS-backed `core/config` store
 and are set over BLE (Config characteristic) or at boot defaults.
+
+## Command & Control Surface (BLE)
+
+> **The serial port is output-only.** `main.cpp` prints a boot banner, a 5-second
+> heartbeat, and per-module `status()` JSON — it does **not** read commands. All
+> control comes over **BLE**, through the `ble_bridge` GATT server. The Flutter
+> "Queen" app is a GUI whose buttons map to the writes below (this is the whole
+> contract the app drives).
+
+All multi-byte fields are **little-endian**. UUIDs are defined authoritatively in
+[`ble_uuids.h`](src/mod/ble_bridge/ble_uuids.h) (base `…-B33F-4BEE-8EE0-…`).
+
+### Command characteristic — `BEE00101` (write)
+
+Layout `{op: u16, a: i32, b: i32}` (a/b optional; min 2 bytes). `CMD_DEAUTH_FIRE`
+is the one exception — it carries a 16-byte target struct instead of `a`/`b`.
+
+| Op | Value | Extra bytes | Effect | Gate |
+|----|-------|-------------|--------|------|
+| `CMD_VPET_INTERACT` | `0x0010` | — | Pet the bee (stat bump). Same as VPet Interact char. | — |
+| `CMD_DEAUTH_FIRE`   | `0x0020` | `bssid[6] client[6] channel:u8 count:u8` | Send a bounded deauth burst at an explicit target. | `deauth.test_mode` must be on |
+| `CMD_NETSCAN_START` | `0x0030` | — | Connect to a target (auto-resolved: open AP / stored creds) + port scan. | `netscan_en` must be on |
+| `CMD_NETSCAN_STOP`  | `0x0031` | — | Abort an in-progress scan, disconnect, resume mesh. | — |
+| `CMD_BADUSB_RUN`    | `0x0040` | — | Run the loaded DuckyScript payload. | `badusb_arm` + HID build (else dry-run log) |
+| `CMD_BADUSB_STOP`   | `0x0041` | — | Abort an in-progress payload. | — |
+
+### Config characteristic — `BEE00102` (read/write)
+
+Layout `{key: u16, value: i32}` (6 bytes). A write persists to NVS and publishes
+`EVT_CONFIG` so live modules react.
+
+| Key | Value | Meaning / values |
+|-----|-------|------------------|
+| `CFG_HOME_CHANNEL` | 1 | Mesh rendezvous channel (1/6/11) |
+| `CFG_POWER_MODE` | 2 | 0=active 1=patrol 2=dormant |
+| `CFG_SCAN_INTENSITY` | 3 | 0..3 |
+| `CFG_DEAUTH_TEST_MODE` | 4 | 🔒 deauth ethics gate — **rejected over BLE** |
+| `CFG_USB_MODE` | 5 | 🔒 0=cdc 1=hid — **rejected over BLE** |
+| `CFG_MAX_RELAY_DEPTH` | 6 | Gossip hop bound (default 3) |
+| `CFG_VPET_STATS` | 7 | Packed `alert \| threat<<8 \| courage<<16 \| reson<<24` |
+| `CFG_CSI_ENABLED` | 8 | CSI motion tripwire 0/1 (default off) |
+| `CFG_PCAP_ENABLED` | 9 | PCAP USB capture 0/1 (default off) |
+| `CFG_PCAP_CHANNEL` | 10 | Channel pcap dwells on (0 = home channel) |
+| `CFG_NETSCAN_ENABLED` | 11 | netscan connect+scan 0/1 (default off) |
+| `CFG_NETSCAN_OPEN_ONLY` | 12 | 1 = only auto-connect to OPEN APs (default 1, safety rail) |
+| `CFG_BADUSB_ARMED` | 13 | 🔒 BadUSB arm gate — **rejected over BLE** |
+
+🔒 **Weapon/ethics gates cannot be set over BLE.** `CFG_DEAUTH_TEST_MODE`,
+`CFG_USB_MODE`, and `CFG_BADUSB_ARMED` are refused by `ble_bridge` on principle —
+arming requires a physically-present operator (local/USB config). This prevents any
+device in BLE range from arming a PoC without consent. The `RUN`/`FIRE` *orders*
+still ride BLE by design (fire-from-pocket), but only work once locally armed.
+
+### Other writable characteristics
+
+| Characteristic | UUID | Write | Effect |
+|----------------|------|-------|--------|
+| VPet Interact | `BEE00402` | any bytes | Publishes `CMD_VPET_INTERACT` (a tap/pet) |
+| ScanControl | `BEE00202` | pagination/ack | Accepted and ignored in MVP (free-running stream) |
+
+### Notify (BEE → phone)
+
+| Characteristic | UUID | Payload |
+|----------------|------|---------|
+| ScanStream | `BEE00201` | Chunked TLV scan records (`§7.2`: 6-byte header + TLV area) |
+| Status | `BEE00103` | `{mode:u8, channel:u8}` |
+| Metrics | `BEE00302` | `{uptime_s:u32, free_heap:u32, bus_drops:u32}` |
+| Battery | `0x2A19` | Level 0..100 (placeholder until power module) |
+| VPet Stats | `BEE00401` | `{mood, alertness, threat, courage, resonance, stasis}` (6 B) |
 
 ## Power Modes
 
