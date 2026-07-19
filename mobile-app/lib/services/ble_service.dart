@@ -1,0 +1,255 @@
+// BleService — the Queen link. Scans for BEEs, connects, and bridges the GATT contract
+// (protocol/gatt.dart) to app state: it subscribes to ScanStream/VPet/Metrics/Status
+// notifications, decodes them via the protocol layer, and exposes command/config writes.
+//
+// A ChangeNotifier for now (ListenableBuilder in the UI); migrates cleanly to Riverpod
+// when the app grows. All BLE plumbing lives here — screens never touch flutter_blue_plus.
+import 'dart:async';
+import 'package:flutter/foundation.dart';
+import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+
+import '../protocol/gatt.dart';
+import '../protocol/chunk.dart';
+import '../protocol/wire.dart';
+import '../models/observation.dart';
+
+enum LinkState { idle, scanning, connecting, connected, disconnected }
+
+/// A discovered-but-not-yet-connected BEE (or any advertiser we surface while scanning).
+class ScannedBee {
+  final BluetoothDevice device;
+  final int rssi;
+  ScannedBee(this.device, this.rssi);
+  String get id => device.remoteId.str;
+}
+
+class BleService extends ChangeNotifier {
+  LinkState _link = LinkState.idle;
+  LinkState get link => _link;
+
+  final Map<String, ScannedBee> _found = {};
+  List<ScannedBee> get found =>
+      _found.values.toList()..sort((a, b) => b.rssi.compareTo(a.rssi));
+
+  BluetoothDevice? _device;
+  String? get connectedName => _device?.platformName;
+
+  // Live decoded state surfaced to the UI.
+  final Map<String, Observation> _obs = {}; // keyed by "kind:mac"
+  List<Observation> get observations => _obs.values.toList();
+  VpetState? vpet;
+  int? batteryPct;
+  ({int uptimeS, int freeHeap, int busDrops})? metrics;
+  ({int mode, int channel})? radioStatus;
+  int chunkCrcErrors = 0;
+
+  final List<StreamSubscription> _subs = [];
+  StreamSubscription<List<ScanResult>>? _scanSub;
+  StreamSubscription<BluetoothConnectionState>? _connSub;
+
+  // ---- scanning -------------------------------------------------------------
+  Future<void> startScan({Duration timeout = const Duration(seconds: 10)}) async {
+    if (await FlutterBluePlus.isSupported == false) return;
+    // Nudge the adapter on where needed; on iOS this is a no-op.
+    _found.clear();
+    _setLink(LinkState.scanning);
+
+    _scanSub?.cancel();
+    _scanSub = FlutterBluePlus.scanResults.listen((results) {
+      for (final r in results) {
+        final name = r.device.platformName;
+        final advName = r.advertisementData.advName;
+        // Match the firmware's advertised name; also surface anything advertising our
+        // Control service UUID (covers platforms that hide the name pre-connect).
+        final advertisesControl = r.advertisementData.serviceUuids
+            .any((g) => g.str128.toLowerCase() == BeeGatt.svcControl.toLowerCase());
+        if (name == BeeGatt.advertisedName ||
+            advName == BeeGatt.advertisedName ||
+            advertisesControl) {
+          _found[r.device.remoteId.str] = ScannedBee(r.device, r.rssi);
+        }
+      }
+      notifyListeners();
+    });
+
+    await FlutterBluePlus.startScan(timeout: timeout);
+    await FlutterBluePlus.isScanning.where((s) => s == false).first;
+    if (_link == LinkState.scanning) _setLink(LinkState.idle);
+  }
+
+  Future<void> stopScan() async {
+    await FlutterBluePlus.stopScan();
+    if (_link == LinkState.scanning) _setLink(LinkState.idle);
+  }
+
+  // ---- connect / discover ---------------------------------------------------
+  Future<void> connect(BluetoothDevice device) async {
+    await stopScan();
+    _device = device;
+    _setLink(LinkState.connecting);
+
+    _connSub?.cancel();
+    _connSub = device.connectionState.listen((s) {
+      if (s == BluetoothConnectionState.disconnected) {
+        _setLink(LinkState.disconnected);
+      }
+    });
+
+    try {
+      await device.connect(timeout: const Duration(seconds: 12));
+      // Larger MTU = fewer chunks per scan batch (firmware asks for 247).
+      if (defaultTargetPlatform == TargetPlatform.android) {
+        await device.requestMtu(247);
+      }
+      final services = await device.discoverServices();
+      await _wireNotifications(services);
+      _setLink(LinkState.connected);
+    } catch (e) {
+      debugPrint('connect failed: $e');
+      _setLink(LinkState.disconnected);
+    }
+  }
+
+  Future<void> disconnect() async {
+    for (final s in _subs) {
+      s.cancel();
+    }
+    _subs.clear();
+    await _device?.disconnect();
+    _device = null;
+    _setLink(LinkState.idle);
+  }
+
+  BluetoothCharacteristic? _command;
+  BluetoothCharacteristic? _config;
+  BluetoothCharacteristic? _vpetInteract;
+
+  Future<void> _wireNotifications(List<BluetoothService> services) async {
+    for (final svc in services) {
+      for (final c in svc.characteristics) {
+        final u = c.uuid.str128.toLowerCase();
+        if (u == BeeGatt.chrCommand.toLowerCase()) _command = c;
+        if (u == BeeGatt.chrConfig.toLowerCase()) _config = c;
+        if (u == BeeGatt.chrVpetInteract.toLowerCase()) _vpetInteract = c;
+
+        if (u == BeeGatt.chrScanStream.toLowerCase()) {
+          await _subscribe(c, _onScanStream);
+        } else if (u == BeeGatt.chrVpetStats.toLowerCase()) {
+          await _subscribe(c, _onVpetStats);
+        } else if (u == BeeGatt.chrMetrics.toLowerCase()) {
+          await _subscribe(c, _onMetrics);
+        } else if (u == BeeGatt.chrStatus.toLowerCase()) {
+          await _subscribe(c, _onStatus);
+        } else if (u == BeeGatt.chrBattery.toLowerCase()) {
+          await _subscribe(c, _onBattery);
+        }
+      }
+    }
+  }
+
+  Future<void> _subscribe(
+      BluetoothCharacteristic c, void Function(Uint8List) handler) async {
+    await c.setNotifyValue(true);
+    _subs.add(c.onValueReceived.listen((v) => handler(Uint8List.fromList(v))));
+  }
+
+  // ---- notification handlers ------------------------------------------------
+  void _onScanStream(Uint8List frame) {
+    final res = parseChunk(frame);
+    if (res == null) return;
+    if (!res.crcOk) {
+      chunkCrcErrors++;
+      notifyListeners();
+      return;
+    }
+    for (final o in res.batch.observations) {
+      _obs['${o.kind.name}:${o.macString}'] = o;
+    }
+    for (final v in res.batch.vpets) {
+      vpet = v; // peer moods also arrive here; last write wins for the aggregate view
+    }
+    notifyListeners();
+  }
+
+  void _onVpetStats(Uint8List b) {
+    if (b.length < 6) return;
+    final mood = b[0] < VpetMood.values.length ? VpetMood.values[b[0]] : VpetMood.dormant;
+    vpet = VpetState(
+      mood: mood,
+      alertness: b[1],
+      threat: b[2],
+      courage: b[3],
+      resonance: b[4],
+      stasis: b[5] != 0,
+    );
+    notifyListeners();
+  }
+
+  void _onMetrics(Uint8List b) {
+    if (b.length < 12) return;
+    final d = ByteData.sublistView(b);
+    metrics = (
+      uptimeS: d.getUint32(0, Endian.little),
+      freeHeap: d.getUint32(4, Endian.little),
+      busDrops: d.getUint32(8, Endian.little),
+    );
+    notifyListeners();
+  }
+
+  void _onStatus(Uint8List b) {
+    if (b.length < 2) return;
+    radioStatus = (mode: b[0], channel: b[1]);
+    notifyListeners();
+  }
+
+  void _onBattery(Uint8List b) {
+    if (b.isEmpty) return;
+    batteryPct = b[0];
+    notifyListeners();
+  }
+
+  // ---- writes (the app's control surface) -----------------------------------
+  Future<void> sendCommand(BeeCommand cmd, {int? a, int? b}) async {
+    await _command?.write(buildCommand(cmd, a: a, b: b), withoutResponse: false);
+  }
+
+  Future<void> sendDeauthFire({
+    required List<int> bssid,
+    required List<int> client,
+    required int channel,
+    required int count,
+  }) async {
+    await _command?.write(
+      buildDeauthFire(bssid: bssid, client: client, channel: channel, count: count),
+      withoutResponse: false,
+    );
+  }
+
+  /// Write a config key. Rejects the weapon gates locally too — ble_bridge would refuse
+  /// them anyway, so we fail fast and keep the intent (arm on the device) honest.
+  Future<bool> sendConfig(BeeConfigKey key, int value) async {
+    if (key.isGatedOverBle) return false;
+    await _config?.write(buildConfig(key, value), withoutResponse: false);
+    return true;
+  }
+
+  Future<void> petBee() async {
+    // Any write to the interact characteristic counts as a pet.
+    await _vpetInteract?.write([1], withoutResponse: true);
+  }
+
+  void _setLink(LinkState s) {
+    _link = s;
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _scanSub?.cancel();
+    _connSub?.cancel();
+    for (final s in _subs) {
+      s.cancel();
+    }
+    super.dispose();
+  }
+}

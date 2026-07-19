@@ -1,0 +1,45 @@
+// GATT UUID contract — MIRRORS firmware/src/mod/ble_bridge/ble_uuids.h byte-for-byte.
+// That header is AUTHORITATIVE (ARCHITECTURE §7). If a UUID changes there, change it
+// here; protocol-guardian audits that these two stay in agreement.
+//
+// Base: xxxxxxxx-B33F-4BEE-8EE0-000000000000. Battery uses the SIG 16-bit 0x2A19.
+library;
+
+String _bee(String s16) => '$s16-B33F-4BEE-8EE0-000000000000';
+
+class BeeGatt {
+  BeeGatt._();
+
+  // Control Service (§7.1)
+  static final svcControl = _bee('BEE00001');
+  static final chrCommand = _bee('BEE00101'); // write:  {op:u16, a:i32, b:i32}
+  static final chrConfig = _bee('BEE00102'); //  r/w:    {key:u16, value:i32}
+  static final chrStatus = _bee('BEE00103'); //  notify: {mode:u8, channel:u8}
+
+  // Scan Data Service (bulk path, §7.2)
+  static final svcScanData = _bee('BEE00002');
+  static final chrScanStream = _bee('BEE00201'); // notify: chunk frame (§7.2)
+  static final chrScanCtrl = _bee('BEE00202'); //   write:  pagination/backpressure
+
+  // Telemetry Service
+  static final svcTelemetry = _bee('BEE00003');
+  static final chrMetrics = _bee('BEE00302'); // notify: {uptime_s, free_heap, bus_drops} u32×3
+  // Battery Level = SIG 0x2A19, expands to the full 128-bit base SIG UUID.
+  static const chrBattery = '00002a19-0000-1000-8000-00805f9b34fb';
+
+  // VPet Service
+  static final svcVpet = _bee('BEE00004');
+  static final chrVpetStats = _bee('BEE00401'); // notify/read: 6 bytes (mood + 4 stats + stasis)
+  static final chrVpetInteract = _bee('BEE00402'); // write: any bytes = a pet
+
+  // The name the firmware advertises (ble_bridge: NimBLEDevice::init("BEE")).
+  static const advertisedName = 'BEE';
+}
+
+// ScanStream chunk header flags (§7.2 byte 0) — mirrors ble_uuids.h.
+class ChunkFlag {
+  ChunkFlag._();
+  static const first = 0x01;
+  static const last = 0x02;
+  static const more = 0x04; // continuous stream, total unknown
+}

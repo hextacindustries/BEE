@@ -1,0 +1,168 @@
+// Protocol conformance tests — the app-side "bench". These hand-assemble the exact bytes
+// firmware/src/proto/tlv.cpp and ble_bridge.cpp emit and assert the Dart decoders read
+// them back correctly (offsets, endianness, signedness, CRC). No hardware/BLE needed.
+import 'dart:typed_data';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:bee_queen/protocol/tlv.dart';
+import 'package:bee_queen/protocol/chunk.dart';
+import 'package:bee_queen/protocol/wire.dart';
+import 'package:bee_queen/models/observation.dart';
+
+void main() {
+  group('CRC-16/CCITT-FALSE', () {
+    test('matches the standard check value (proves parity with firmware crc16)', () {
+      // The canonical CRC-16/CCITT-FALSE check: ASCII "123456789" => 0x29B1.
+      final data = Uint8List.fromList('123456789'.codeUnits);
+      expect(crc16Ccitt(data), 0x29B1);
+    });
+  });
+
+  group('TLV decode (mirrors tlv.cpp)', () {
+    test('TLV_AP: mac/rssi/channel/flags/ssid', () {
+      // type=0x01 len=13 : mac[6] rssi(i8) ch flags ssid_len ssid("bee")
+      final rec = Uint8List.fromList([
+        0x01, 0x0D, //
+        0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, // mac
+        0xC4, // rssi = -60
+        0x06, // channel 6
+        0x02, // flags = OBSF_ENCRYPTED
+        0x03, 0x62, 0x65, 0x65, // ssid_len=3 "bee"
+      ]);
+      final r = decodeTlv(rec, 0);
+      expect(r.consumed, 15);
+      final o = r.obs!;
+      expect(o.kind, ObsKind.wifiAp);
+      expect(o.macString, 'AA:BB:CC:DD:EE:FF');
+      expect(o.rssi, -60);
+      expect(o.channel, 6);
+      expect(o.isEncrypted, true);
+      expect(o.ssid, 'bee');
+    });
+
+    test('TLV_PORT: little-endian port + proto', () {
+      final rec = Uint8List.fromList([
+        0x04, 0x09, //
+        0xC0, 0xA8, 0x01, 0x01, 0x00, 0x00, // host addr in mac field
+        0x16, 0x00, // port 22 LE
+        0x06, // proto tcp
+      ]);
+      final o = decodeTlv(rec, 0).obs!;
+      expect(o.kind, ObsKind.port);
+      expect(o.port, 22);
+      expect(o.proto, 6);
+    });
+
+    test('TLV_CSI: signed doppler', () {
+      final rec = Uint8List.fromList([
+        0x05, 0x08, //
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, //
+        0x9C, 0xFF, // -100 LE (i16)
+      ]);
+      final o = decodeTlv(rec, 0).obs!;
+      expect(o.kind, ObsKind.csiEvent);
+      expect(o.dopplerCq, -100);
+    });
+
+    test('TLV_MOOD: mood + 4 stats + stasis', () {
+      final rec = Uint8List.fromList([
+        0x10, 0x06, //
+        0x03, 0x32, 0x28, 0x1E, 0x14, 0x00, // ALERT, 50,40,30,20, stasis=0
+      ]);
+      final v = decodeTlv(rec, 0).vpet!;
+      expect(v.mood, VpetMood.alert);
+      expect(v.alertness, 50);
+      expect(v.threat, 40);
+      expect(v.courage, 30);
+      expect(v.resonance, 20);
+      expect(v.stasis, false);
+    });
+
+    test('unknown type is consumed and skipped, not fatal', () {
+      final rec = Uint8List.fromList([0x11, 0x02, 0xAA, 0xBB]); // TLV_STAT reserved
+      final r = decodeTlv(rec, 0);
+      expect(r.consumed, 4);
+      expect(r.obs, isNull);
+      expect(r.vpet, isNull);
+    });
+
+    test('truncated record stops the parse (consumed==0)', () {
+      final rec = Uint8List.fromList([0x01, 0x0D, 0xAA]); // claims 13, has 1
+      expect(decodeTlv(rec, 0).consumed, 0);
+    });
+  });
+
+  group('Chunk framing (mirrors ble_bridge flush_chunk)', () {
+    test('parses a multi-record streaming chunk with valid CRC', () {
+      final area = <int>[
+        // TLV_AP "hi"
+        0x01, 0x0C, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xD0, 0x0B, 0x00,
+        0x02, 0x68, 0x69,
+        // TLV_MOOD
+        0x10, 0x06, 0x01, 0x0A, 0x0B, 0x0C, 0x0D, 0x00,
+      ];
+      final areaBytes = Uint8List.fromList(area);
+      final crc = crc16Ccitt(areaBytes);
+      final frame = Uint8List.fromList([
+        chunkFlagMore, 0x07, // flags=MORE, seq=7
+        0xFF, 0xFF, // total = streaming
+        crc & 0xFF, crc >> 8,
+        ...area,
+      ]);
+      final res = parseChunk(frame)!;
+      expect(res.crcOk, true);
+      expect(res.isStreaming, true);
+      expect(res.seq, 7);
+      expect(res.batch.observations.length, 1);
+      expect(res.batch.observations.first.ssid, 'hi');
+      expect(res.batch.vpets.length, 1);
+      expect(res.batch.vpets.first.mood, VpetMood.calm);
+    });
+
+    test('CRC mismatch yields empty batch, crcOk=false', () {
+      final frame = Uint8List.fromList([
+        0x04, 0x00, 0xFF, 0xFF, 0x00, 0x00, // bogus crc
+        0x01, 0x0C, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xD0, 0x0B, 0x00,
+        0x02, 0x68, 0x69,
+      ]);
+      final res = parseChunk(frame)!;
+      expect(res.crcOk, false);
+      expect(res.batch.observations, isEmpty);
+    });
+  });
+
+  group('Command/config builders (mirrors ble_bridge CmdCb/CfgCb)', () {
+    test('simple command op is little-endian u16', () {
+      final b = buildCommand(BeeCommand.netscanStart);
+      expect(b, [0x30, 0x00]); // 0x0030 LE
+    });
+
+    test('deauthFire is the 16-byte target struct', () {
+      final b = buildDeauthFire(
+        bssid: [0x02, 0x00, 0x00, 0xBE, 0xEE, 0x01],
+        client: [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+        channel: 6,
+        count: 8,
+      );
+      expect(b.length, 16);
+      expect(b.sublist(0, 2), [0x20, 0x00]); // op 0x0020 LE
+      expect(b.sublist(2, 8), [0x02, 0x00, 0x00, 0xBE, 0xEE, 0x01]);
+      expect(b[14], 6);
+      expect(b[15], 8);
+    });
+
+    test('config write is {key:u16, value:i32} LE, 6 bytes', () {
+      final b = buildConfig(BeeConfigKey.homeChannel, 11);
+      expect(b, [0x01, 0x00, 0x0B, 0x00, 0x00, 0x00]);
+    });
+
+    test('gated keys are flagged so the UI never offers them over BLE', () {
+      expect(BeeConfigKey.deauthTestMode.isGatedOverBle, true);
+      expect(BeeConfigKey.usbMode.isGatedOverBle, true);
+      expect(BeeConfigKey.badusbArmed.isGatedOverBle, true);
+      expect(BeeConfigKey.homeChannel.isGatedOverBle, false);
+    });
+  });
+}
+
+// Local alias so the test reads cleanly without importing gatt.dart's ChunkFlag class.
+const int chunkFlagMore = 0x04;

@@ -1,79 +1,67 @@
-# PROJECT BEE — Mobile App
+# PROJECT BEE — Mobile App (`bee_queen`)
 
-Queen Bee controller for the swarm. Connects via BLE to individual BEEs, aggregates swarm data, and displays network visualizations with a gamified vpet UI.
+Queen Bee controller for the swarm. Connects via BLE to individual BEEs, decodes their
+scan stream + telemetry, and drives their control surface — with a gamified vpet UI.
 
 ## Framework
 
-**TBD** — Flutter, React Native, or native (iOS/Android)?
+**Flutter** (Dart 3.12+). BLE via `flutter_blue_plus` (pinned to the BSD-licensed 1.x
+line — 2.x moved `connect()` behind a paid license, which doesn't fit an open-source
+giveaway). State is a `ChangeNotifier` service for now; migrates to Riverpod as screens grow.
 
-## Features
+## Status
 
-- 📱 BLE connection to individual BEEs
-- 👑 Queen Bee aggregation of swarm status
-- 🌐 Network graph visualization (interactive, draggable)
-- 📊 RSSI heatmaps
-- 🔴 Live threat alerts
-- 💬 Encrypted swarm messaging (QR code pairing)
-- 🐝 VPet UI with personality/mood display
-- 🔋 Battery indicator for each connected BEE
-- ⚙️ Scan control (start/stop, channel hopping, intensity)
-- 📈 Leaderboard/stats (post-launch)
+- [x] Protocol layer — byte-for-byte Dart mirror of the firmware wire contract, unit-tested
+- [x] BLE client — scan/connect/discover, notify subscriptions, command/config writes
+- [x] Home dashboard — scan list, live observations, telemetry, vpet card, control buttons
+- [ ] Network graph visualization (interactive)
+- [ ] RSSI heatmap
+- [ ] Encrypted swarm messaging + QR pairing
+- [ ] VPet sprite animation
+- [ ] Multi-BEE swarm aggregation (currently single-link)
 
 ## Build & Run
 
 ```bash
-# TBD based on framework choice
+flutter pub get
+flutter test          # protocol conformance + widget smoke (no device needed)
+flutter run           # on a physical Android/iOS device (BLE needs real hardware)
 ```
+
+> BLE does **not** work on desktop/web/simulators — use a physical phone. Android 12+
+> prompts for Nearby Devices; iOS prompts for Bluetooth on first scan.
 
 ## Project Structure
 
 ```
-mobile-app/
-├── src/
-│   ├── screens/
-│   │   ├── home.dart              # Main dashboard
-│   │   ├── ble_connection.dart    # BLE pairing/connection
-│   │   ├── network_graph.dart     # Network visualization
-│   │   ├── vpet.dart              # VPet display & interaction
-│   │   ├── chat.dart              # Encrypted messaging
-│   │   └── settings.dart          # App configuration
-│   ├── widgets/
-│   │   ├── bee_character.dart     # VPet rendering
-│   │   ├── network_card.dart      # Network display card
-│   │   └── stats_display.dart     # Queen Bee stats
-│   ├── services/
-│   │   ├── ble_service.dart       # BLE communication
-│   │   ├── network_parser.dart    # Parse mesh data
-│   │   └── encryption.dart        # Decrypt messages
-│   └── models/
-│       ├── bee.dart               # BEE data model
-│       ├── network.dart           # Network data model
-│       └── message.dart           # Message model
-├── pubspec.yaml                   # Dependencies (if Flutter)
-└── README.md
+lib/
+├── main.dart               # App entry + home dashboard (v1)
+├── protocol/               # THE WIRE CONTRACT — mirrors firmware byte-for-byte
+│   ├── gatt.dart           #   GATT service/characteristic UUIDs (= ble_uuids.h)
+│   ├── wire.dart           #   command ops + config keys + payload builders (= evt.h/config.h)
+│   ├── tlv.dart            #   TLV record decoder (inverse of proto/tlv.cpp)
+│   └── chunk.dart          #   ScanStream chunk framing + CRC-16/CCITT (= ble_bridge)
+├── models/
+│   └── observation.dart    #   decoded scan record + vpet state (= bee_observation_t/vpet_evt_t)
+└── services/
+    └── ble_service.dart    #   BLE plumbing: scan/connect/notify/write (only file touching fbp)
+test/
+└── protocol_test.dart      # decodes firmware-shaped bytes; asserts offsets/endianness/CRC
 ```
 
 ## BLE Protocol
 
-**GATT Services TBD** — Define:
-- Characteristic for scan data
-- Characteristic for control commands
-- Characteristic for PCAP streaming
-- Characteristic for vpet state
-- Characteristic for battery level
-
-## VPet UI
-
-Queen Bee displays:
-- Aggregate swarm mood
-- Total networks discovered
-- Active threat count
-- Connected BEE count
-- Animated character reaction to events
+The GATT services/characteristics, command op-codes, and config keys are defined
+authoritatively on the **firmware** side and documented in
+[`firmware/README.md` → Command & Control Surface](../firmware/README.md). The Dart
+side under `lib/protocol/` mirrors them; `test/protocol_test.dart` guards that the two
+stay in agreement (any drift is a failing test). When the contract changes, update it via
+the `protocol-guardian` flow so both sides move together.
 
 ## Contributing
 
-See [`CONTRIBUTING.md`](../CONTRIBUTING.md). New features should be modular and not break existing BLE communication.
+See [`CONTRIBUTING.md`](../CONTRIBUTING.md). New features should be modular and must not
+break the protocol layer's agreement with the firmware — keep the tests green.
 
 ---
 

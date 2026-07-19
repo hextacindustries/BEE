@@ -1,0 +1,288 @@
+// PROJECT BEE — Queen Bee controller. Entry point + home dashboard (v1 scaffold).
+// One BleService instance drives everything; the UI is ListenableBuilder over it.
+import 'package:flutter/material.dart';
+
+import 'services/ble_service.dart';
+import 'protocol/wire.dart';
+import 'models/observation.dart';
+
+void main() => runApp(const QueenApp());
+
+final bee = BleService();
+
+const _honey = Color(0xFFFFC107);
+const _ink = Color(0xFF1A1A1A);
+
+class QueenApp extends StatelessWidget {
+  const QueenApp({super.key});
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'BEE Queen',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        useMaterial3: true,
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: _honey,
+          brightness: Brightness.dark,
+        ),
+        scaffoldBackgroundColor: _ink,
+      ),
+      home: const HomeScreen(),
+    );
+  }
+}
+
+class HomeScreen extends StatelessWidget {
+  const HomeScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: bee,
+      builder: (context, _) {
+        final connected = bee.link == LinkState.connected;
+        return Scaffold(
+          appBar: AppBar(
+            title: Text('🐝 Queen  ·  ${bee.link.name}'),
+            backgroundColor: Colors.transparent,
+            actions: [
+              if (bee.batteryPct != null)
+                Padding(
+                  padding: const EdgeInsets.only(right: 12),
+                  child: Center(child: Text('🔋 ${bee.batteryPct}%')),
+                ),
+            ],
+          ),
+          body: connected ? const _Dashboard() : const _ScanList(),
+          floatingActionButton: connected
+              ? FloatingActionButton.extended(
+                  onPressed: bee.disconnect,
+                  label: const Text('Disconnect'),
+                  icon: const Icon(Icons.bluetooth_disabled),
+                )
+              : FloatingActionButton.extended(
+                  backgroundColor: _honey,
+                  foregroundColor: _ink,
+                  onPressed: bee.link == LinkState.scanning
+                      ? bee.stopScan
+                      : () => bee.startScan(),
+                  label: Text(bee.link == LinkState.scanning ? 'Stop' : 'Scan'),
+                  icon: const Icon(Icons.radar),
+                ),
+        );
+      },
+    );
+  }
+}
+
+// ---- pre-connect: list of discovered BEEs -----------------------------------
+class _ScanList extends StatelessWidget {
+  const _ScanList();
+  @override
+  Widget build(BuildContext context) {
+    if (bee.found.isEmpty) {
+      return Center(
+        child: Text(
+          bee.link == LinkState.scanning
+              ? 'Scanning for BEEs…'
+              : 'Tap Scan to find BEEs',
+          style: const TextStyle(color: Colors.white54),
+        ),
+      );
+    }
+    return ListView(
+      children: [
+        for (final b in bee.found)
+          ListTile(
+            leading: const Text('🐝', style: TextStyle(fontSize: 24)),
+            title: Text(b.device.platformName.isEmpty ? 'BEE' : b.device.platformName),
+            subtitle: Text(b.id),
+            trailing: Text('${b.rssi} dBm'),
+            onTap: () => bee.connect(b.device),
+          ),
+      ],
+    );
+  }
+}
+
+// ---- connected dashboard ----------------------------------------------------
+class _Dashboard extends StatelessWidget {
+  const _Dashboard();
+  @override
+  Widget build(BuildContext context) {
+    return ListView(
+      padding: const EdgeInsets.all(12),
+      children: [
+        const _VpetCard(),
+        const SizedBox(height: 8),
+        const _TelemetryCard(),
+        const SizedBox(height: 8),
+        const _ControlCard(),
+        const SizedBox(height: 8),
+        _SectionHeader('Observations (${bee.observations.length})'),
+        for (final o in _sorted(bee.observations)) _ObsTile(o),
+        if (bee.observations.isEmpty)
+          const Padding(
+            padding: EdgeInsets.all(16),
+            child: Text('No scan data yet.', style: TextStyle(color: Colors.white38)),
+          ),
+      ],
+    );
+  }
+
+  List<Observation> _sorted(List<Observation> o) =>
+      o..sort((a, b) => a.kind.index != b.kind.index
+          ? a.kind.index - b.kind.index
+          : b.rssi.compareTo(a.rssi));
+}
+
+class _VpetCard extends StatelessWidget {
+  const _VpetCard();
+  @override
+  Widget build(BuildContext context) {
+    final v = bee.vpet;
+    return Card(
+      child: ListTile(
+        leading: Text(_moodEmoji(v?.mood), style: const TextStyle(fontSize: 32)),
+        title: Text('Mood: ${v?.mood.name ?? '—'}${v?.stasis == true ? '  (amber)' : ''}'),
+        subtitle: v == null
+            ? const Text('waiting for vpet stats…')
+            : Text('ALERT ${v.alertness}  ·  THREAT ${v.threat}  ·  '
+                'COURAGE ${v.courage}  ·  RESONANCE ${v.resonance}'),
+        trailing: FilledButton.tonal(onPressed: bee.petBee, child: const Text('Pet')),
+      ),
+    );
+  }
+
+  String _moodEmoji(VpetMood? m) {
+    switch (m) {
+      case VpetMood.fierce:
+        return '😤';
+      case VpetMood.agitated:
+        return '😠';
+      case VpetMood.alert:
+        return '👀';
+      case VpetMood.curious:
+        return '🤔';
+      case VpetMood.calm:
+        return '😌';
+      case VpetMood.dormant:
+      case null:
+        return '😴';
+    }
+  }
+}
+
+class _TelemetryCard extends StatelessWidget {
+  const _TelemetryCard();
+  @override
+  Widget build(BuildContext context) {
+    final m = bee.metrics;
+    final r = bee.radioStatus;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceAround,
+          children: [
+            _stat('uptime', m == null ? '—' : '${m.uptimeS}s'),
+            _stat('heap', m == null ? '—' : '${(m.freeHeap / 1024).round()}k'),
+            _stat('drops', m == null ? '—' : '${m.busDrops}'),
+            _stat('radio ch', r == null ? '—' : '${r.channel}'),
+            _stat('crc err', '${bee.chunkCrcErrors}'),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _stat(String label, String value) => Column(
+        children: [
+          Text(value, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+          Text(label, style: const TextStyle(fontSize: 11, color: Colors.white54)),
+        ],
+      );
+}
+
+class _ControlCard extends StatelessWidget {
+  const _ControlCard();
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            FilledButton.icon(
+              onPressed: () => bee.sendCommand(BeeCommand.netscanStart),
+              icon: const Icon(Icons.travel_explore, size: 18),
+              label: const Text('Netscan'),
+            ),
+            OutlinedButton(
+              onPressed: () => bee.sendCommand(BeeCommand.netscanStop),
+              child: const Text('Stop scan'),
+            ),
+            FilledButton.icon(
+              onPressed: () => bee.sendCommand(BeeCommand.badusbRun),
+              icon: const Icon(Icons.keyboard, size: 18),
+              label: const Text('BadUSB run'),
+            ),
+            OutlinedButton(
+              onPressed: () => bee.sendCommand(BeeCommand.badusbStop),
+              child: const Text('Stop payload'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ObsTile extends StatelessWidget {
+  final Observation o;
+  const _ObsTile(this.o);
+  @override
+  Widget build(BuildContext context) {
+    return ListTile(
+      dense: true,
+      leading: Text(_kindEmoji(o.kind)),
+      title: Text(o.kind == ObsKind.wifiAp && (o.ssid?.isNotEmpty ?? false)
+          ? o.ssid!
+          : o.macString),
+      subtitle: Text(o.toString()),
+      trailing: o.rssi != 0 ? Text('${o.rssi}') : null,
+    );
+  }
+
+  String _kindEmoji(ObsKind k) {
+    switch (k) {
+      case ObsKind.wifiAp:
+        return '📶';
+      case ObsKind.wifiSta:
+        return '📱';
+      case ObsKind.bleDev:
+        return '🅱️';
+      case ObsKind.port:
+        return '🔌';
+      case ObsKind.csiEvent:
+        return '🌊';
+      case ObsKind.anomaly:
+        return '⚠️';
+    }
+  }
+}
+
+class _SectionHeader extends StatelessWidget {
+  final String text;
+  const _SectionHeader(this.text);
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.fromLTRB(4, 12, 4, 4),
+        child: Text(text,
+            style: const TextStyle(
+                fontWeight: FontWeight.bold, color: _honey, letterSpacing: 0.5)),
+      );
+}
