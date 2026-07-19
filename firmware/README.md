@@ -70,7 +70,7 @@ This allows:
 - [x] Core runtime — Event Bus, modal Radio Manager, module registry, config (step 1)
 - [x] WiFi enumeration (SSID, MAC, RSSI) — promiscuous hop → PSRAM dedup → bus (step 2)
 - [x] BLE GATT server (phone control) — NimBLE peripheral, TLV ScanStream (step 2)
-- [ ] Network scanning (nmap-like)
+- [x] Network scanning (nmap-like)
 - [x] Deauth frame injection (PoC)
 - [x] BLE scanning
 - [ ] PCAP real-time streaming (USB-C)

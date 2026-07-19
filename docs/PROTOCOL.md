@@ -85,6 +85,8 @@ structures like `deauth_cmd_t`).
 |-----|------|--------|-------|
 | `0x0010` | `CMD_VPET_INTERACT` | generic `command_evt_t` | user tapped/pet the bee |
 | `0x0020` | `CMD_DEAUTH_FIRE` | `deauth_cmd_t` (below) | explicit deauth TX order (requires `CFG_DEAUTH_TEST_MODE`) |
+| `0x0030` | `CMD_NETSCAN_START` | generic `command_evt_t` | start STA connect + port scan (requires `CFG_NETSCAN_ENABLED`) |
+| `0x0031` | `CMD_NETSCAN_STOP` | generic `command_evt_t` | abort in-progress scan, disconnect, resume mesh |
 
 **deauth_cmd_t** (op=`0x0020`, 14 bytes total):
 ```c
@@ -187,6 +189,8 @@ The phone writes a config key-value pair; the BEE persists it in NVS and publish
 | 6 | `CFG_MAX_RELAY_DEPTH` | 1–10 | Gossip relay hop limit (default 3) |
 | 7 | `CFG_VPET_STATS` | packed u32 | Persistence: `alert \| (threat<<8) \| (courage<<16) \| (reson<<24)` (internal) |
 | 8 | `CFG_CSI_ENABLED` | 0=off, 1=on | WiFi motion tripwire armed/disarmed (default off, opt-in) |
+| 9 | `CFG_NETSCAN_ENABLED` | 0=off, 1=on | STA connect + port scan enable/disable (default off, opt-in) |
+| 10 | `CFG_NETSCAN_OPEN_ONLY` | 0=allow all, 1=only OPEN | Auto-connect target filter (default 1; safety rail) |
 
 ## Backpressure & Flow Control
 

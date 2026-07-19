@@ -2,6 +2,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_wifi.h"
+#include "esp_wifi_default.h"
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_log.h"
@@ -49,6 +50,10 @@ static void wifi_bring_up(void) {
   ok_or_exists(esp_wifi_init(&cfg), "wifi_init");
   ok_or_exists(esp_wifi_set_storage(WIFI_STORAGE_RAM), "wifi_storage");
   ok_or_exists(esp_wifi_set_mode(WIFI_MODE_STA), "wifi_mode");
+  // Default STA netif + DHCP client, created BEFORE wifi_start so the driver binds it.
+  // netscan reaches it via esp_netif_get_handle_from_ifkey("WIFI_STA_DEF"); it sits idle
+  // (no association) if netscan is absent. Tolerate one the Arduino layer already made.
+  if (!esp_netif_get_handle_from_ifkey("WIFI_STA_DEF")) esp_netif_create_default_wifi_sta();
   ok_or_exists(esp_wifi_start(), "wifi_start");
   s_wifi_up = true;
 }
@@ -62,7 +67,10 @@ static void apply(radio_mode_t mode, uint8_t ch) {
   bool have_promisc = (s_cur_mode == RADIO_WIFI_PROMISC || s_cur_mode == RADIO_WIFI_RAWTX);
   if (want_promisc != have_promisc)
     esp_wifi_set_promiscuous(want_promisc);
-  if (ch != s_cur_ch)
+  // In connected STA mode the WiFi stack owns the channel — it locks to the AP on
+  // association. Forcing esp_wifi_set_channel by hand there tears the link down, so only
+  // the non-connected modes (mesh / promiscuous / raw-TX) set the channel manually.
+  if (mode != RADIO_WIFI_STA && ch != s_cur_ch)
     esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
   s_cur_mode = mode;
   s_cur_ch = ch;
@@ -101,9 +109,21 @@ static bool pick_wifi(lease_t* out) {
 
 static void superframe_task(void*) {
   for (;;) {
+    lease_t l;
+    // 0) A connected STA scan (netscan) owns the radio for its whole bounded run: it can't
+    // leave the AP's channel for the home-channel mesh window without dropping the
+    // association. So while an STA lease is held, the mesh rendezvous is SUSPENDED — the
+    // node briefly leaves the swarm — and resumes the instant netscan releases. Connected
+    // scans are opt-in and time-boxed, so this is a deliberate, temporary trade-off (§8.2).
+    if (pick(RADIO_WIFI_STA, &l)) {
+      apply(RADIO_WIFI_STA, l.channel);
+      if (l.cb) l.cb(RADIO_WIFI_STA, l.channel, WIFI_WIN_MS, l.ctx);
+      vTaskDelay(pdMS_TO_TICKS(WIFI_WIN_MS));
+      continue;
+    }
+
     // 1) Mesh rendezvous — always pin the home channel so the swarm stays coherent.
     apply(RADIO_MESH, s_home_ch);
-    lease_t l;
     if (pick(RADIO_MESH, &l) && l.cb) l.cb(RADIO_MESH, s_home_ch, MESH_WIN_MS, l.ctx);
     vTaskDelay(pdMS_TO_TICKS(MESH_WIN_MS));
 

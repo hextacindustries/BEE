@@ -18,6 +18,8 @@ typedef enum : uint16_t {
   CFG_CSI_ENABLED,        // csi motion tripwire on/off (toggleable, opt-in default off)
   CFG_PCAP_ENABLED,       // pcap USB capture arm/disarm (exclusive WiFi consumer, default off)
   CFG_PCAP_CHANNEL,       // channel pcap dwells on while armed (0 = home channel)
+  CFG_NETSCAN_ENABLED,    // netscan STA-connect + port scan on/off (opt-in, default off)
+  CFG_NETSCAN_OPEN_ONLY,  // 1 = only ever auto-connect to OPEN APs (default 1; safety rail)
 } config_key_t;
 
 void config_init(void);

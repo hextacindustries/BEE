@@ -20,6 +20,8 @@ static const char* nvs_key(config_key_t k) {
     case CFG_CSI_ENABLED:      return "csi_en";
     case CFG_PCAP_ENABLED:     return "pcap_en";
     case CFG_PCAP_CHANNEL:     return "pcap_ch";
+    case CFG_NETSCAN_ENABLED:  return "netscan_en";
+    case CFG_NETSCAN_OPEN_ONLY:return "netscan_oo";
     default:                   return "unknown";
   }
 }

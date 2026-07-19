@@ -65,16 +65,23 @@ blinks, beacons on the mesh, and talks to the phone.
   - `radio_current() -> {mode, channel}` — read-only (ESP-NOW TX must match current channel).
 - **Superframe (default 1000 ms, tunable):**
   ```
-  |<-- MESH -->|<---- SNIFF/SCAN ---->|<-- MESH -->|<---- BLE coexist ---->|
-     home ch        hop or dwell         home ch      (continuous, throttled
-     ESP-NOW        (promisc / STA)       ESP-NOW       during WiFi-TX-heavy
-     TX+RX          one active consumer   TX+RX         slices via backpressure)
+  Normal: |<-- MESH -->|<---- SNIFF/SCAN ---->|<-- MESH -->|<---- BLE coexist ---->|
+              home ch        hop or dwell         home ch      (continuous, throttled
+              ESP-NOW        (promisc / RAWTX)    ESP-NOW       during WiFi-TX-heavy
+              TX+RX          one active consumer  TX+RX         slices via backpressure)
+
+  STA active (netscan): |<---- STA SCAN --->|<---- STA SCAN --->| ... (looped until release)
+                           AP channel          AP channel
+                           (mesh rendezvous SUSPENDED; node leaves swarm temporarily)
   ```
   - **Mesh rendezvous windows** pin the radio to the swarm's *home channel* (1/6/11) so
     all BEEs hear each other's ESP-NOW. Without this, channel-hopping scans silently
-    break the mesh (risk §8.2).
+    break the mesh (risk §8.2). **Exception: STA (connected scans) suspend the mesh
+    entirely** while active (§2.3), because the WiFi stack locks the radio to the AP's
+    channel and leaving it drops the association.
   - **Sniff/scan slices** belong to whichever WiFi-consuming module is active — **only
-    one at a time**, enforced by the scheduler. CSI/PCAP dwell; WiFi-enum hops.
+    one at a time**, enforced by the scheduler. CSI/PCAP dwell; WiFi-enum hops;
+    RAWTX (deauth) is high-priority.
   - **BLE** is not a slice; it runs through the ESP32-S3 coexistence layer continuously,
     but the Radio Manager throttles WiFi TX while a BLE bulk transfer is in flight
     (backpressure from `ble_bridge`).
@@ -182,7 +189,12 @@ value event — it goes to a PSRAM ring and only a *handle* is published.
   promiscuous sniffers; scheduler enforces). lwIP sockets for TCP-connect scans +
   ICMP/ARP alive sweeps. Async, bounded concurrency to cap RAM. Auto-connect to open
   APs is **off by default**, config-gated, consent-logged.
-- **Core:** 1, radio via manager.
+- **Coexistence rule:** STA locks the radio to the AP's channel; the Radio Manager
+  **suspends mesh rendezvous windows** while the STA lease is held (node briefly leaves
+  swarm, scan monopolizes radio for bounded time ≤45s). Resume on scan completion or abort.
+- **Safety rail:** `CFG_NETSCAN_OPEN_ONLY` (default 1) constrains auto-target to unencrypted
+  APs only; a bench override is commented out for dev testing.
+- **Core:** 1, radio via manager (priority 11).
 - **Shippable call:** "nmap-like" = TCP-connect + top-N ports + ARP alive sweep. No
   SYN-stealth or OS fingerprinting in MVP (v1.1).
 

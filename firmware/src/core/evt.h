@@ -67,6 +67,8 @@ typedef struct {
 typedef enum : uint16_t {
   CMD_VPET_INTERACT = 0x0010,   // user tapped/pet the bee (ble_bridge → vpet)
   CMD_DEAUTH_FIRE   = 0x0020,   // explicit deauth order (gated by deauth.test_mode)
+  CMD_NETSCAN_START = 0x0030,   // connect to target + port scan (gated by netscan_en)
+  CMD_NETSCAN_STOP  = 0x0031,   // abort an in-progress scan, disconnect, resume mesh
 } command_op_t;
 
 // ---- VPet (ARCHITECTURE §2.12 / mod/vpet) -----------------------------------
