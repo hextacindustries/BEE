@@ -74,6 +74,12 @@ static void add_obs(const bee_observation_t* o) {
   s_plen += w;
 }
 
+static void notify_vpet(const vpet_evt_t* v) {
+  if (!s_connected) return;
+  uint8_t b[6] = { v->mood, v->alertness, v->threat, v->courage, v->resonance, v->stasis };
+  s_vpet_stats->setValue(b, 6); s_vpet_stats->notify();
+}
+
 static void notify_telemetry(void) {
   if (!s_connected) return;
   uint8_t m[12];
@@ -92,7 +98,8 @@ static void ble_task(void*) {
   uint32_t last_flush = 0, last_tel = 0;
   for (;;) {
     if (xQueueReceive(s_sub, &e, pdMS_TO_TICKS(100)) == pdTRUE) {
-      if (e.topic & TOPIC_OBSERVATION) add_obs(&e.u.obs);
+      if (e.topic & TOPIC_OBSERVATION) add_obs(&e.u.obs);   // local + peer scans → phone
+      else if ((e.topic & TOPIC_VPET) && e.origin_id == 0) notify_vpet(&e.u.vpet);
     }
     uint32_t now = millis();
     if (now - last_flush > 200) { flush_chunk(); last_flush = now; }
@@ -131,6 +138,16 @@ class CfgCb : public NimBLECharacteristicCallbacks {
   }
 };
 
+// VPet Interact write → EVT_COMMAND (vpet handles the stat bump). Any write = a pet.
+class IntCb : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic*) override {
+    evt_t e = {};
+    e.topic = TOPIC_COMMAND;
+    e.u.command.op = CMD_VPET_INTERACT;
+    bus_publish(TOPIC_COMMAND, &e);
+  }
+};
+
 // ScanControl: pagination/ack. MVP streams free-running with a bounded bus queue;
 // ack-windowed backpressure (§7.2) is a refinement — accept and ignore for now.
 class ScanCtlCb : public NimBLECharacteristicCallbacks {
@@ -138,7 +155,7 @@ class ScanCtlCb : public NimBLECharacteristicCallbacks {
 };
 
 static bool ble_init(void) {
-  s_sub = bus_subscribe(TOPIC_OBSERVATION, 64);
+  s_sub = bus_subscribe(TOPIC_OBSERVATION | TOPIC_VPET, 64);
   if (!s_sub) { ESP_LOGE(TAG, "bus_subscribe failed"); return false; }
 
   NimBLEDevice::init("BEE");
@@ -165,7 +182,7 @@ static bool ble_init(void) {
 
   NimBLEService* vp = s_server->createService(UUID_SVC_VPET);
   s_vpet_stats = vp->createCharacteristic(UUID_CHR_VPET_STATS, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
-  vp->createCharacteristic(UUID_CHR_VPET_INT, NIMBLE_PROPERTY::WRITE);
+  vp->createCharacteristic(UUID_CHR_VPET_INT, NIMBLE_PROPERTY::WRITE)->setCallbacks(new IntCb());
   vp->start();
 
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();

@@ -74,10 +74,10 @@ This allows:
 - [ ] Deauth frame injection (PoC)
 - [ ] BLE scanning
 - [ ] PCAP real-time streaming (USB-C)
-- [ ] CSI motion detection
+- [x] CSI motion detection (step 5)
 - [x] ESP-NOW gossip mesh — seen-cache dedup, TTL relay, batched TLV frames (step 3)
 - [x] Lightweight encryption — swarm-key AES-128-GCM sealed gossip (step 3)
-- [ ] VPet system
+- [x] VPet system (step 4)
 
 ### Post-Launch (v1.1+)
 - [ ] DNS sniffing

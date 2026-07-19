@@ -16,6 +16,8 @@ static const char* nvs_key(config_key_t k) {
     case CFG_DEAUTH_TEST_MODE: return "deauth_tm";
     case CFG_USB_MODE:         return "usb_mode";
     case CFG_MAX_RELAY_DEPTH:  return "relay_dep";
+    case CFG_VPET_STATS:       return "vpet_st";
+    case CFG_CSI_ENABLED:      return "csi_en";
     default:                   return "unknown";
   }
 }

@@ -27,3 +27,8 @@ CONFIG_PARTITION_TABLE_CUSTOM=y
 # link survives the WiFi scan windows (ARCHITECTURE §8.3).
 CONFIG_BT_ENABLED=y
 CONFIG_SW_COEXIST_ENABLE=y
+
+# CSI motion detection (mod/csi). The WiFi lib omits CSI capture unless this is set;
+# without it esp_wifi_set_csi() returns ESP_ERR_NOT_SUPPORTED. IDF 4.4 symbol name is
+# ESP32_WIFI_CSI_ENABLED (the 5.x name is ESP_WIFI_CSI_ENABLED — ignored here).
+CONFIG_ESP32_WIFI_CSI_ENABLED=y

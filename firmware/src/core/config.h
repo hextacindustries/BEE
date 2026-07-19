@@ -14,6 +14,8 @@ typedef enum : uint16_t {
   CFG_DEAUTH_TEST_MODE,   // hard ethics gate; false unless explicitly armed
   CFG_USB_MODE,           // 0=cdc 1=hid
   CFG_MAX_RELAY_DEPTH,    // gossip relay hop bound (§4.3, default 3)
+  CFG_VPET_STATS,         // vpet stats packed alert|threat<<8|courage<<16|reson<<24
+  CFG_CSI_ENABLED,        // csi motion tripwire on/off (toggleable, default on)
 } config_key_t;
 
 void config_init(void);

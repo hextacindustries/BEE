@@ -104,8 +104,8 @@ typedef struct {
   its file and one array entry.
 
 ### 1.4 Config & persistence (`core/config`)
-- Wraps NVS (toggles, counters) and LittleFS (larger blobs: vpet state, identity keys,
-  fingerprint cache, log — §3.2).
+- Wraps NVS (toggles, counters, and small packed state — e.g. the 4 vpet stats as one u32)
+  and LittleFS (larger blobs: identity keys, fingerprint cache, log — §3.2).
 - `config_get/set(key)`; changes publish `EVT_CONFIG` so live modules react (toggle
   deauth test-mode, change home channel, scan intensity).
 
@@ -221,17 +221,27 @@ value event — it goes to a PSRAM ring and only a *handle* is published.
   radio's modal exclusivity.
 
 ### 2.7 CSI Motion Detection (`mod/csi`)
-- **In:** CSI records from the driver (`esp_wifi_set_csi`), off associated-AP beacons
-  (STA) or overheard beacons (promiscuous), locked to one channel.
-- **Out:** `EVT_OBSERVATION{OBS_CSI_EVENT}` tripwire alerts (compact metric, not raw matrix).
-- **Contract:** requests `RADIO_WIFI` with a **fixed channel + long dwell** — motion
-  needs a stable reference AP; hopping destroys the baseline. Windowed variance/Doppler
-  estimator on Core 1; only threshold-crossing events publish. Raw CSI stays in a PSRAM
-  scratch buffer and never leaves the device.
-- **Core:** 1 (DSP).
-- **Constraint surfaced:** CSI's stable-channel need competes with enum's hopping and
-  PCAP's dwell. The scheduler treats CSI as an exclusive WiFi consumer: run CSI *or*
-  full-band enum, not both (interleaving is v1.1).
+- **In:** CSI records from the driver (`esp_wifi_set_csi`), off overheard beacons in
+  promiscuous mode. Per-source (per-MAC) baselines, so no single locked reference AP is
+  required.
+- **Out:** `EVT_OBSERVATION{OBS_CSI_EVENT}` tripwire alerts (compact metric — the ratio
+  score ×100 in `obs.csi.doppler_cq` — not the raw matrix).
+- **Contract:** CSI is a **passenger, never a driver.** It enables `esp_wifi_set_csi` and
+  rides whatever promiscuous window is already open — in practice `wifi_enum`'s hopping
+  windows, which is where packets (hence CSI) actually flow across the channels where APs
+  live. It also parks a **priority-1** home-channel promiscuous fallback lease that only
+  wins when no real consumer wants WiFi (lone-BEE self-sufficiency), so it never starves
+  the scanner. Detection is a per-subcarrier amplitude temporal-delta with an EWMA baseline
+  and a ratio score `motion/(mu+1)`; a static room asymptotes just under 1.0 and real motion
+  clears the 1.2 trip gate. Core-0 copy-only CSI callback; DSP on Core 1. Opt-in
+  (`CFG_CSI_ENABLED`, default off). Raw CSI never leaves the device.
+- **Core:** 0 (copy-only tap), 1 (DSP).
+- **Design note (as-built):** an earlier "CSI lock" — a *dominant* high-priority
+  home-channel lease meant to force dense same-channel sampling — was tried and **reverted**:
+  it out-ranked `wifi_enum` in the scheduler and starved it onto the barren ESP-NOW home
+  channel, delivering `rx=0`. The coarse hop cadence turns out to be sufficient for the
+  delta metric to trip on a close pass, so CSI and enum coexist (CSI simply piggybacks) —
+  better than the originally-planned exclusive-consumer interleaving.
 
 ### 2.8 Gossip Mesh (`mod/gossip`)
 - **In:** `EVT_OBSERVATION`, `EVT_VPET_MOOD`, `EVT_ANOMALY`; inbound ESP-NOW frames.
@@ -254,8 +264,11 @@ value event — it goes to a PSRAM ring and only a *handle* is published.
 - **In:** the event bus (scans, threats, deauth, gossip proximity, user interaction).
 - **Out:** `EVT_VPET_MOOD` / `EVT_VPET_STATS`.
 - **Contract:** pure consumer/integrator — **never touches the radio**. Maps event types
-  to the 4 stats, computes mood, enforces stasis (§6). Persists to LittleFS. Fully
-  removable; nothing depends on it.
+  to the 4 stats, computes mood, enforces stasis (§6). Persists the 4 stats packed into one
+  **NVS u32** (`CFG_VPET_STATS`), not LittleFS — the right store for a few bytes, and
+  arduino-esp32's LittleFS doesn't link under our IDF 4.4 sdkconfig anyway (LittleFS stays
+  reserved for real blobs: identity keys, PCAP, ducky payloads). Fully removable; nothing
+  depends on it.
 - **Core:** 1 (low prio).
 
 ### 2.11 BLE Bridge / Queen link (`mod/ble_bridge`)
@@ -376,19 +389,19 @@ directly, so RX buffers are internal and *copied* to PSRAM for staging.
 was wrong and has been corrected in `CLAUDE.md`). Single-image layout — there is no room
 for dual OTA slots alongside a useful LittleFS:
 ```
-  nvs        24K   | toggles, counters, home channel, usb.mode
+  nvs        24K   | toggles, counters, home channel, usb.mode, packed vpet stats
   phy_init    4K
   factory   ~2.5M  | single app image
-  littlefs  ~5M    | vpet state, identity+peer keys, fingerprint cache, rolling log
+  littlefs  ~5M    | identity+peer keys, fingerprint cache, rolling log, ducky payloads
 ```
 **OTA-over-BLE is therefore v1.1** — a firm cut, not a maybe: dual slots need ~2× the app
 image, which does not fit at 8 MB alongside LittleFS. MVP flashes over USB-C (not a
 bottleneck per the brief), so the flash buys LittleFS instead of a second slot.
 
-**LittleFS holds only what must survive reboot:** vpet stats/mood/last-active, identity
-keypair + paired-peer public keys, optional AP-fingerprint cache, DuckyScript payloads
-(`/ducky/*.txt`), small rolling event log. **Never PCAP** (streamed) and **never raw
-CSI** (ephemeral).
+**LittleFS holds only what must survive reboot:** identity keypair + paired-peer public
+keys, optional AP-fingerprint cache, DuckyScript payloads (`/ducky/*.txt`), small rolling
+event log. (The small vpet stats live in NVS — §2.10.) **Never PCAP** (streamed) and
+**never raw CSI** (ephemeral).
 
 ### 3.3 Power model & how power-save meets active scanning
 Three modes, each a coherent (radio + vpet) posture, chosen by config/app or entered

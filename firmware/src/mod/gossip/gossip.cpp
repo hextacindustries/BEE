@@ -67,7 +67,7 @@ static uint16_t s_pl_len;
 static uint32_t s_last_flush;
 
 // counters (status())
-static uint32_t s_tx, s_rx_obs, s_dup, s_relay, s_authfail;
+static uint32_t s_tx, s_rx_obs, s_rx_mood, s_dup, s_relay, s_authfail;
 
 static void flush_tx(void) {
   if (s_pl_len == 0) return;
@@ -105,13 +105,19 @@ static void flush_tx(void) {
   s_tx++;
 }
 
-static void queue_local(const bee_observation_t* o) {
-  uint8_t  rec[64];
-  uint16_t n = tlv_encode_obs(o, rec, sizeof(rec));
+static void queue_bytes(const uint8_t* rec, uint16_t n) {
   if (n == 0) return;
   if (s_pl_len + n > TX_PAYLOAD_MAX) flush_tx();
   memcpy(s_pl + s_pl_len, rec, n);
   s_pl_len += n;
+}
+static void queue_local(const bee_observation_t* o) {
+  uint8_t rec[64];
+  queue_bytes(rec, tlv_encode_obs(o, rec, sizeof(rec)));
+}
+static void queue_local_vpet(const vpet_evt_t* v) {
+  uint8_t rec[8];
+  queue_bytes(rec, tlv_encode_vpet(v, rec, sizeof(rec)));
 }
 
 static void handle_rx(const espnow_frame_t* f) {
@@ -140,9 +146,22 @@ static void handle_rx(const espnow_frame_t* f) {
   }
 
   // Re-publish each record locally, stamped with the peer's provenance so it doesn't
-  // loop back out (queue_local only takes origin 0) and so ble_bridge/vpet see it.
+  // loop back out (local originators only stamp origin 0) and so ble_bridge/vpet see it.
+  // Dispatch on the record type: MOOD → EVT_VPET (mood contagion), else → observation.
   uint16_t off = 0;
   while (off < pl_len) {
+    if (pl[off] == TLV_MOOD) {
+      vpet_evt_t v; bool produced;
+      uint16_t used = tlv_decode_vpet(pl + off, pl_len - off, &v, &produced);
+      if (used == 0) break;
+      off += used;
+      if (!produced) continue;
+      evt_t e = {};
+      e.topic = TOPIC_VPET; e.origin_id = origin; e.seq = seq; e.u.vpet = v;
+      bus_publish(TOPIC_VPET, &e);
+      s_rx_mood++;
+      continue;
+    }
     bee_observation_t o; bool produced;
     uint16_t used = tlv_decode_obs(pl + off, pl_len - off, &o, &produced);
     if (used == 0) break;
@@ -182,9 +201,9 @@ static void gossip_task(void*) {
         if (e.u.config.key == CFG_MAX_RELAY_DEPTH) s_max_relay_depth = (uint8_t)e.u.config.value;
         continue;
       }
-      if (e.topic != TOPIC_OBSERVATION) continue;
-      if (e.origin_id != 0) continue;                  // only gossip locally-sensed records
-      queue_local(&e.u.obs);
+      if (e.origin_id != 0) continue;                  // only originate locally-sourced state
+      if (e.topic == TOPIC_OBSERVATION) queue_local(&e.u.obs);
+      else if (e.topic == TOPIC_VPET)   queue_local_vpet(&e.u.vpet);
     }
 
     uint32_t now = millis();
@@ -195,7 +214,7 @@ static void gossip_task(void*) {
 static bool gossip_init(void) {
   s_seen = (uint32_t*)heap_caps_calloc(SEEN_CAP, sizeof(uint32_t), MALLOC_CAP_SPIRAM);
   if (!s_seen) { ESP_LOGE(TAG, "seen-cache PSRAM alloc failed"); return false; }
-  s_sub = bus_subscribe(TOPIC_OBSERVATION | TOPIC_CONFIG, 64);
+  s_sub = bus_subscribe(TOPIC_OBSERVATION | TOPIC_VPET | TOPIC_CONFIG, 64);
   if (!s_sub) { ESP_LOGE(TAG, "bus_subscribe failed"); return false; }
   if (!crypto_init()) ESP_LOGW(TAG, "crypto unavailable → plaintext gossip");
   if (!espnow_io_init()) { ESP_LOGE(TAG, "espnow_io init failed"); return false; }
@@ -217,7 +236,8 @@ static cJSON* gossip_status(void) {
   cJSON* j = cJSON_CreateObject();
   cJSON_AddNumberToObject(j, "id", s_my_id);
   cJSON_AddNumberToObject(j, "txf", s_tx);          // frames sent
-  cJSON_AddNumberToObject(j, "rxo", s_rx_obs);      // peer records republished
+  cJSON_AddNumberToObject(j, "rxo", s_rx_obs);      // peer observations republished
+  cJSON_AddNumberToObject(j, "rxm", s_rx_mood);     // peer moods republished (contagion)
   cJSON_AddNumberToObject(j, "dup", s_dup);
   cJSON_AddNumberToObject(j, "relay", s_relay);
   cJSON_AddNumberToObject(j, "authf", s_authfail);

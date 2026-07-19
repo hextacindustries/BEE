@@ -52,6 +52,35 @@ static_assert(sizeof(bee_observation_t) <= 52, "observation record too large");
 typedef struct { uint16_t key; int32_t value; } config_evt_t;   // which key changed
 typedef struct { uint16_t op;  int32_t a, b;  } command_evt_t;  // phone control op
 
+// Phone control ops carried in command_evt_t.op (TOPIC_COMMAND).
+typedef enum : uint16_t {
+  CMD_VPET_INTERACT = 0x0010,   // user tapped/pet the bee (ble_bridge → vpet)
+} command_op_t;
+
+// ---- VPet (ARCHITECTURE §2.12 / mod/vpet) -----------------------------------
+// 4 stats, no permadeath: a neglected BEE enters stasis ("encased in amber") — mood
+// DORMANT, stats frozen, no decay/guilt — and breaks out on any activity.
+typedef enum : uint8_t {
+  MOOD_DORMANT = 0,  // in stasis
+  MOOD_CALM,
+  MOOD_CURIOUS,
+  MOOD_ALERT,
+  MOOD_AGITATED,
+  MOOD_FIERCE,
+} vpet_mood_t;
+
+// Rides TOPIC_VPET. origin 0 = this BEE's own state (published on change + heartbeat;
+// gossip carries it to the swarm, ble_bridge notifies the phone). origin != 0 = a peer's
+// state gossip republished from a MOOD record — this is what drives mood contagion.
+typedef struct {
+  uint8_t mood;        // vpet_mood_t
+  uint8_t alertness;   // 0..100  scan responsiveness
+  uint8_t threat;      // 0..100  anomaly sensitivity
+  uint8_t courage;     // 0..100  aggressiveness
+  uint8_t resonance;   // 0..100  swarm influence
+  uint8_t stasis;      // 1 = amber/dormant
+} vpet_evt_t;          // 6 B
+
 // Ref-counted handle to a bulk buffer parked in a PSRAM ring. The bytes never ride
 // the bus; only this handle does. Producer refs on publish, consumer unrefs on drain.
 typedef struct { uint32_t id; uint16_t len; uint8_t ring; uint8_t _pad; } blob_handle_t;
@@ -67,6 +96,7 @@ typedef struct {
     bee_observation_t obs;
     config_evt_t      config;
     command_evt_t     command;
+    vpet_evt_t        vpet;
     blob_handle_t     blob;
     uint8_t           raw[52];
   } u;

@@ -49,17 +49,19 @@ Body:
   - Timestamp (4 bytes)
 ```
 
-### 0x03 — VPet Info
+### 0x03 — VPet Info (wired, carried as TLV_MOOD)
 ```
 Type: VPet personality & mood
-Body:
-  - Alertness (1 byte, 0-255)
-  - Threat Sense (1 byte)
-  - Courage (1 byte)
-  - Resonance (1 byte)
-  - Mood (1 byte) — 0=dormant, 1=sad, 2=neutral, 3=happy, 4=excited
-  - Activity (1 byte) — last scan time offset (minutes)
+Body (TLV format):
+  - Mood (1 byte) — 0=dormant, 1=calm, 2=curious, 3=alert, 4=agitated, 5=fierce
+  - Alertness (1 byte) — scan responsiveness, range 5–100
+  - Threat Sense (1 byte) — anomaly sensitivity, range 5–100
+  - Courage (1 byte) — aggressiveness, range 5–100
+  - Resonance (1 byte) — swarm influence, range 5–100
+  - Stasis (1 byte) — 1 if encased in amber (dormant), 0 otherwise
 ```
+VPet moods propagate across the swarm via gossip; receiving a peer's mood nudges 
+the local BEE's arousal up (never down) — "mood contagion" weighted by Resonance (ARCHITECTURE §6).
 
 ### 0x04 — Encrypted Message (v1.1 — not in MVP)
 *Directed chat needs pairwise X25519 sessions (ARCHITECTURE.md §5.3); MVP messaging is swarm-broadcast only. Reserved body layout:*
@@ -86,8 +88,8 @@ byte-for-byte. A record is `type(1) len(1) value(len)`, values **little-endian**
 | `0x04` | `PORT` | `mac[6] port(u16) proto(u8)` |
 | `0x05` | `CSI` | `mac[6] doppler_cq(i16)` |
 | `0x06` | `ANOM` | `mac[6] flags(u16)` |
-| `0x10` | `MOOD` | vpet mood (wired step 4) |
-| `0x11` | `STAT` | vpet stats (wired step 4) |
+| `0x10` | `MOOD` | `mood(u8) alert(u8) threat(u8) courage(u8) reson(u8) stasis(u8)` |
+| `0x11` | `STAT` | reserved (stats currently fold into `0x10`) |
 
 `AP.flags` bits: `0x01` encrypted (Privacy capability), `0x02` hidden SSID. Records never
 span chunk/frame boundaries — a serializer that can't fit the next record flushes first.
@@ -129,8 +131,8 @@ and the Flutter Queen must use them verbatim. Base 128-bit UUID is
 | | | ScanControl | `BEE00202` | write | pagination/backpressure |
 | Telemetry | `BEE00003` | Battery | `0x2A19` | notify | SIG Battery Level |
 | | | Metrics | `BEE00302` | notify | uptime/heap/drops |
-| VPet | `BEE00004` | Stats | `BEE00401` | notify/read | 4 stats + mood (step 4) |
-| | | Interact | `BEE00402` | write | interaction events |
+| VPet | `BEE00004` | Stats | `BEE00401` | notify/read | `{mood(u8), alert(u8), threat(u8), courage(u8), reson(u8), stasis(u8)}` |
+| | | Interact | `BEE00402` | write | any write = interaction event (pet bump) |
 
 **ScanStream chunk frame** (§7.2), MTU target 247:
 ```
@@ -142,6 +144,23 @@ and the Flutter Queen must use them verbatim. Base 128-bit UUID is
 ```
 
 - *(PCAP streams over USB-C CDC, not BLE; directed messaging is v1.1)*
+
+## Configuration Keys (Config Characteristic, `BEE00102`)
+
+The phone writes a config key-value pair; the BEE persists it in NVS and publishes 
+`EVT_CONFIG` so modules react immediately. Authoritative enum in 
+[`firmware/src/core/config.h`](../firmware/src/core/config.h):
+
+| Key | Name | Values | Notes |
+|-----|------|--------|-------|
+| 1 | `CFG_HOME_CHANNEL` | 1, 6, or 11 | ESP-NOW mesh rendezvous channel; default 6 |
+| 2 | `CFG_POWER_MODE` | 0=ACTIVE, 1=PATROL, 2=DORMANT | Radio/VPet power state |
+| 3 | `CFG_SCAN_INTENSITY` | 0–3 | WiFi/BLE scan dwell and rate |
+| 4 | `CFG_DEAUTH_TEST_MODE` | 0=off, 1=armed | Ethics gate for deauth TX (requires explicit arm each session) |
+| 5 | `CFG_USB_MODE` | 0=cdc, 1=hid | USB role selection (CDC-ACM for PCAP/console, HID for BadUSB) |
+| 6 | `CFG_MAX_RELAY_DEPTH` | 1–10 | Gossip relay hop limit (default 3) |
+| 7 | `CFG_VPET_STATS` | packed u32 | Persistence: `alert \| (threat<<8) \| (courage<<16) \| (reson<<24)` (internal) |
+| 8 | `CFG_CSI_ENABLED` | 0=off, 1=on | WiFi motion tripwire armed/disarmed (default off, opt-in) |
 
 ## Backpressure & Flow Control
 
