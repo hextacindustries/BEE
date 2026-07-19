@@ -71,6 +71,27 @@ Body:
   - Message (variable, max ~200 bytes)
 ```
 
+## TLV Record Vocabulary (shared serializer)
+
+The gossip payload body **and** the BLE `ScanStream` carry the same records, so one
+serializer feeds both transports (ARCHITECTURE.md §4.2/§7.2). Firmware source of truth is
+[`firmware/src/proto/tlv.h`](../firmware/src/proto/tlv.h) — this table must match it
+byte-for-byte. A record is `type(1) len(1) value(len)`, values **little-endian**:
+
+| Type | Name | Value layout |
+|------|------|--------------|
+| `0x01` | `AP` | `mac[6] rssi(i8) ch(u8) flags(u8) ssid_len(u8) ssid[ssid_len]` |
+| `0x02` | `STA` | `mac[6] rssi(i8) ch(u8)` |
+| `0x03` | `BLE` | `mac[6] rssi(i8) appearance(u16)` |
+| `0x04` | `PORT` | `mac[6] port(u16) proto(u8)` |
+| `0x05` | `CSI` | `mac[6] doppler_cq(i16)` |
+| `0x06` | `ANOM` | `mac[6] flags(u16)` |
+| `0x10` | `MOOD` | vpet mood (wired step 4) |
+| `0x11` | `STAT` | vpet stats (wired step 4) |
+
+`AP.flags` bits: `0x01` encrypted (Privacy capability), `0x02` hidden SSID. Records never
+span chunk/frame boundaries — a serializer that can't fit the next record flushes first.
+
 ## Encryption
 
 **Key exchange:** QR code pairing (user scans QR from phone app). Pre-shared session key for mesh.
@@ -94,11 +115,32 @@ sketched above (it adds magic/version/hop-count and the nonce+tag framing).
 
 ## Phone Integration (BLE)
 
-GATT services are defined authoritatively in ARCHITECTURE.md §7. Summary:
-- **Control** — commands: scan start/stop, power mode, channel, USB mode, arm deauth/BadUSB, trigger pairing
-- **Scan Data** — chunked/paginated scan records
-- **Telemetry** — battery level, metrics (uptime, peer count, drop counters)
-- **VPet** — stats, mood, user interaction
+GATT services are defined authoritatively in ARCHITECTURE.md §7; the **concrete UUID
+values** below match [`firmware/src/mod/ble_bridge/ble_uuids.h`](../firmware/src/mod/ble_bridge/ble_uuids.h)
+and the Flutter Queen must use them verbatim. Base 128-bit UUID is
+`BEE0xxxx-B33F-4BEE-8EE0-000000000000`; Battery Level uses the SIG 16-bit `0x2A19`.
+
+| Service | UUID | Characteristic | UUID | Op | Body |
+|---------|------|----------------|------|----|------|
+| Control | `BEE00001` | Command | `BEE00101` | write | `{op(u16), a(i32), b(i32)}` |
+| | | Config | `BEE00102` | r/w | `{key(u16), value(i32)}` |
+| | | Status | `BEE00103` | notify | `{mode(u8), channel(u8)}` |
+| Scan Data | `BEE00002` | ScanStream | `BEE00201` | notify | chunk frame (below) |
+| | | ScanControl | `BEE00202` | write | pagination/backpressure |
+| Telemetry | `BEE00003` | Battery | `0x2A19` | notify | SIG Battery Level |
+| | | Metrics | `BEE00302` | notify | uptime/heap/drops |
+| VPet | `BEE00004` | Stats | `BEE00401` | notify/read | 4 stats + mood (step 4) |
+| | | Interact | `BEE00402` | write | interaction events |
+
+**ScanStream chunk frame** (§7.2), MTU target 247:
+```
+ byte 0    flags        FIRST 0x01 | LAST 0x02 | MORE 0x04
+ byte 1    chunk_seq    wraps at 256
+ byte 2-3  total_chunks 0xFFFF = streaming/unknown (current impl)
+ byte 4-5  payload_crc16  CCITT (poly 0x1021, init 0xFFFF), over payload only
+ byte 6..  TLV records  (vocabulary above)
+```
+
 - *(PCAP streams over USB-C CDC, not BLE; directed messaging is v1.1)*
 
 ## Backpressure & Flow Control

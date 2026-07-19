@@ -1,0 +1,194 @@
+// mod/ble_bridge — the Queen link (ARCHITECTURE §2.11 / §7).
+// GATT peripheral. Consumes EVT_OBSERVATION off the bus, serializes each record with
+// the shared TLV vocabulary (proto/tlv), batches into MTU-sized chunks (§7.2), and
+// notifies the phone. Phone writes to Command/Config/ScanControl become EVT_COMMAND /
+// config sets. BLE runs through the ESP32-S3 coexistence layer (not a radio slice), so
+// this module holds no radio lease. Remove it and the BEE runs headless (still scans
+// and, later, meshes).
+#include <NimBLEDevice.h>
+#include <Arduino.h>
+#include <string.h>
+#include "esp_log.h"
+#include "core/module.h"
+#include "core/bus.h"
+#include "core/config.h"
+#include "core/radio.h"
+#include "proto/tlv.h"
+#include "mod/ble_bridge/ble_uuids.h"
+
+static const char* TAG = "ble";
+
+#define BLE_MTU 247
+
+static NimBLEServer*         s_server;
+static NimBLECharacteristic* s_scanstream;
+static NimBLECharacteristic* s_status;
+static NimBLECharacteristic* s_metrics;
+static NimBLECharacteristic* s_battery;
+static NimBLECharacteristic* s_vpet_stats;
+static QueueHandle_t         s_sub;
+static TaskHandle_t          s_task;
+static volatile bool         s_connected;
+
+// ---- ScanStream chunk builder (§7.2). A record never spans two chunks: if the next
+// TLV won't fit we flush and start fresh, so the phone can parse each chunk alone.
+static uint8_t  s_payload[BLE_MTU];   // TLV area of the current chunk
+static uint16_t s_plen;
+static uint8_t  s_chunk_seq;
+
+static uint16_t crc16(const uint8_t* d, uint16_t n) {
+  uint16_t c = 0xFFFF;
+  for (uint16_t i = 0; i < n; i++) {
+    c ^= (uint16_t)d[i] << 8;
+    for (int b = 0; b < 8; b++) c = (c & 0x8000) ? (c << 1) ^ 0x1021 : (c << 1);
+  }
+  return c;
+}
+
+// TLV bytes that fit in one notification: (MTU-3 ATT overhead) - 6 B chunk header.
+static uint16_t tlv_room(void) {
+  uint16_t mtu = NimBLEDevice::getMTU();
+  if (!mtu) mtu = BLE_MTU;
+  uint16_t room = (mtu - 3) - 6;
+  return room > sizeof(s_payload) ? sizeof(s_payload) : room;
+}
+
+static void flush_chunk(void) {
+  if (!s_connected || s_plen == 0) { s_plen = 0; return; }
+  uint8_t frame[BLE_MTU + 8];
+  uint16_t crc = crc16(s_payload, s_plen);
+  frame[0] = CHUNK_MORE;               // continuous stream, unknown total
+  frame[1] = s_chunk_seq++;
+  frame[2] = 0xFF; frame[3] = 0xFF;    // total_chunks = streaming/unknown
+  frame[4] = crc & 0xFF; frame[5] = crc >> 8;
+  memcpy(frame + 6, s_payload, s_plen);
+  s_scanstream->setValue(frame, 6 + s_plen);
+  s_scanstream->notify();
+  s_plen = 0;
+}
+
+static void add_obs(const bee_observation_t* o) {
+  uint16_t room = tlv_room();
+  uint16_t w = tlv_encode_obs(o, s_payload + s_plen, room - s_plen);
+  if (w == 0) { flush_chunk(); w = tlv_encode_obs(o, s_payload + s_plen, room - s_plen); }
+  s_plen += w;
+}
+
+static void notify_telemetry(void) {
+  if (!s_connected) return;
+  uint8_t m[12];
+  uint32_t up = millis() / 1000, heap = ESP.getFreeHeap(), drops = bus_dropped();
+  memcpy(m, &up, 4); memcpy(m + 4, &heap, 4); memcpy(m + 8, &drops, 4);
+  s_metrics->setValue(m, 12); s_metrics->notify();
+  uint8_t batt = 100;                  // placeholder until the power module (step 5)
+  s_battery->setValue(&batt, 1); s_battery->notify();
+  radio_mode_t rm; uint8_t ch; radio_current(&rm, &ch);
+  uint8_t st[2] = { (uint8_t)rm, ch };
+  s_status->setValue(st, 2); s_status->notify();
+}
+
+static void ble_task(void*) {
+  evt_t e;
+  uint32_t last_flush = 0, last_tel = 0;
+  for (;;) {
+    if (xQueueReceive(s_sub, &e, pdMS_TO_TICKS(100)) == pdTRUE) {
+      if (e.topic & TOPIC_OBSERVATION) add_obs(&e.u.obs);
+    }
+    uint32_t now = millis();
+    if (now - last_flush > 200) { flush_chunk(); last_flush = now; }
+    if (now - last_tel  > 2000) { notify_telemetry(); last_tel = now; }
+  }
+}
+
+// ---- GATT callbacks ---------------------------------------------------------
+class SrvCb : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer*, ble_gap_conn_desc*) override { s_connected = true; s_chunk_seq = 0; s_plen = 0; }
+  void onDisconnect(NimBLEServer*) override { s_connected = false; NimBLEDevice::startAdvertising(); }
+};
+
+// Phone control op → EVT_COMMAND (handlers live in the target modules).
+class CmdCb : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* c) override {
+    std::string v = c->getValue();
+    if (v.size() < 2) return;
+    evt_t e = {};
+    e.topic = TOPIC_COMMAND;
+    e.u.command.op = (uint8_t)v[0] | ((uint8_t)v[1] << 8);
+    if (v.size() >= 6)  memcpy(&e.u.command.a, v.data() + 2, 4);
+    if (v.size() >= 10) memcpy(&e.u.command.b, v.data() + 6, 4);
+    bus_publish(TOPIC_COMMAND, &e);
+  }
+};
+
+// Phone config write → NVS set (config_set publishes EVT_CONFIG itself).
+class CfgCb : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* c) override {
+    std::string v = c->getValue();
+    if (v.size() < 6) return;
+    uint16_t key = (uint8_t)v[0] | ((uint8_t)v[1] << 8);
+    int32_t val; memcpy(&val, v.data() + 2, 4);
+    config_set_u32((config_key_t)key, (uint32_t)val);
+  }
+};
+
+// ScanControl: pagination/ack. MVP streams free-running with a bounded bus queue;
+// ack-windowed backpressure (§7.2) is a refinement — accept and ignore for now.
+class ScanCtlCb : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic*) override {}
+};
+
+static bool ble_init(void) {
+  s_sub = bus_subscribe(TOPIC_OBSERVATION, 64);
+  if (!s_sub) { ESP_LOGE(TAG, "bus_subscribe failed"); return false; }
+
+  NimBLEDevice::init("BEE");
+  NimBLEDevice::setMTU(BLE_MTU);
+  NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+  s_server = NimBLEDevice::createServer();
+  s_server->setCallbacks(new SrvCb());
+
+  NimBLEService* ctl = s_server->createService(UUID_SVC_CONTROL);
+  ctl->createCharacteristic(UUID_CHR_COMMAND, NIMBLE_PROPERTY::WRITE)->setCallbacks(new CmdCb());
+  ctl->createCharacteristic(UUID_CHR_CONFIG, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE)->setCallbacks(new CfgCb());
+  s_status = ctl->createCharacteristic(UUID_CHR_STATUS, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+  ctl->start();
+
+  NimBLEService* sd = s_server->createService(UUID_SVC_SCANDATA);
+  s_scanstream = sd->createCharacteristic(UUID_CHR_SCANSTREAM, NIMBLE_PROPERTY::NOTIFY);
+  sd->createCharacteristic(UUID_CHR_SCANCTRL, NIMBLE_PROPERTY::WRITE)->setCallbacks(new ScanCtlCb());
+  sd->start();
+
+  NimBLEService* tel = s_server->createService(UUID_SVC_TELEMETRY);
+  s_battery = tel->createCharacteristic(NimBLEUUID((uint16_t)0x2A19), NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+  s_metrics = tel->createCharacteristic(UUID_CHR_METRICS, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+  tel->start();
+
+  NimBLEService* vp = s_server->createService(UUID_SVC_VPET);
+  s_vpet_stats = vp->createCharacteristic(UUID_CHR_VPET_STATS, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+  vp->createCharacteristic(UUID_CHR_VPET_INT, NIMBLE_PROPERTY::WRITE);
+  vp->start();
+
+  NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+  adv->addServiceUUID(UUID_SVC_CONTROL);
+  adv->addServiceUUID(UUID_SVC_SCANDATA);
+  adv->setName("BEE");
+  return true;
+}
+
+static void ble_start(void) {
+  NimBLEDevice::startAdvertising();
+  xTaskCreatePinnedToCore(ble_task, "ble_bridge", 8192, NULL, 5, &s_task, 1);
+  ESP_LOGI(TAG, "advertising as BEE");
+}
+
+static void ble_stop(void) {
+  if (s_task) { vTaskDelete(s_task); s_task = nullptr; }
+  NimBLEDevice::stopAdvertising();
+}
+
+extern const bee_module_t mod_ble_bridge;
+const bee_module_t mod_ble_bridge = {
+  "ble_bridge",
+  CAP_RADIO_BLE,
+  ble_init, ble_start, ble_stop, nullptr, nullptr,
+};

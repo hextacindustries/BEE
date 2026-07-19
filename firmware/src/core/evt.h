@@ -1,0 +1,74 @@
+// core/evt.h — the one canonical record + the bus event that wraps it.
+// ARCHITECTURE §2.1 / §3.1. Everything on the Event Bus is a fixed-size POD; no
+// pointer to caller memory crosses the bus except a ref-counted PSRAM blob handle
+// (bulk PCAP/CSI only). Keep this header dependency-free (plain C types).
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+#include <assert.h>
+
+// ---- Topics (bitmask: a subscriber ORs the ones it wants) --------------------
+typedef enum {
+  TOPIC_OBSERVATION = 1u << 0,  // bee_observation_t from any sensing module
+  TOPIC_VPET        = 1u << 1,  // mood / stats
+  TOPIC_CONFIG      = 1u << 2,  // a config key changed
+  TOPIC_COMMAND     = 1u << 3,  // control op from the phone (ble_bridge)
+  TOPIC_STATUS      = 1u << 4,  // module/system status
+  TOPIC_BLOB        = 1u << 5,  // PSRAM blob handle published (PCAP/CSI bulk)
+} topic_t;
+
+// ---- Canonical observation (ARCHITECTURE §2.1). kind is 1 byte, not a wide enum,
+// so the record fits the budget. Provenance (origin/seq) lives in evt_t, not here:
+// a local sensor never fills it; gossip stamps it when re-publishing peer records.
+typedef enum : uint8_t {
+  OBS_WIFI_AP = 0, OBS_WIFI_STA, OBS_BLE_DEV, OBS_PORT, OBS_CSI_EVENT, OBS_ANOMALY
+} obs_kind_t;
+
+// Flags packed into bee_observation_t.flags.
+enum {
+  OBSF_HIDDEN         = 1u << 0,
+  OBSF_ENCRYPTED      = 1u << 1,  // WEP/WPA/WPA2/WPA3 present (coarse)
+  OBSF_ROGUE_SUSPECT  = 1u << 2,
+};
+
+typedef struct {
+  obs_kind_t kind;      // 1
+  uint8_t    channel;   // 1
+  int8_t     rssi;      // 1
+  uint8_t    _pad;      // 1
+  uint8_t    mac[6];    // 6  AP/STA/BLE addr (or target for OBS_PORT)
+  uint16_t   flags;     // 2
+  uint32_t   ts_ms;     // 4  local monotonic capture time
+  union {                                          // largest arm = ssid[33]
+    struct { char ssid[33]; }                 wifi_ap;
+    struct { uint16_t port; uint8_t proto; }  port;
+    struct { uint16_t appearance; }           ble;
+    struct { int16_t doppler_cq; }            csi;   // compact CSI-derived metric
+  };
+} bee_observation_t;
+static_assert(sizeof(bee_observation_t) <= 52, "observation record too large");
+
+// ---- Small non-observation payloads ----------------------------------------
+typedef struct { uint16_t key; int32_t value; } config_evt_t;   // which key changed
+typedef struct { uint16_t op;  int32_t a, b;  } command_evt_t;  // phone control op
+
+// Ref-counted handle to a bulk buffer parked in a PSRAM ring. The bytes never ride
+// the bus; only this handle does. Producer refs on publish, consumer unrefs on drain.
+typedef struct { uint32_t id; uint16_t len; uint8_t ring; uint8_t _pad; } blob_handle_t;
+
+// ---- The bus event -----------------------------------------------------------
+// topic selects the active union arm. origin_id/seq are provenance: 0 == local;
+// gossip fills them from the frame header when it re-publishes a peer's record.
+typedef struct {
+  uint16_t topic;
+  uint16_t origin_id;
+  uint32_t seq;
+  union {
+    bee_observation_t obs;
+    config_evt_t      config;
+    command_evt_t     command;
+    blob_handle_t     blob;
+    uint8_t           raw[52];
+  } u;
+} evt_t;
+static_assert(sizeof(evt_t) <= 64, "evt_t must stay cheap to copy (<=64B)");

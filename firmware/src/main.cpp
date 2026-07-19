@@ -1,46 +1,43 @@
-// PROJECT BEE - Main Firmware
-// Modular security/recon tool with gamified vpet UI
-// Target: Seeed Studio Xiao ESP32 S3
-
+// PROJECT BEE — firmware entry.
+// Boots the core runtime that must never crash (ARCHITECTURE §1): Event Bus, config,
+// modal Radio Manager, module registry. With every feature module stripped, this
+// still boots, holds the radio idle on the home channel, and heartbeats over serial.
+// Feature modules (wifi_enum, ble_bridge, gossip, ...) land in the registry on top.
 #include <Arduino.h>
-#include <esp_wifi.h>
-#include <esp_now.h>
-#include <BLEDevice.h>
-#include <BLEServer.h>
-
-// TODO: Import modular subsystems
-// #include "wifi_scanner/wifi_scanner.h"
-// #include "ble_scanner/ble_scanner.h"
-// #include "vpet/vpet.h"
-// #include "mesh/gossip.h"
-// #include "security/encryption.h"
-// #include "csi/motion_detection.h"
+#include "core/bus.h"
+#include "core/config.h"
+#include "core/radio.h"
+#include "core/registry.h"
 
 void setup() {
-    Serial.begin(115200);
-    delay(1000);
+  Serial.begin(115200);
+  delay(300);
+  Serial.printf("\n\n\xF0\x9F\x90\x9D PROJECT BEE boot - free heap %u\n",
+                (unsigned)ESP.getFreeHeap());
 
-    Serial.println("\n\n🐝 PROJECT BEE - Initializing...");
-    Serial.printf("Free heap: %d bytes\n", ESP.getFreeHeap());
+  bus_init();
+  config_init();
+  radio_init(config_home_channel());
+  registry_init_all();     // init() each feature; false = disabled cleanly
+  radio_start();           // superframe task begins on Core 0
+  registry_start_all();
 
-    // TODO: Initialize subsystems
-    // wifi_scanner_init();
-    // ble_scanner_init();
-    // vpet_init();
-    // mesh_init();
-    // encryption_init();
-    // csi_init();
-
-    Serial.println("🐝 Ready!");
+  Serial.printf("\xF0\x9F\x90\x9D core up - %u module(s), heap %u\n",
+                registry_count(), (unsigned)ESP.getFreeHeap());
 }
 
 void loop() {
-    // TODO: Main loop coordination
-    // - WiFi scanning
-    // - BLE advertisement
-    // - Gossip mesh processing
-    // - VPet updates
-    // - Low-power mode management
+  registry_tick_all(millis());
 
-    delay(100);
+  static uint32_t last_hb;
+  if (millis() - last_hb > 5000) {
+    last_hb = millis();
+    radio_mode_t m; uint8_t ch;
+    radio_current(&m, &ch);
+    Serial.printf("[hb] heap=%u bus_drops=%u radio_mode=%u ch=%u\n",
+                  (unsigned)ESP.getFreeHeap(), (unsigned)bus_dropped(),
+                  (unsigned)m, (unsigned)ch);
+    registry_log_status();   // per-module counters (wifi_enum aps/pub, ...)
+  }
+  delay(50);
 }

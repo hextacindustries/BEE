@@ -1,0 +1,4 @@
+# Generated per-env sdkconfig — derived from sdkconfig.defaults, regenerated on build.
+# (Delete it to force new defaults to take effect; never hand-edit.)
+sdkconfig.*
+!sdkconfig.defaults

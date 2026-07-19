@@ -1,0 +1,29 @@
+# PROJECT BEE — IDF sdkconfig deltas applied on top of the PlatformIO defaults.
+# Regenerate the effective sdkconfig by deleting firmware/sdkconfig.* and rebuilding.
+
+# Arduino as an IDF component: keep setup()/loop() as the app entry point, and the
+# 1000 Hz tick arduino-esp32 requires (IDF defaults to 100).
+CONFIG_AUTOSTART_ARDUINO=y
+CONFIG_FREERTOS_HZ=1000
+
+# Xiao ESP32-S3 (N8R8) carries 8 MB *octal* PSRAM. On ESP-IDF 4.4 the S3 PSRAM master
+# switch is CONFIG_ESP32S3_SPIRAM_SUPPORT (the generic CONFIG_SPIRAM is the 5.x name and
+# is ignored here). With USE_MALLOC the pool joins the heap so heap_caps(MALLOC_CAP_SPIRAM)
+# works (ARCHITECTURE §3.2). IGNORE_NOTFOUND keeps boot alive if a unit's PSRAM is dead —
+# modules already treat a NULL PSRAM alloc as "disable cleanly".
+CONFIG_ESP32S3_SPIRAM_SUPPORT=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_BOOT_INIT=y
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y
+
+# 8 MB flash, single-image partition table (ARCHITECTURE §3.2).
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+
+# BLE (ble_bridge via NimBLE-Arduino) must coexist with WiFi promiscuous sniffing on
+# the one radio. Enable the BT controller + software coexistence so the phone's BLE
+# link survives the WiFi scan windows (ARCHITECTURE §8.3).
+CONFIG_BT_ENABLED=y
+CONFIG_SW_COEXIST_ENABLE=y

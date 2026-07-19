@@ -4,40 +4,49 @@ Modular C++ firmware for ESP32 S3. Each feature is a self-contained subsystem wi
 
 ## Build & Flash
 
-```bash
-# Install PlatformIO (if not already)
-pip install platformio
+Framework: **dual `arduino, espidf`** (Arduino ergonomics over the full ESP-IDF
+surface). Entry point is `setup()/loop()` via `CONFIG_AUTOSTART_ARDUINO`.
 
-# Build
-pio run
+> **Path gotcha (Windows):** ESP-IDF's build rejects spaces in the project path,
+> and the repo lives under `...\PROJECT BEE\`. A persistent junction `C:\bee`
+> points at the repo; build through it **from PowerShell** (Git Bash resolves the
+> junction back to the spaced path and fails). Create it once with
+> `New-Item -ItemType Junction -Path C:\bee -Target '<repo root>'`.
 
-# Flash via USB-C
-pio run --target upload
+```powershell
+Set-Location 'C:\bee\firmware'
 
-# Monitor serial output
-pio run --target monitor
+pio run                     # build
+pio run --target upload     # flash via USB-C
+pio device monitor          # serial monitor (115200)
 ```
+
+After editing `sdkconfig.defaults`, delete `sdkconfig.xiao_esp32s3` before
+rebuilding so the new defaults take effect.
 
 ## Project Structure
 
 ```
 firmware/
 ├── src/
-│   ├── main.cpp           # Entry point, subsystem initialization
-│   ├── wifi_scanner/      # WiFi enumeration, scanning, deauth
-│   ├── ble_scanner/       # BLE device discovery
-│   ├── network_scanner/   # Network/port scanning (nmap-like)
-│   ├── pcap/              # PCAP packet capture (USB-C streaming)
-│   ├── csi/               # WiFi CSI motion detection
-│   ├── mesh/              # ESP-NOW gossip protocol
-│   ├── encryption/        # Lightweight mesh encryption
-│   ├── vpet/              # VPet personality & stats
-│   ├── ble_server/        # BLE GATT server (phone control)
-│   ├── power/             # Power modes, battery management
-│   ├── storage/           # LittleFS for local logs
-│   └── utils/             # Common utilities
-├── lib/                   # External libraries
-├── platformio.ini         # Build config
+│   ├── main.cpp           # Entry point: boots core, then registry
+│   ├── core/              # The never-crash runtime (ARCHITECTURE §1)
+│   │   ├── bus.*          #   Event Bus — copy-semantics pub/sub over queues
+│   │   ├── evt.h          #   evt_t / bee_observation_t POD definitions
+│   │   ├── config.*       #   NVS-backed config store
+│   │   ├── radio.*        #   modal Radio Manager — sole owner of esp_wifi_*
+│   │   ├── rx.*           #   promiscuous RX pump (Core-0 copy-only → ring)
+│   │   ├── module.h       #   bee_module_t interface every feature implements
+│   │   └── registry.*     #   static module table (one line = one feature)
+│   ├── proto/             # Shared serializers
+│   │   └── tlv.*          #   ONE TLV vocab for BLE ScanStream + gossip
+│   ├── mod/               # Feature modules — each deletable in isolation
+│   │   ├── wifi_enum/     #   promiscuous hop → PSRAM dedup → bus  (step 2)
+│   │   └── ble_bridge/    #   NimBLE GATT peripheral, Queen link   (step 2)
+│   │       └── ...        #   gossip, vpet, pcap, csi, deauth land here next
+│   └── ...
+├── platformio.ini         # Build config (dual arduino+espidf)
+├── sdkconfig.defaults      # IDF config deltas (PSRAM, coexist, partitions)
 └── partitions.csv         # Flash partition scheme
 ```
 
@@ -58,7 +67,9 @@ This allows:
 
 ### MVP (Launch)
 - [x] Project structure
-- [ ] WiFi enumeration (SSID, MAC, RSSI)
+- [x] Core runtime — Event Bus, modal Radio Manager, module registry, config (step 1)
+- [x] WiFi enumeration (SSID, MAC, RSSI) — promiscuous hop → PSRAM dedup → bus (step 2)
+- [x] BLE GATT server (phone control) — NimBLE peripheral, TLV ScanStream (step 2)
 - [ ] Network scanning (nmap-like)
 - [ ] Deauth frame injection (PoC)
 - [ ] BLE scanning
@@ -67,7 +78,6 @@ This allows:
 - [ ] ESP-NOW gossip mesh
 - [ ] Lightweight encryption
 - [ ] VPet system
-- [ ] BLE GATT server (phone control)
 
 ### Post-Launch (v1.1+)
 - [ ] DNS sniffing
@@ -83,14 +93,11 @@ This allows:
 
 ## Configuration
 
-Edit `src/config.h` to toggle features:
-```cpp
-#define ENABLE_WIFI_SCANNER 1
-#define ENABLE_CSI_DETECTION 1
-#define ENABLE_MESH 1
-#define ENABLE_PCAP_STREAMING 1
-// etc.
-```
+Features are enabled by presence in the module registry, not compile flags. To drop a
+feature, delete its `mod/<name>/` folder and its one line in
+[`src/core/registry.cpp`](src/core/registry.cpp) — the core still boots. Runtime settings
+(home channel, scan intensity, ethics gates) live in the NVS-backed `core/config` store
+and are set over BLE (Config characteristic) or at boot defaults.
 
 ## Power Modes
 
