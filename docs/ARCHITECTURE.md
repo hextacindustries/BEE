@@ -321,34 +321,48 @@ value event — it goes to a PSRAM ring and only a *handle* is published.
   labels do not always match ESP32-S3 GPIOs), not from the default-SPI assumption.
 
 ### 2.13 BadUSB / HID Injection (`mod/badusb`, optional)
-- **In:** DuckyScript payloads in LittleFS (`/ducky/*.txt`, loaded at flash time or
-  pushed over BLE); an **arm gate** (hard flag + UX confirm, like `deauth`) and a
-  run/stop command from the app.
-- **Out:** USB HID keyboard/mouse reports to the host the BEE is plugged into; run
-  status/progress events on the bus.
+- **In:** DuckyScript payloads. **[DRIFT: see "as-built" note below.]** An **arm gate** (hard
+  flag + UX confirm, like `deauth`; `CFG_BADUSB_ARMED`, local-only via USB/serial config,
+  never over BLE — see `ble_bridge` cfg_key_is_gated() denylist, line 152) and a run/stop
+  command from the app.
+- **Out:** USB HID keyboard/mouse reports to the host the BEE is plugged into (real HID
+  build only); run status/progress events on the bus.
 - **Contract:** claims **USB in HID mode** — mutually exclusive with `pcap`'s CDC-ACM
   (§2.6). Parses DuckyScript (`STRING`, `DELAY`, `GUI/CTRL/ALT/SHIFT` combos, `REM`, raw
-  keycodes) on Core 1 and emits HID reports via TinyUSB. Payloads live in LittleFS, never
-  the PSRAM/PCAP ring. `caps = USES_USB`; no radio, no bus producers beyond status — fully
-  removable, nothing else references USB HID.
+  keycodes) on Core 1 and emits HID reports via TinyUSB (real build only). `caps = USES_USB`;
+  no radio, no bus producers beyond status — fully removable, nothing else references USB HID.
 - **Core:** 1.
 - **USB is a modal resource — mirror the radio (§0).** CDC-ACM (PCAP + serial console)
   and HID (BadUSB) are two mutually-exclusive *roles* of the one USB-C port; charging is
-  electrical and works in either. The role is a boot-honored NVS flag (`usb.mode =
-  cdc|hid`), default **cdc**. Switching re-enumerates the device; **MVP switches via the
-  flag + a controlled re-enumeration** (a quick reboot into the target role is the robust
-  path) because runtime composite CDC↔HID swapping under TinyUSB is fiddly and eats
-  debugging days. Payload finishes → revert to `cdc`. Seamless no-reboot switching is
-  v1.1 (§9). This preserves a clean "one active USB consumer" rule, the exact analogue of
-  the radio's "one active WiFi consumer."
+  electrical and works in either. The role is a boot-honored NVS flag (`CFG_USB_MODE`,
+  default **cdc**). Switching re-enumerates the device; **MVP switches via the flag + a
+  controlled re-enumeration** (a quick reboot into the target role is the robust path)
+  because runtime composite CDC↔HID swapping under TinyUSB is fiddly and eats debugging
+  days. Payload finishes → revert to `cdc`. Seamless no-reboot switching is v1.1 (§9). This
+  preserves a clean "one active USB consumer" rule, the exact analogue of the radio's "one
+  active WiFi consumer."
 - **Fire it from your pocket.** Radio/BLE is independent of the USB role, so the Queen
   phone can arm and trigger a payload over BLE *while the BEE is plugged into the target*
   — same `EVT_COMMAND` plumbing as every other control, no new mechanism.
-- **Ethics/legal:** ships **disabled**, requires explicit per-session arm, runs only
-  user-loaded scripts against a machine you own or have consent to test. Keystroke
-  injection into arbitrary venue machines is exactly what the Goons shut down — a
-  proof-of-concept control like `deauth` (§2.4), never auto-fire. Self-logs every run. An
-  optional physical-button trigger, if fitted, must use a safe GPIO from §3.4.
+- **Ethics/legal:** ships **disabled**, requires explicit per-session arm (local config
+  only, not over BLE), runs only user-loaded scripts against a machine you own or have
+  consent to test. Keystroke injection into arbitrary venue machines is exactly what the
+  Goons shut down — a proof-of-concept control like `deauth` (§2.4), never auto-fire.
+  Self-logs every run. An optional physical-button trigger, if fitted, must use a safe
+  GPIO from §3.4.
+- **⚠ As-built (v1.0 interim state):** The current build is **hardware-CDC** (Serial console
+  + PCAP streaming). `mod/badusb` ships here too, but as an **audited dry-run engine**: it
+  parses DuckyScript and logs (WARN level) the keystrokes it would send; **no CDC unit can
+  inject actual HID reports.** Real HID keystroke injection requires the `-DBEE_BADUSB_HID`
+  compile-time flag and a full **TinyUSB bring-up at the sdkconfig level**
+  (`CONFIG_TINYUSB_ENABLED`, per-env sdkconfig, IDF 4.4 dual arduino+espidf build) — this
+  work is **deferred to v1.1** (§9) because flipping `-DARDUINO_USB_MODE` alone leaves
+  Serial/USB undefined under the current build stack. **Payload storage drift:** §2.13 design
+  stated `LittleFS (/ducky/*.txt)`, but arduino-esp32's LittleFS does not link under our
+  IDF 4.4 sdkconfig (see §2.10 note on LittleFS-vs-NVS). The as-built code uses a RAM
+  buffer instead; BLE-push into the buffer is the MVP path. When HID/TinyUSB lands (v1.1),
+  the payload store can migrate back to LittleFS or stay RAM-only depending on the project's
+  post-launch needs.
 
 ---
 
@@ -694,9 +708,10 @@ flashing covers the 50 units, so it's a safe cut.
 - L2CAP CoC bulk BLE channel — notification-chunking suffices for MVP volumes.
 - OTA-over-BLE — flash budget on 8 MB; USB-C flashing covers launch.
 - Concurrent multi-consumer WiFi (CSI + enum together) — needs the full scheduler.
-- Seamless runtime USB mode switch (CDC↔HID composite, no re-enumeration/reboot) — fiddly
-  under TinyUSB; MVP switches via the `usb.mode` NVS flag + re-enumeration (§2.13). The
-  BadUSB module itself ships in v1.0 (optional).
+- **BadUSB HID/TinyUSB build** (real keystroke injection) — sdkconfig-level bring-up for
+  TinyUSB/HID under IDF 4.4 dual arduino+espidf; v1.0 ships `mod/badusb` as audited dry-run
+  engine only (parses, logs, no injection). Seamless no-reboot USB CDC↔HID mode switching is
+  also v1.1 (see §2.13).
 - DNS sniffing, rogue-AP heuristics, geolocation, raid boss, leaderboard — post-launch per
   the roadmap; each attaches as a new module + new TLV type with **no core changes**,
   which is the whole point of the bus/gossip design.

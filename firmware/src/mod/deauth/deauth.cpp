@@ -163,6 +163,9 @@ static void deauth_task(void*) {
 static bool deauth_init(void) {
   s_sub = bus_subscribe(TOPIC_COMMAND, 8);
   if (!s_sub) { ESP_LOGE(TAG, "bus_subscribe failed"); return false; }
+  // PER-SESSION ethics gate: never let test_mode survive a power-cycle (a unit armed on the
+  // bench then handed out must boot disarmed). Clear only when actually set, to spare flash.
+  if (config_get_bool(CFG_DEAUTH_TEST_MODE, false)) config_set_bool(CFG_DEAUTH_TEST_MODE, false);
   return true;
 }
 

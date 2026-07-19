@@ -20,6 +20,7 @@ typedef enum : uint16_t {
   CFG_PCAP_CHANNEL,       // channel pcap dwells on while armed (0 = home channel)
   CFG_NETSCAN_ENABLED,    // netscan STA-connect + port scan on/off (opt-in, default off)
   CFG_NETSCAN_OPEN_ONLY,  // 1 = only ever auto-connect to OPEN APs (default 1; safety rail)
+  CFG_BADUSB_ARMED,       // hard arm gate for HID injection; false unless explicitly armed
 } config_key_t;
 
 void config_init(void);

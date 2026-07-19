@@ -148,7 +148,8 @@ class CmdCb : public NimBLECharacteristicCallbacks {
 // bonded+encrypted link). Same hard-gate model as deauth/badusb — do not relax.
 static bool cfg_key_is_gated(uint16_t key) {
   return key == CFG_DEAUTH_TEST_MODE   // deauth ethics gate
-      || key == CFG_USB_MODE;          // CDC↔HID switch = BadUSB modal enabler
+      || key == CFG_USB_MODE           // CDC↔HID switch = BadUSB modal enabler
+      || key == CFG_BADUSB_ARMED;      // BadUSB arm gate (RUN order still rides BLE; arm doesn't)
 }
 
 // Phone config write → NVS set (config_set publishes EVT_CONFIG itself).

@@ -78,6 +78,7 @@ This allows:
 - [x] ESP-NOW gossip mesh — seen-cache dedup, TTL relay, batched TLV frames (step 3)
 - [x] Lightweight encryption — swarm-key AES-128-GCM sealed gossip (step 3)
 - [x] VPet system (step 4)
+- [x] BadUSB / DuckyScript injection (PoC, dry-run in CDC build; real HID mode v1.1)
 
 ### Post-Launch (v1.1+)
 - [ ] DNS sniffing
@@ -89,6 +90,7 @@ This allows:
 - [ ] Packet-level statistics
 - [ ] Bluetooth fuzzing
 - [ ] OTA firmware updates
+- [ ] Seamless USB CDC↔HID modal switching (MVP switches via reboot/re-enumeration)
 - [ ] HelTec board support
 
 ## Configuration
