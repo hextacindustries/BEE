@@ -118,14 +118,38 @@ class CmdCb : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* c) override {
     std::string v = c->getValue();
     if (v.size() < 2) return;
+    uint16_t op = (uint8_t)v[0] | ((uint8_t)v[1] << 8);
     evt_t e = {};
     e.topic = TOPIC_COMMAND;
-    e.u.command.op = (uint8_t)v[0] | ((uint8_t)v[1] << 8);
-    if (v.size() >= 6)  memcpy(&e.u.command.a, v.data() + 2, 4);
-    if (v.size() >= 10) memcpy(&e.u.command.b, v.data() + 6, 4);
+    if (op == CMD_DEAUTH_FIRE) {
+      // The deauth arm carries a full target — its wire layout MUST match deauth_cmd_t
+      // byte-for-byte (op, bssid[6], client[6], channel, count = 16 B), NOT the generic
+      // command_evt_t {op,a,b} layout, or do_fire reads the target from the wrong offsets
+      // (and the audit log prints a target that never went on air).
+      if (v.size() < 16) return;
+      e.u.deauth.op = op;
+      memcpy(e.u.deauth.bssid,  v.data() + 2, 6);
+      memcpy(e.u.deauth.client, v.data() + 8, 6);
+      e.u.deauth.channel = (uint8_t)v[14];
+      e.u.deauth.count   = (uint8_t)v[15];
+    } else {
+      e.u.command.op = op;
+      if (v.size() >= 6)  memcpy(&e.u.command.a, v.data() + 2, 4);
+      if (v.size() >= 10) memcpy(&e.u.command.b, v.data() + 6, 4);
+    }
     bus_publish(TOPIC_COMMAND, &e);
   }
 };
+
+// Config keys that are ethics/weapon gates: NEVER settable over this plaintext,
+// unauthenticated CONFIG characteristic — otherwise any device in BLE range could write
+// CFG_DEAUTH_TEST_MODE=1 and arm the deauth PoC with no consent (an open-air arming
+// vector). These require a physically-present operator (USB/serial config or a future
+// bonded+encrypted link). Same hard-gate model as deauth/badusb — do not relax.
+static bool cfg_key_is_gated(uint16_t key) {
+  return key == CFG_DEAUTH_TEST_MODE   // deauth ethics gate
+      || key == CFG_USB_MODE;          // CDC↔HID switch = BadUSB modal enabler
+}
 
 // Phone config write → NVS set (config_set publishes EVT_CONFIG itself).
 class CfgCb : public NimBLECharacteristicCallbacks {
@@ -133,6 +157,10 @@ class CfgCb : public NimBLECharacteristicCallbacks {
     std::string v = c->getValue();
     if (v.size() < 6) return;
     uint16_t key = (uint8_t)v[0] | ((uint8_t)v[1] << 8);
+    if (cfg_key_is_gated(key)) {                       // reject remote arming of a weapon gate
+      ESP_LOGW(TAG, "REFUSED config key %u over BLE (ethics gate; set locally only)", key);
+      return;
+    }
     int32_t val; memcpy(&val, v.data() + 2, 4);
     config_set_u32((config_key_t)key, (uint32_t)val);
   }
@@ -158,7 +186,7 @@ static bool ble_init(void) {
   s_sub = bus_subscribe(TOPIC_OBSERVATION | TOPIC_VPET, 64);
   if (!s_sub) { ESP_LOGE(TAG, "bus_subscribe failed"); return false; }
 
-  NimBLEDevice::init("BEE");
+  if (!NimBLEDevice::getInitialized()) NimBLEDevice::init("BEE");  // shared controller (also ble_scan)
   NimBLEDevice::setMTU(BLE_MTU);
   NimBLEDevice::setPower(ESP_PWR_LVL_P9);
   s_server = NimBLEDevice::createServer();

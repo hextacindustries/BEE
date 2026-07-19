@@ -71,8 +71,8 @@ This allows:
 - [x] WiFi enumeration (SSID, MAC, RSSI) — promiscuous hop → PSRAM dedup → bus (step 2)
 - [x] BLE GATT server (phone control) — NimBLE peripheral, TLV ScanStream (step 2)
 - [ ] Network scanning (nmap-like)
-- [ ] Deauth frame injection (PoC)
-- [ ] BLE scanning
+- [x] Deauth frame injection (PoC)
+- [x] BLE scanning
 - [ ] PCAP real-time streaming (USB-C)
 - [x] CSI motion detection (step 5)
 - [x] ESP-NOW gossip mesh — seen-cache dedup, TTL relay, batched TLV frames (step 3)

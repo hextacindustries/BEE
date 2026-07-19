@@ -187,22 +187,36 @@ value event — it goes to a PSRAM ring and only a *handle* is published.
   SYN-stealth or OS fingerprinting in MVP (v1.1).
 
 ### 2.4 Deauth TX (`mod/deauth`)
-- **In:** target BSSID/client (from app), **test-mode gate** (hard flag + UX confirm).
-- **Out:** TX status events; `EVT_OBSERVATION{OBS_ANOMALY}` when observing others' deauth.
-- **Contract:** requests a short `RADIO_WIFI` raw-TX slice on a channel. **Refuses to
-  arm unless `deauth.test_mode == true`.** Rate-limited, bounded burst, self-logs every
-  TX. Absent module = feature gone.
-- **Core:** 0 for TX timing (short), orchestration on 1.
+- **In:** `CMD_DEAUTH_FIRE` command from ble_bridge (explicit target BSSID/client/channel),
+  **test-mode gate** (hard flag + per-session confirm via `CFG_DEAUTH_TEST_MODE`).
+- **Out:** TX status counters; `EVT_OBSERVATION{OBS_ANOMALY}` when observing others' deauth.
+- **Contract:** requests a short high-priority `RADIO_WIFI_RAWTX` slice (priority 13). Never
+  auto-targets; target must arrive explicitly as a command. **Refuses to arm/fire unless
+  `CFG_DEAUTH_TEST_MODE == true`.** Rate-limited (500 ms between orders), bounded burst
+  (max 8 frames/order), self-logs every fire (WARN audit line: target, count, TX result).
+  Absent module = feature gone.
+- **Technical:** The ESP-IDF WiFi stack's `ieee80211_raw_frame_sanity_check` blocks spoofed
+  source MACs by default; the module overrides it to allow frame injection, paired with the
+  linker flag `-Wl,--allow-multiple-definition` in `platformio.ini` (entry order places the
+  override before the libc archive). Promiscuous mode is auto-enabled for `RADIO_WIFI_RAWTX`
+  by `radio.cpp::apply()` to support raw-frame emission.
+- **Core:** 0 for TX timing (burst transmitted in slice callback, ISR-like), orchestration
+  on 1 (gating, command handling).
 - **Ethics/legal:** ships disabled; explicit enable each session; never auto-targets — a
   proof-of-concept control, not a weapon, per project intent (Goons monitor the venue).
 
 ### 2.5 BLE Scanning (`mod/ble_scan`)
 - **In:** scan enable/interval.
 - **Out:** `EVT_OBSERVATION{OBS_BLE_DEV}` + small ad payload inline.
-- **Contract:** BLE controller in **observer** role. Coexists with WiFi via the
-  coexistence layer but yields to `ble_bridge` — if the phone is transferring, scan
-  interval backs off. Removable with no effect.
+- **Contract:** BLE controller in **observer** role (passive, no scan requests). Coexists
+  with WiFi via the coexistence layer; holds no radio lease (runs through BLE coexistence
+  layer). Removable with no effect.
 - **Core:** 1.
+- **Critical ordering:** `ble_scan` **must start after `ble_bridge`** in the module registry.
+  If `ble_scan::init()` calls `NimBLEDevice::init()` before `ble_bridge` has registered
+  the GATT server, `ble_gatts_start()` aborts and the BEE fails to boot. The implementation
+  is defensive (`if (!NimBLEDevice::getInitialized())`), but the registry enforces the
+  order for safety.
 - **Note:** `ble_scan` (observer) and `ble_bridge` (GATT peripheral) share one BLE
   controller; both live behind one BLE subsystem lock that arbitrates scan vs advertise/connect.
 

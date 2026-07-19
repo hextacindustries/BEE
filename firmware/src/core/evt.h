@@ -52,9 +52,21 @@ static_assert(sizeof(bee_observation_t) <= 52, "observation record too large");
 typedef struct { uint16_t key; int32_t value; } config_evt_t;   // which key changed
 typedef struct { uint16_t op;  int32_t a, b;  } command_evt_t;  // phone control op
 
+// Deauth fire order (ARCHITECTURE §2.4). Shares TOPIC_COMMAND with command_evt_t: `op`
+// sits at offset 0 in both union arms, so a consumer dispatches on command.op and then
+// reinterprets as deauth when op == CMD_DEAUTH_FIRE. Target is explicit — never auto-filled.
+typedef struct {
+  uint16_t op;            // == CMD_DEAUTH_FIRE
+  uint8_t  bssid[6];      // AP being spoofed (addr2/addr3)
+  uint8_t  client[6];     // victim STA (addr1); FF:FF:FF:FF:FF:FF = broadcast deauth
+  uint8_t  channel;       // channel to burst on
+  uint8_t  count;         // frames to send (clamped to the module's bounded burst)
+} deauth_cmd_t;
+
 // Phone control ops carried in command_evt_t.op (TOPIC_COMMAND).
 typedef enum : uint16_t {
   CMD_VPET_INTERACT = 0x0010,   // user tapped/pet the bee (ble_bridge → vpet)
+  CMD_DEAUTH_FIRE   = 0x0020,   // explicit deauth order (gated by deauth.test_mode)
 } command_op_t;
 
 // ---- VPet (ARCHITECTURE §2.12 / mod/vpet) -----------------------------------
@@ -96,6 +108,7 @@ typedef struct {
     bee_observation_t obs;
     config_evt_t      config;
     command_evt_t     command;
+    deauth_cmd_t      deauth;
     vpet_evt_t        vpet;
     blob_handle_t     blob;
     uint8_t           raw[52];

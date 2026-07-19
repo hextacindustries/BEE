@@ -56,8 +56,11 @@ static void wifi_bring_up(void) {
 // The one place that touches mode/channel/promiscuous. Only re-applies on change.
 static void apply(radio_mode_t mode, uint8_t ch) {
   if (mode == s_cur_mode && ch == s_cur_ch) return;
-  bool want_promisc = (mode == RADIO_WIFI_PROMISC);
-  if (want_promisc != (s_cur_mode == RADIO_WIFI_PROMISC))
+  // Promiscuous must be on for raw 802.11 injection too (esp_wifi_80211_tx), so RAWTX
+  // shares the promiscuous data-plane with PROMISC — deauth transmits inside its slice.
+  bool want_promisc = (mode == RADIO_WIFI_PROMISC || mode == RADIO_WIFI_RAWTX);
+  bool have_promisc = (s_cur_mode == RADIO_WIFI_PROMISC || s_cur_mode == RADIO_WIFI_RAWTX);
+  if (want_promisc != have_promisc)
     esp_wifi_set_promiscuous(want_promisc);
   if (ch != s_cur_ch)
     esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);

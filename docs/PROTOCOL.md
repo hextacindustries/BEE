@@ -73,6 +73,32 @@ Body:
   - Message (variable, max ~200 bytes)
 ```
 
+## Command Operations (phone → device over BLE)
+
+Commands are written to the **Control Service's `Command` characteristic** (`BEE00101`).
+Each command is a `{op(u16), a(i32), b(i32)}` triplet; some commands reinterpret the
+struct for their specific needs. Firmware source of truth is
+[`firmware/src/core/evt.h`](../firmware/src/core/evt.h) (`command_op_t` and specialized
+structures like `deauth_cmd_t`).
+
+| Op | Name | Struct | Notes |
+|-----|------|--------|-------|
+| `0x0010` | `CMD_VPET_INTERACT` | generic `command_evt_t` | user tapped/pet the bee |
+| `0x0020` | `CMD_DEAUTH_FIRE` | `deauth_cmd_t` (below) | explicit deauth TX order (requires `CFG_DEAUTH_TEST_MODE`) |
+
+**deauth_cmd_t** (op=`0x0020`, 14 bytes total):
+```c
+typedef struct {
+  uint16_t op;           // == 0x0020
+  uint8_t  bssid[6];     // AP being spoofed (addr2/addr3 in frame)
+  uint8_t  client[6];    // victim STA (addr1); FF:FF:FF:FF:FF:FF = broadcast
+  uint8_t  channel;      // channel to burst on (0 = home channel)
+  uint8_t  count;        // frames to send (clamped to 8; 0 = default burst)
+} deauth_cmd_t;
+```
+Gated by `CFG_DEAUTH_TEST_MODE` (must be armed before each fire). Every burst is audit-logged
+(target, count, TX result). Rate-limited (500 ms min between orders). See ARCHITECTURE.md §2.4.
+
 ## TLV Record Vocabulary (shared serializer)
 
 The gossip payload body **and** the BLE `ScanStream` carry the same records, so one
