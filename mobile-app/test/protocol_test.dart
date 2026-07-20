@@ -120,6 +120,60 @@ void main() {
       expect(o.anomClass, 'flood'); // no source data → generic
     });
 
+    test('TLV_ANOM pwnagotchi sniffer: subtype 2, device MAC, cool tint', () {
+      final rec = Uint8List.fromList([
+        0x06, 0x0C, //
+        0xDE, 0xAD, 0xBE, 0xEF, 0xDE, 0xAD, // pwnagotchi fixed source MAC
+        0x00, 0x00, // intensity 0 (not a flood)
+        0x07, // channel 7
+        0xCB, // rssi -53
+        0x02, // subtype = pwnagotchi
+        0x00, // sources 0
+      ]);
+      final o = decodeTlv(rec, 0).obs!;
+      expect(o.anomKind, AnomSubtype.pwnagotchi);
+      expect(o.anomIsFlood, isFalse);
+      expect(o.anomIsHot, isFalse); // informational, not a threat to us
+      expect(o.anomHeadline, 'PWNAGOTCHI');
+      expect(o.macString, 'DE:AD:BE:EF:DE:AD');
+    });
+
+    test('TLV_ANOM pineapple sniffer: subtype 3, OUI hint badge, hot', () {
+      final rec = Uint8List.fromList([
+        0x06, 0x0C, //
+        0x00, 0x13, 0x37, 0x11, 0x22, 0x33, // Hak5 leet OUI source
+        0x00, 0x00, //
+        0x01, // channel 1
+        0xC0, // rssi -64
+        0x03, // subtype = pineapple
+        0x00, //
+      ]);
+      final o = decodeTlv(rec, 0).obs!;
+      expect(o.anomKind, AnomSubtype.pineapple);
+      expect(o.anomIsHot, isTrue);
+      expect(o.anomBadge, 'oui hint');
+      expect(o.anomLabel, 'PINEAPPLE? · oui hint');
+    });
+
+    test('TLV_ANOM multi-SSID/KARMA sniffer: subtype 4, SSID count in intensity', () {
+      final rec = Uint8List.fromList([
+        0x06, 0x0C, //
+        0x38, 0xA0, 0x67, 0xA9, 0x82, 0x91, // the evil-twin BSSID
+        0x08, 0x00, // intensity = 8 distinct SSIDs
+        0x06, // channel 6
+        0xBE, // rssi -66
+        0x04, // subtype = multiSsid
+        0x00, // sources unused
+      ]);
+      final o = decodeTlv(rec, 0).obs!;
+      expect(o.anomKind, AnomSubtype.multiSsid);
+      expect(o.anomIsFlood, isFalse);
+      expect(o.anomIsHot, isTrue);
+      expect(o.anomIntensity, 8);
+      expect(o.anomBadge, '8 ssids');
+      expect(o.anomLabel, 'MULTI-SSID / KARMA · 8 ssids');
+    });
+
     test('TLV_MOOD: mood + 4 stats (forage/alertness/bond/reson) + stasis', () {
       // byte order (tlv_encode_vpet): mood, forage, alertness, bond, resonance, stasis.
       final rec = Uint8List.fromList([
@@ -230,6 +284,20 @@ void main() {
     test('simple command op is little-endian u16', () {
       final b = buildCommand(BeeCommand.netscanStart);
       expect(b, [0x30, 0x00]); // 0x0030 LE
+    });
+
+    test('netscan preset rides the START command a operand (i32 LE)', () {
+      // Full scan → a = 0.
+      expect(buildCommand(BeeCommand.netscanStart, a: ScanPreset.full.arg),
+          [0x30, 0x00, 0x00, 0x00, 0x00, 0x00]);
+      // HTTP → a = 80 (0x50).
+      expect(ScanPreset.http.arg, 80);
+      expect(buildCommand(BeeCommand.netscanStart, a: ScanPreset.http.arg),
+          [0x30, 0x00, 0x50, 0x00, 0x00, 0x00]);
+      // Ping → a = -1 (two's-complement i32, all 0xFF).
+      expect(ScanPreset.ping.arg, -1);
+      expect(buildCommand(BeeCommand.netscanStart, a: ScanPreset.ping.arg),
+          [0x30, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]);
     });
 
     test('deauthFire is the 16-byte target struct', () {

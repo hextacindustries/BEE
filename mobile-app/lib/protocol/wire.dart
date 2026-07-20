@@ -79,6 +79,28 @@ enum StealthPreset {
   }
 }
 
+/// Netscan scan presets — carried in the CMD_NETSCAN_START `a` operand (command_evt_t.a).
+/// MIRRORS the encoding netscan.cpp reads: 0 = full common-port scan, -1 = host discovery
+/// (ping), >0 = single TCP-port sweep of that port. Firmware is authoritative. On older
+/// firmware that ignores `a`, any preset harmlessly degrades to the full scan.
+enum ScanPreset {
+  full('Full scan', 0, 'Common ports on the gateway + every live host on the /24'),
+  ping('Ping sweep', -1, 'Host discovery — which devices are up (TCP-based)'),
+  http('HTTP', 80, 'Web servers — TCP 80 across the subnet'),
+  https('HTTPS', 443, 'TLS web servers — TCP 443'),
+  ssh('SSH', 22, 'Remote shells — TCP 22'),
+  rdp('RDP', 3389, 'Windows remote desktop — TCP 3389'),
+  smb('SMB', 445, 'Windows file sharing — TCP 445'),
+  telnet('Telnet', 23, 'Legacy remote shells — TCP 23'),
+  smtp('SMTP', 25, 'Mail servers — TCP 25'),
+  dns('DNS', 53, 'Resolvers (TCP 53 — zone-transfer capable)');
+
+  const ScanPreset(this.label, this.arg, this.blurb);
+  final String label;
+  final int arg; // the command_evt_t.a value the firmware reads
+  final String blurb;
+}
+
 /// Build the Command-characteristic payload for a simple op with optional i32 operands.
 /// Layout {op:u16, a:i32, b:i32} — a/b omitted when null (firmware reads them only if
 /// present). Do NOT use this for deauthFire — use [buildDeauthFire].

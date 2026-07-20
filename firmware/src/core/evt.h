@@ -32,11 +32,16 @@ enum {
 };
 
 // OBS_ANOMALY subtype (bee_observation_t.anom.subtype). What kind of anomaly the sensing
-// module flagged — today only wifi_enum's deauth/disassoc flood detector produces these.
-// New subtypes (rogue-AP, CSI intrusion) slot in here without a wire change.
+// module flagged. wifi_enum produces all of these today (flood detector + rogue-device
+// sniffers). New subtypes (CSI intrusion, etc.) slot in here without a wire change — the
+// 12-byte TLV_ANOM already carries this byte. flags(=intensity) meaning is per-subtype:
+// deauth/disassoc → frames-in-window; multi-SSID → distinct SSID count; pwn/pineapple → 0.
 typedef enum : uint8_t {
-  ANOM_DEAUTH   = 0,   // deauth-frame (fc 0xC0) flood dominant
-  ANOM_DISASSOC = 1,   // disassoc-frame (fc 0xA0) flood dominant
+  ANOM_DEAUTH     = 0,   // deauth-frame (fc 0xC0) flood dominant
+  ANOM_DISASSOC   = 1,   // disassoc-frame (fc 0xA0) flood dominant
+  ANOM_PWNAGOTCHI = 2,   // pwnagotchi beacon — src addr2 == de:ad:be:ef:de:ad (hard signature)
+  ANOM_PINEAPPLE  = 3,   // beacon from a suspicious OUI (Pineapple/rogue vendor; spoofable hint)
+  ANOM_MULTISSID  = 4,   // one BSSID advertising many SSIDs — KARMA / Evil-Twin behaviour
 } anom_subtype_t;
 
 typedef struct {

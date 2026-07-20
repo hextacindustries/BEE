@@ -103,6 +103,7 @@ Future<void> _netscanPicker(BuildContext context, Observation ap) async {
   final showPass = hidden || ap.isEncrypted;
   final security = ap.isEncrypted ? '🔒 secured' : (hidden ? 'hidden' : 'open');
   var obscure = true;
+  var preset = ScanPreset.full;
   final go = await showDialog<bool>(
     context: context,
     builder: (ctx) => StatefulBuilder(
@@ -137,9 +138,23 @@ Future<void> _netscanPicker(BuildContext context, Observation ap) async {
                 ),
                 onSubmitted: (_) => Navigator.pop(ctx, true),
               ),
+            const SizedBox(height: 14),
+            DropdownButtonFormField<ScanPreset>(
+              initialValue: preset,
+              isExpanded: true,
+              decoration: const InputDecoration(labelText: 'Scan type'),
+              items: [
+                for (final p in ScanPreset.values)
+                  DropdownMenuItem(value: p, child: Text(p.label)),
+              ],
+              onChanged: (p) => setLocal(() => preset = p ?? ScanPreset.full),
+            ),
+            const SizedBox(height: 6),
+            Text(preset.blurb,
+                style: const TextStyle(fontSize: 10.5, color: Colors.white38)),
             const SizedBox(height: 12),
             const Text(
-              '⚠️ The BEE leaves the swarm to join this network, then port-scans the LAN. '
+              '⚠️ The BEE leaves the swarm to join this network, then scans the LAN. '
               'The passphrase is sent over the bonded (encrypted) BLE link — still, only '
               'scan a network you own.',
               style: TextStyle(fontSize: 11, color: Colors.white54),
@@ -168,9 +183,11 @@ Future<void> _netscanPicker(BuildContext context, Observation ap) async {
         const SnackBar(content: Text('Passphrase required for a secured network.')));
     return;
   }
-  final ok = await bee.startNetscanOn(ssid, pass);
+  final ok = await bee.startNetscanOn(ssid, pass, preset: preset);
   messenger.showSnackBar(SnackBar(
-    content: Text(ok ? 'Netscan started on "$ssid"…' : 'Failed to start netscan.'),
+    content: Text(ok
+        ? '${preset.label} started on "$ssid"…'
+        : 'Failed to start netscan.'),
   ));
 }
 
@@ -1012,9 +1029,9 @@ class _SwarmScreen extends StatelessWidget {
 class _AlertsDashboard extends StatelessWidget {
   const _AlertsDashboard();
 
-  // Severity tint: a band-wide (broadcast/carpet) spoof reads hotter than a single targeted
-  // source; both are red-family, targeted a touch cooler.
-  Color _tint(Observation o) => o.anomClass == 'broadcast' ? _red : _orange;
+  // Severity tint: rogue APs (Pineapple/KARMA) and band-wide carpet spoofs read hot; a lone
+  // pwnagotchi or a single targeted source is cooler.
+  Color _tint(Observation o) => o.anomIsHot ? _red : _orange;
 
   String _age(int s) => s < 60 ? '${s}s ago' : '${s ~/ 60}m ${s % 60}s ago';
 
@@ -1038,8 +1055,9 @@ class _AlertsDashboard extends StatelessWidget {
               child: Padding(
                 padding: EdgeInsets.all(32),
                 child: Text(
-                  'No threats detected.\n\nThe BEE flags deauth/disassoc floods automatically '
-                  'as it channel-hops — alerts land here the moment one is seen.',
+                  'No threats detected.\n\nThe BEE flags deauth/disassoc floods and sniffs for '
+                  'other gear — pwnagotchis, Pineapples, KARMA/evil-twin APs — automatically '
+                  'as it channel-hops. Alerts land here the moment one is seen.',
                   textAlign: TextAlign.center,
                   style: TextStyle(fontSize: 11.5, height: 1.6, color: _muted),
                 ),
@@ -1048,8 +1066,8 @@ class _AlertsDashboard extends StatelessWidget {
           }
           final channels = alerts.map((a) => a.obs.channel).toSet()
             ..removeWhere((c) => c == 0);
-          final broadcast =
-              alerts.where((a) => a.obs.anomClass == 'broadcast').length;
+          // Rogue gear sniffed nearby (pwnagotchi/pineapple/karma) vs deauth-style floods.
+          final devices = alerts.where((a) => !a.obs.anomIsFlood).length;
           return ListView(
             padding: const EdgeInsets.fromLTRB(14, 12, 14, 20),
             children: [
@@ -1061,7 +1079,7 @@ class _AlertsDashboard extends StatelessWidget {
                       child: _summary('CHANNELS HIT',
                           channels.isEmpty ? '—' : channels.join(' '), _amber)),
                   const SizedBox(width: 10),
-                  Expanded(child: _summary('CARPET', '$broadcast', _orange)),
+                  Expanded(child: _summary('GEAR NEARBY', '$devices', _orange)),
                 ],
               ),
               const SizedBox(height: 16),
@@ -1099,10 +1117,34 @@ class _AlertsDashboard extends StatelessWidget {
   Widget _alertCard(AlertEntry a) {
     final o = a.obs;
     final tint = _tint(o);
-    final k = o.anomKind;
-    final head = k == null
-        ? 'FLOOD'
-        : (k == AnomSubtype.disassoc ? 'DISASSOC FLOOD' : 'DEAUTH FLOOD');
+    // Detail rows + footer differ: floods carry intensity/spoofed-source; the device sniffers
+    // carry a real source MAC instead (and multi-SSID carries its distinct-SSID count).
+    final rows = <Widget>[
+      _kv('CH', '${o.channel}'),
+      _kv('SIGNAL', '${o.rssi} dBm'),
+    ];
+    if (o.anomIsFlood) {
+      rows.add(_kv('INTENSITY', '${o.anomIntensity}/win'));
+      rows.add(_kv('SOURCES', o.anomSources == null ? '—' : '${o.anomSources}'));
+    } else if (o.anomKind == AnomSubtype.multiSsid) {
+      rows.add(_kv('SSIDS', '${o.anomIntensity}'));
+    }
+    rows.add(_kv('SEEN BY', a.sourceLabel));
+
+    final String footer;
+    switch (o.anomKind) {
+      case AnomSubtype.pwnagotchi:
+        footer = 'device  ${o.macString}';
+        break;
+      case AnomSubtype.pineapple:
+        footer = 'src OUI  ${o.macString}  · spoofable';
+        break;
+      case AnomSubtype.multiSsid:
+        footer = 'BSSID  ${o.macString}';
+        break;
+      default:
+        footer = 'spoofed src  ${o.macString}';
+    }
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
       decoration: BoxDecoration(
@@ -1118,34 +1160,26 @@ class _AlertsDashboard extends StatelessWidget {
             children: [
               const Text('⚠', style: TextStyle(fontSize: 13)),
               const SizedBox(width: 6),
-              Text(head,
-                  style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 0.5,
-                      color: tint)),
+              Flexible(
+                child: Text(o.anomHeadline,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 0.5,
+                        color: tint)),
+              ),
               const SizedBox(width: 7),
-              _classBadge(o.anomClass),
+              _badge(o.anomBadge, o.anomIsHot),
               const Spacer(),
               Text(_age(a.ageSeconds),
                   style: const TextStyle(fontSize: 9, color: _muted)),
             ],
           ),
           const SizedBox(height: 7),
-          Wrap(
-            spacing: 14,
-            runSpacing: 4,
-            children: [
-              _kv('CH', '${o.channel}'),
-              _kv('SIGNAL', '${o.rssi} dBm'),
-              _kv('INTENSITY', '${o.anomIntensity}/win'),
-              _kv('SOURCES',
-                  o.anomSources == null ? '—' : '${o.anomSources}'),
-              _kv('SEEN BY', a.sourceLabel),
-            ],
-          ),
+          Wrap(spacing: 14, runSpacing: 4, children: rows),
           const SizedBox(height: 6),
-          Text('spoofed src  ${o.macString}',
+          Text(footer,
               style: const TextStyle(
                   fontSize: 9.5,
                   letterSpacing: 0.5,
@@ -1156,16 +1190,15 @@ class _AlertsDashboard extends StatelessWidget {
     );
   }
 
-  Widget _classBadge(String cls) {
-    final broadcast = cls == 'broadcast';
-    final c = broadcast ? _red : _orange;
+  Widget _badge(String text, bool hot) {
+    final c = hot ? _red : _orange;
     return Container(
       decoration: BoxDecoration(
         border: Border.all(color: c.withValues(alpha: 0.6)),
         borderRadius: BorderRadius.circular(4),
       ),
       padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-      child: Text(cls.toUpperCase(),
+      child: Text(text.toUpperCase(),
           style: TextStyle(
               fontSize: 8, letterSpacing: 0.8, fontWeight: FontWeight.w700, color: c)),
     );
@@ -1273,10 +1306,19 @@ class _NetworkScreen extends StatelessWidget {
   _NetworkScreen();
   @override
   Widget build(BuildContext context) {
-    final wifi =
-        _sorted(bee.observations.where((o) => o.kind != ObsKind.bleDev).toList());
+    // WiFi tab = APs/STAs (+ CSI). Port results go to their own Hosts tab (grouped by host);
+    // anomalies live in the Alerts dashboard, so keep both out of the flat WiFi list.
+    final wifi = _sorted(bee.observations
+        .where((o) =>
+            o.kind != ObsKind.bleDev &&
+            o.kind != ObsKind.port &&
+            o.kind != ObsKind.anomaly)
+        .toList());
     final ble =
         _sorted(bee.observations.where((o) => o.kind == ObsKind.bleDev).toList());
+    final ports =
+        bee.observations.where((o) => o.kind == ObsKind.port).toList();
+    final hostCount = ports.map((o) => o.macString).toSet().length;
     return Column(
       children: [
         Padding(
@@ -1301,15 +1343,18 @@ class _NetworkScreen extends StatelessWidget {
         ),
         Expanded(
           child: DefaultTabController(
-            length: 2,
+            length: 3,
             child: Column(
               children: [
                 TabBar(
                   indicatorColor: _amber,
                   labelColor: _amber,
+                  isScrollable: true,
+                  tabAlignment: TabAlignment.center,
                   tabs: [
                     Tab(text: '📶 WiFi (${wifi.length})'),
                     Tab(text: '🅱️ BLE (${ble.length})'),
+                    Tab(text: '🔌 Hosts ($hostCount)'),
                   ],
                 ),
                 Expanded(
@@ -1317,6 +1362,7 @@ class _NetworkScreen extends StatelessWidget {
                     children: [
                       _ObsList(wifi, empty: 'No WiFi findings yet.'),
                       _ObsList(ble, empty: 'No BLE devices yet.'),
+                      _HostResults(ports),
                     ],
                   ),
                 ),
@@ -1352,6 +1398,148 @@ class _ObsList extends StatelessWidget {
   }
 }
 
+// ---- Scan results: OBS_PORT records grouped by host --------------------------
+// netscan streams one OBS_PORT per open port (host IPv4 packed into mac[0..3], port, proto).
+// The status card only ever showed a count; this view groups them into per-host service lists.
+const Map<int, String> _wellKnownPorts = {
+  21: 'ftp', 22: 'ssh', 23: 'telnet', 25: 'smtp', 53: 'dns', 67: 'dhcp',
+  80: 'http', 110: 'pop3', 123: 'ntp', 135: 'msrpc', 139: 'netbios',
+  143: 'imap', 161: 'snmp', 389: 'ldap', 443: 'https', 445: 'smb',
+  554: 'rtsp', 587: 'smtp', 631: 'ipp', 993: 'imaps', 995: 'pop3s',
+  1433: 'mssql', 1723: 'pptp', 1883: 'mqtt', 3306: 'mysql', 3389: 'rdp',
+  5060: 'sip', 5432: 'postgres', 5900: 'vnc', 6379: 'redis', 8080: 'http-alt',
+  8443: 'https-alt', 8883: 'mqtts', 9100: 'jetdirect', 27017: 'mongodb',
+};
+
+String _serviceName(int port) => _wellKnownPorts[port] ?? '—';
+
+class _HostResults extends StatelessWidget {
+  final List<Observation> ports;
+  const _HostResults(this.ports);
+
+  // host IPv4 lives in the first 4 bytes of the OBS_PORT mac field (last 2 are zero padding).
+  static String _hostIp(Observation o) =>
+      '${o.mac[0]}.${o.mac[1]}.${o.mac[2]}.${o.mac[3]}';
+
+  @override
+  Widget build(BuildContext context) {
+    if (ports.isEmpty) {
+      return const Center(
+        child: Padding(
+          padding: EdgeInsets.all(28),
+          child: Text(
+            'No scan results yet.\n\nPick a WiFi network on the WiFi tab and choose a scan type '
+            '(Full, Ping, or a single-service sweep like HTTP/SSH/RDP) — the BEE joins the '
+            'network, sweeps the LAN, and results land here grouped by host.',
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 11.5, height: 1.6, color: Colors.white38),
+          ),
+        ),
+      );
+    }
+    // group by host, sort hosts by IP (numeric), ports ascending within a host.
+    final byHost = <String, List<Observation>>{};
+    for (final o in ports) {
+      byHost.putIfAbsent(_hostIp(o), () => []).add(o);
+    }
+    int ipKey(String ip) {
+      final p = ip.split('.').map(int.parse).toList();
+      return (p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
+    }
+    final hosts = byHost.keys.toList()..sort((a, b) => ipKey(a).compareTo(ipKey(b)));
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 16),
+      children: [
+        for (final host in hosts) _hostCard(host, byHost[host]!),
+      ],
+    );
+  }
+
+  Widget _hostCard(String host, List<Observation> hostPorts) {
+    hostPorts.sort((a, b) => (a.port ?? 0).compareTo(b.port ?? 0));
+    // port 0 is a "host alive" marker from a ping sweep, not a real open port.
+    final openCount = hostPorts.where((o) => (o.port ?? 0) != 0).length;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      decoration: BoxDecoration(
+        color: _panel,
+        border: Border.all(color: _border),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      padding: const EdgeInsets.fromLTRB(13, 11, 13, 11),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.dns, size: 15, color: _amber),
+              const SizedBox(width: 7),
+              Text(host,
+                  style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.5,
+                      color: _text)),
+              const Spacer(),
+              Text(openCount > 0 ? '$openCount open' : 'alive',
+                  style: const TextStyle(fontSize: 9.5, color: _muted)),
+            ],
+          ),
+          const SizedBox(height: 9),
+          Wrap(
+            spacing: 7,
+            runSpacing: 7,
+            children: [for (final o in hostPorts) _portChip(o)],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _portChip(Observation o) {
+    // port 0 = a ping-sweep "host alive" marker (no specific open port).
+    if ((o.port ?? 0) == 0) {
+      return Container(
+        decoration: BoxDecoration(
+          color: _panelDark,
+          border: Border.all(color: _green.withValues(alpha: 0.5)),
+          borderRadius: BorderRadius.circular(6),
+        ),
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+        child: const Text('● ALIVE',
+            style: TextStyle(
+                fontSize: 10, fontWeight: FontWeight.w700, letterSpacing: 0.5, color: _green)),
+      );
+    }
+    final proto = o.proto == 17 ? 'udp' : 'tcp';
+    final svc = _serviceName(o.port ?? 0);
+    return Container(
+      decoration: BoxDecoration(
+        color: _panelDark,
+        border: Border.all(color: _border),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text('${o.port}',
+              style: const TextStyle(
+                  fontSize: 12, fontWeight: FontWeight.w700, color: _amber)),
+          Text('/$proto',
+              style: const TextStyle(fontSize: 9.5, color: _muted)),
+          if (svc != '—') ...[
+            const SizedBox(width: 6),
+            Text(svc,
+                style: const TextStyle(fontSize: 10, color: _text)),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
 class _NetscanStatusCard extends StatelessWidget {
   _NetscanStatusCard();
   @override
@@ -1381,7 +1569,9 @@ class _NetscanStatusCard extends StatelessWidget {
         leading = Icon(aborted ? Icons.stop_circle : Icons.check_circle,
             color: aborted ? Colors.orangeAccent : Colors.greenAccent);
         title = 'Scanned "${s.ssid}"${aborted ? ' (stopped early)' : ''}';
-        subtitle = s.ports == 0 ? 'no open ports found · ${s.hosts} host(s)' : counts;
+        subtitle = s.ports == 0
+            ? 'no open ports found · ${s.hosts} host(s)'
+            : '$counts · see 🔌 Hosts tab';
         tint = aborted ? Colors.orangeAccent : Colors.greenAccent;
       case NetscanState.failed:
         leading = const Icon(Icons.error_outline, color: Colors.redAccent);

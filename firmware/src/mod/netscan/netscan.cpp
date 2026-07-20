@@ -56,9 +56,19 @@ static const uint16_t COMMON_PORTS[] = {
 };
 #define N_COMMON (sizeof(COMMON_PORTS) / sizeof(COMMON_PORTS[0]))
 
+// Scan profile carried in CMD_NETSCAN_START's `a` operand (command_evt_t.a; 0 when the phone
+// sends no operand or old firmware). Lets the app pick a Marauder-style preset without a new
+// command op:  0 = FULL (COMMON_PORTS on gateway + /24 live hosts, the default),
+//             -1 = PING (host discovery only — report which hosts are up, no port scan),
+//             >0 = single TCP port sweep of that port across the /24 (SSH=22, HTTP=80, RDP=3389…).
+// (-2 ARP/L2 discovery is reserved for a later pass; not implemented yet.)
+#define NS_PROFILE_FULL   0
+#define NS_PROFILE_PING  (-1)
+
 // ---- state ------------------------------------------------------------------
 typedef enum { NS_IDLE, NS_CONNECTING, NS_SCANNING } ns_state_t;
 static volatile ns_state_t s_state = NS_IDLE;
+static volatile int32_t    s_profile = NS_PROFILE_FULL;   // set from the START command's `a`
 
 static QueueHandle_t s_sub;
 static TaskHandle_t  s_task;      // bus loop (drains commands even while a scan runs)
@@ -178,6 +188,22 @@ static void publish_port(uint32_t ip_host, uint16_t port) {
   s_ports_open++;
 }
 
+// "Host is up" marker for host-discovery (PING) profiles that scan no specific port. Rides the
+// same OBS_PORT record the app already groups by host, with port 0 = "alive, no port" (the app
+// renders it as an ALIVE chip). Bumps the host count, not the port count.
+static void publish_alive(uint32_t ip_host) {
+  bee_observation_t o = {};
+  o.kind = OBS_PORT;
+  o.mac[0] = ip_host >> 24; o.mac[1] = ip_host >> 16;
+  o.mac[2] = ip_host >> 8;  o.mac[3] = ip_host;
+  o.ts_ms = millis();
+  o.port.port = 0;                                       // 0 = host alive, no specific port
+  o.port.proto = 0;
+  evt_t e = {}; e.topic = TOPIC_OBSERVATION; e.u.obs = o;
+  bus_publish(TOPIC_OBSERVATION, &e);
+  s_hosts_up++;
+}
+
 // Scan COMMON_PORTS on one host; publish opens. host_be is network-order.
 static void scan_host_ports(uint32_t ip_host, uint32_t ip_be) {
   for (uint32_t base = 0; base < N_COMMON && !s_abort; base += NS_BATCH) {
@@ -188,6 +214,41 @@ static void scan_host_ports(uint32_t ip_host, uint32_t ip_be) {
     }
     probe_batch(p, n, NS_PORT_TO_MS);
     for (int i = 0; i < n; i++) if (p[i].result == 1) publish_port(ip_host, p[i].port);
+  }
+}
+
+// Single-port preset: probe one TCP `port` across the whole /24 and publish every host that has
+// it open (an "HTTP scan" / "SSH scan" etc.). Bounded by budget; skips our own address.
+static void sweep_single_port(uint32_t net_h, uint32_t bcast_h, uint32_t self_h,
+                              int64_t budget, uint16_t port) {
+  for (uint32_t h = net_h + 1; h < bcast_h && !s_abort && millis() < budget; h += NS_BATCH) {
+    probe_t p[NS_BATCH]; int n = 0;
+    for (uint32_t a = h; a < bcast_h && n < NS_BATCH; a++, n++) {
+      p[n].ip_be = htonl(a); p[n].port = port;
+    }
+    probe_batch(p, n, NS_PORT_TO_MS);
+    for (int i = 0; i < n; i++) {
+      uint32_t a = ntohl(p[i].ip_be);
+      if (p[i].result == 1 && a != self_h) { publish_port(a, port); s_hosts_up++; }
+    }
+  }
+}
+
+// PING preset: TCP host discovery across the /24. A host counts as up if it answers a SYN on a
+// probe port at all — SYN-ACK (open) OR RST (refused = alive, port closed). Honest limitation:
+// a host that silently drops the SYN is missed (that's why real L2 ARP discovery is worth
+// adding later). Skips our own address.
+static void ping_sweep(uint32_t net_h, uint32_t bcast_h, uint32_t self_h, int64_t budget) {
+  for (uint32_t h = net_h + 1; h < bcast_h && !s_abort && millis() < budget; h += NS_BATCH) {
+    probe_t p[NS_BATCH]; int n = 0;
+    for (uint32_t a = h; a < bcast_h && n < NS_BATCH; a++, n++) {
+      p[n].ip_be = htonl(a); p[n].port = 80;            // 80: open or RST both prove the host is up
+    }
+    probe_batch(p, n, NS_ALIVE_TO_MS);
+    for (int i = 0; i < n; i++) {
+      uint32_t a = ntohl(p[i].ip_be);
+      if (p[i].result != 0 && a != self_h) publish_alive(a);
+    }
   }
 }
 
@@ -285,35 +346,51 @@ static void do_run(void) {
            (gw_h >> 24) & 0xff, (gw_h >> 16) & 0xff, (gw_h >> 8) & 0xff, gw_h & 0xff,
            __builtin_popcount(mask_h));
 
-  // 2) scan. Always hit the gateway; sweep the /24 for other live hosts if it's small.
+  // 2) scan. The profile (from the START command) picks what we do on the joined network.
   s_state = NS_SCANNING;
   publish_status(NS_ST_SCANNING, NS_REASON_NONE, ssid);
   int64_t budget = t0 + NETSCAN_BUDGET_MS;
   s_hosts_up = 0;
 
-  scan_host_ports(gw_h, htonl(gw_h));
-  s_hosts_up++;
-
+  const int32_t prof = s_profile;
   uint32_t net_h = ip_h & mask_h, bcast_h = net_h | ~mask_h;
   uint32_t hostspan = ~mask_h;                            // e.g. 0xFF for a /24
-  if (hostspan >= 1 && hostspan <= NETSCAN_MAX_HOSTS) {
-    // Liveness sweep: probe port 80 across the subnet; RST or SYN-ACK = host alive. Collect
-    // live hosts (minus us and the gateway, already scanned), then port-scan each.
-    uint32_t live[NS_ALIVE_CAP]; int nlive = 0;
-    for (uint32_t h = net_h + 1; h < bcast_h && !s_abort && millis() < budget; h += NS_BATCH) {
-      probe_t p[NS_BATCH]; int n = 0;
-      for (uint32_t a = h; a < bcast_h && n < NS_BATCH; a++, n++) {
-        p[n].ip_be = htonl(a); p[n].port = 80;
-      }
-      probe_batch(p, n, NS_ALIVE_TO_MS);
-      for (int i = 0; i < n && nlive < NS_ALIVE_CAP; i++) {
-        uint32_t a = ntohl(p[i].ip_be);
-        if (p[i].result && a != ip_h && a != gw_h) live[nlive++] = a;
-      }
+  const bool sweepable = (hostspan >= 1 && hostspan <= NETSCAN_MAX_HOSTS);
+
+  if (prof > 0) {                                        // ---- single-port preset (HTTP/SSH/…)
+    ESP_LOGI(TAG, "profile: single port %d", (int)prof);
+    if (sweepable) sweep_single_port(net_h, bcast_h, ip_h, budget, (uint16_t)prof);
+    else {                                               // subnet too big to sweep — just the gw
+      probe_t g = { htonl(gw_h), (uint16_t)prof, 0 };
+      probe_batch(&g, 1, NS_PORT_TO_MS);
+      if (g.result == 1) { publish_port(gw_h, (uint16_t)prof); s_hosts_up++; }
     }
-    for (int i = 0; i < nlive && !s_abort && millis() < budget; i++) {
-      scan_host_ports(live[i], htonl(live[i]));
-      s_hosts_up++;
+  } else if (prof == NS_PROFILE_PING) {                  // ---- host discovery only
+    ESP_LOGI(TAG, "profile: ping / host discovery");
+    if (sweepable) ping_sweep(net_h, bcast_h, ip_h, budget);
+    else publish_alive(gw_h);                            // can't sweep — at least the gateway is up
+  } else {                                               // ---- FULL (default)
+    scan_host_ports(gw_h, htonl(gw_h));
+    s_hosts_up++;
+    if (sweepable) {
+      // Liveness sweep: probe port 80 across the subnet; RST or SYN-ACK = host alive. Collect
+      // live hosts (minus us and the gateway, already scanned), then port-scan each.
+      uint32_t live[NS_ALIVE_CAP]; int nlive = 0;
+      for (uint32_t h = net_h + 1; h < bcast_h && !s_abort && millis() < budget; h += NS_BATCH) {
+        probe_t p[NS_BATCH]; int n = 0;
+        for (uint32_t a = h; a < bcast_h && n < NS_BATCH; a++, n++) {
+          p[n].ip_be = htonl(a); p[n].port = 80;
+        }
+        probe_batch(p, n, NS_ALIVE_TO_MS);
+        for (int i = 0; i < n && nlive < NS_ALIVE_CAP; i++) {
+          uint32_t a = ntohl(p[i].ip_be);
+          if (p[i].result && a != ip_h && a != gw_h) live[nlive++] = a;
+        }
+      }
+      for (int i = 0; i < nlive && !s_abort && millis() < budget; i++) {
+        scan_host_ports(live[i], htonl(live[i]));
+        s_hosts_up++;
+      }
     }
   }
 
@@ -353,8 +430,10 @@ static void netscan_task(void*) {
         s_open_rssi = o->rssi; strncpy(s_open_ssid, o->wifi_ap.ssid, 32); s_open_ssid[32] = 0;
       }
     } else if (e.topic & TOPIC_COMMAND) {
-      if (e.u.command.op == CMD_NETSCAN_START) start_scan();
-      else if (e.u.command.op == CMD_NETSCAN_STOP) s_abort = true;
+      if (e.u.command.op == CMD_NETSCAN_START) {
+        s_profile = e.u.command.a;                        // 0=full, >0=single port, -1=ping
+        start_scan();
+      } else if (e.u.command.op == CMD_NETSCAN_STOP) s_abort = true;
     }
   }
 }

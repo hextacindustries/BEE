@@ -432,11 +432,14 @@ class BleService extends ChangeNotifier {
     return true;
   }
 
-  /// Full picker flow: set the target, ensure netscan is enabled, then start the scan.
-  Future<bool> startNetscanOn(String ssid, String pass) async {
+  /// Full picker flow: set the target, ensure netscan is enabled, then start the scan with the
+  /// chosen preset (Full / Ping / a single-port sweep) — the preset rides the START command's
+  /// `a` operand (see [ScanPreset]). Defaults to a full scan.
+  Future<bool> startNetscanOn(String ssid, String pass,
+      {ScanPreset preset = ScanPreset.full}) async {
     if (!await setNetscanTarget(ssid, pass)) return false;
     await sendConfig(BeeConfigKey.netscanEnabled, 1); // opt-in (not a gated key)
-    await sendCommand(BeeCommand.netscanStart);
+    await sendCommand(BeeCommand.netscanStart, a: preset.arg);
     return true;
   }
 

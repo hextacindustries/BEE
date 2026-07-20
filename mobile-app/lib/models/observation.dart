@@ -6,8 +6,10 @@ import 'dart:typed_data';
 /// obs_kind_t (evt.h). Values must match the firmware enum ordering.
 enum ObsKind { wifiAp, wifiSta, bleDev, port, csiEvent, anomaly }
 
-/// anom_subtype_t (evt.h) — what kind of anomaly the flood detector flagged.
-enum AnomSubtype { deauth, disassoc }
+/// anom_subtype_t (evt.h) — what kind of anomaly wifi_enum flagged. deauth/disassoc are the
+/// flood detector; pwnagotchi/pineapple/multiSsid are the rogue-device sniffers. Ordering
+/// must match the firmware enum.
+enum AnomSubtype { deauth, disassoc, pwnagotchi, pineapple, multiSsid }
 
 /// Coarse security flags packed into a WiFi AP record (OBSF_* in evt.h). Only the low
 /// byte survives the TLV_AP encoding (tlv.cpp writes flags & 0xFF).
@@ -70,8 +72,16 @@ class Observation {
   bool get _macIsSpoofPlaceholder =>
       mac.every((b) => b == 0x00) || mac.every((b) => b == 0xFF);
 
+  /// True for the deauth/disassoc flood detector; false for the rogue-device sniffers
+  /// (pwnagotchi/pineapple/multi-SSID), which carry no flood intensity or spoofed-source set.
+  bool get anomIsFlood {
+    final k = anomKind;
+    return k == null || k == AnomSubtype.deauth || k == AnomSubtype.disassoc;
+  }
+
   /// Coarse attack shape from the distinct-source count: a single real source reads as a
   /// targeted attack; many (or broadcast placeholders) as a band-wide carpet spoof.
+  /// Only meaningful for floods.
   String get anomClass {
     final n = anomSources;
     if (n == null) return 'flood';
@@ -79,14 +89,55 @@ class Observation {
     return 'broadcast';
   }
 
-  /// Human label for the alerts UI, e.g. "DEAUTH FLOOD · broadcast".
-  String get anomLabel {
-    final k = anomKind;
-    final head = k == null
-        ? 'FLOOD'
-        : (k == AnomSubtype.disassoc ? 'DISASSOC FLOOD' : 'DEAUTH FLOOD');
-    return '$head · $anomClass';
+  /// Rogue APs (Pineapple / KARMA multi-SSID) and band-wide carpet floods read hot (red);
+  /// a lone pwnagotchi or a single targeted source is cooler/informational (orange).
+  bool get anomIsHot {
+    switch (anomKind) {
+      case AnomSubtype.pineapple:
+      case AnomSubtype.multiSsid:
+        return true;
+      case AnomSubtype.pwnagotchi:
+        return false;
+      default:
+        return anomClass == 'broadcast';
+    }
   }
+
+  /// Headline for the alerts UI.
+  String get anomHeadline {
+    switch (anomKind) {
+      case null:
+        return 'FLOOD';
+      case AnomSubtype.deauth:
+        return 'DEAUTH FLOOD';
+      case AnomSubtype.disassoc:
+        return 'DISASSOC FLOOD';
+      case AnomSubtype.pwnagotchi:
+        return 'PWNAGOTCHI';
+      case AnomSubtype.pineapple:
+        return 'PINEAPPLE?';
+      case AnomSubtype.multiSsid:
+        return 'MULTI-SSID / KARMA';
+    }
+  }
+
+  /// Short qualifier badge next to the headline. Floods → targeted/broadcast; sniffers → the
+  /// nature of the hit (an honest reminder that the Pineapple OUI match is only a hint).
+  String get anomBadge {
+    switch (anomKind) {
+      case AnomSubtype.pwnagotchi:
+        return 'beacon';
+      case AnomSubtype.pineapple:
+        return 'oui hint';
+      case AnomSubtype.multiSsid:
+        return '$anomIntensity ssids';
+      default:
+        return anomClass;
+    }
+  }
+
+  /// Human label for compact one-liners (feed), e.g. "DEAUTH FLOOD · broadcast".
+  String get anomLabel => '$anomHeadline · $anomBadge';
 
   bool get isEncrypted => (flags & ObsFlags.encrypted) != 0;
   bool get isHidden => (flags & ObsFlags.hidden) != 0;

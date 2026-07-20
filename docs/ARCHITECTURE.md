@@ -178,7 +178,8 @@ value event — it goes to a PSRAM ring and only a *handle* is published.
 - **In:** promiscuous mgmt frames from `rx_pump` (beacon/probe **and** deauth/disassoc);
   scan-intensity config.
 - **Out:** `EVT_OBSERVATION{OBS_WIFI_AP|OBS_WIFI_STA}`; `EVT_OBSERVATION{OBS_ANOMALY}` when a
-  deauth/disassoc **flood** is seen (rate-limited, one per detection window).
+  deauth/disassoc **flood** or a **rogue device** (pwnagotchi / Pineapple / KARMA multi-SSID)
+  is seen (all rate-limited).
 - **Contract:** requests `RADIO_WIFI` promiscuous with **hop** dwell; keeps an AP/STA
   table in PSRAM (dedup by MAC, update RSSI/last-seen); publishes only *novel or
   changed* entries (rate-limited). Removing it just stops AP observations.
@@ -189,12 +190,26 @@ value event — it goes to a PSRAM ring and only a *handle* is published.
   `rx_pump` allows exactly one modal consumer of the frame ring and this module is it.
   That anomaly drives vpet Alertness, ships to the phone as a ⚠️ alert (Alerts dashboard),
   and gossips to the swarm. Distinct from §2.4, which is about *transmitting* deauth.
+- **Rogue-device sniffers:** the same beacon drain also flags other pentest gear nearby, each
+  a rate-limited `OBS_ANOMALY` with a distinct subtype (deduped per device, one alert/minute):
+  - **Pwnagotchi** (`ANOM_PWNAGOTCHI`) — beacon source MAC `de:ad:be:ef:de:ad`, the fixed
+    signature every pwnagotchi advertises. Hard, reliable.
+  - **Pineapple** (`ANOM_PINEAPPLE`) — beacon source OUI in a small suspicious-vendor list.
+    Trivially spoofed and a real Pineapple often clones a target OUI, so it's a *hint* only
+    (the app labels it "OUI hint"); the behavioural catch below is the strong tell.
+  - **Multi-SSID / KARMA** (`ANOM_MULTISSID`) — one BSSID advertising ≥5 distinct SSIDs
+    (tracked in a bounded SRAM table). A legit multi-SSID AP uses a different BSSID per SSID,
+    so same-BSSID-many-SSIDs is Evil-Twin/KARMA behaviour. Distinct-SSID count rides in `flags`.
 - **Core:** parse on `rx_pump` (0); table + publish on 1.
 
 ### 2.3 Active Connect + Port/Alive Scan (`mod/netscan`)
 - **In:** operator-picked target (`NetscanTarget` char → RAM-only `core/netscan_target`,
-  preferred) or open-network auto-connect toggle (fallback).
-- **Out:** `EVT_OBSERVATION{OBS_PORT}`; `EVT_STATUS{netscan_status_t}` on `TOPIC_STATUS`
+  preferred) or open-network auto-connect toggle (fallback); a **scan profile** in the
+  `CMD_NETSCAN_START` `a` operand (`0`=full common-port scan, `-1`=ping/host-discovery,
+  `>0`=single TCP-port sweep of that port — the app's HTTP/SSH/RDP/… presets). Absent/old
+  app ⇒ `0` ⇒ full scan.
+- **Out:** `EVT_OBSERVATION{OBS_PORT}` (one per open port; **port 0 = a ping-sweep "host
+  alive" marker**, no specific port); `EVT_STATUS{netscan_status_t}` on `TOPIC_STATUS`
   at each run transition (connecting → scanning → done/failed, with hosts/ports/ip),
   which `ble_bridge` forwards to the phone as `NetscanStatus` (`BEE00105`).
 - **Contract:** requests `RADIO_WIFI` **STA-connected** (exclusive — cannot co-run with

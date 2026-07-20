@@ -174,6 +174,129 @@ static void deauth_watch(const rx_frame_t* f) {
            (unsigned)s_dw_count, (unsigned)s_dw_src_n);
 }
 
+// ---- Rogue-device sniffers (Marauder-style, ARCHITECTURE §2.2). All ride the same beacon
+// drain as the AP enumerator — a beacon is already parsed for us — and flag OTHER pentest
+// gear / evil twins nearby, a dense and interesting signal at a con. Each fires a
+// rate-limited OBS_ANOMALY that drives vpet Alertness, gossips to the swarm, and lands in the
+// phone's Alerts dashboard. Honesty (the app labels reflect this):
+//   * Pwnagotchi — every unit shares source MAC de:ad:be:ef:de:ad; a hard, reliable signature.
+//   * Pineapple  — OUI matched against a small suspicious-vendor list. Trivially spoofed and a
+//                  real Pineapple often clones a target's OUI, so this is a weak hint only. The
+//                  behavioural catch below (multi-SSID / KARMA) is the strong Pineapple tell.
+//   * MultiSSID  — one BSSID advertising many distinct SSIDs = KARMA / Evil-Twin behaviour
+//                  (a legit multi-SSID AP uses a DIFFERENT BSSID per SSID, so same-BSSID is odd).
+static const uint8_t PWN_MAC[6] = { 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad };
+static const uint8_t PINE_OUI[][3] = {
+  { 0x00, 0x13, 0x37 },   // Hak5 "leet" OUI (deliberate marker)
+  { 0x00, 0xC0, 0xCA },   // Alfa Networks radio (common on Pineapples) — noisy, may false-positive
+};
+
+#define MSSID_CAP        48       // BSSIDs tracked for multi-SSID behaviour (SRAM, ~3 KB)
+#define MSSID_SSID_MAX   12       // distinct SSID hashes remembered per BSSID
+#define MSSID_THRESHOLD  5        // >= this many distinct SSIDs from ONE BSSID = KARMA/evil-twin
+typedef struct {
+  bool     used;
+  uint8_t  mac[6];
+  uint8_t  n;                          // distinct SSIDs seen (capped at MSSID_SSID_MAX)
+  bool     flagged;                    // already emitted for this BSSID
+  uint32_t last_ms;
+  uint32_t ssid_hash[MSSID_SSID_MAX];
+} mssid_ent_t;
+static mssid_ent_t s_mssid[MSSID_CAP];
+
+// Emit-dedup so a persistent device alerts once per refresh window, not every beacon.
+#define SNIFF_SEEN_CAP    32
+#define SNIFF_REFRESH_MS  60000        // re-alert the same (mac,subtype) at most once a minute
+typedef struct { bool used; uint8_t mac[6]; uint8_t subtype; uint32_t last_ms; } sniff_seen_t;
+static sniff_seen_t s_sniff_seen[SNIFF_SEEN_CAP];
+static uint32_t s_sniff_count;         // total sniffer anomalies emitted (status)
+
+static uint32_t strhash(const char* s) {
+  uint32_t h = 2166136261u;
+  while (*s) { h ^= (uint8_t)*s++; h *= 16777619u; }
+  return h;
+}
+
+// True on a new (mac,subtype) or when the refresh window elapsed. Reuses a free slot, else
+// evicts the least-recently-seen entry — the table is a cache, not a ledger.
+static bool sniff_should_emit(const uint8_t* mac, uint8_t subtype, uint32_t now) {
+  int free_i = -1, lru_i = 0; uint32_t lru = 0xFFFFFFFFu;
+  for (int i = 0; i < SNIFF_SEEN_CAP; i++) {
+    sniff_seen_t* s = &s_sniff_seen[i];
+    if (!s->used) { if (free_i < 0) free_i = i; continue; }
+    if (s->subtype == subtype && memcmp(s->mac, mac, 6) == 0) {
+      if (now - s->last_ms < SNIFF_REFRESH_MS) return false;
+      s->last_ms = now; return true;
+    }
+    if (s->last_ms < lru) { lru = s->last_ms; lru_i = i; }
+  }
+  sniff_seen_t* s = &s_sniff_seen[free_i >= 0 ? free_i : lru_i];
+  s->used = true; memcpy(s->mac, mac, 6); s->subtype = subtype; s->last_ms = now;
+  return true;
+}
+
+static void emit_sniffer_anom(uint8_t subtype, const uint8_t* mac, uint8_t ch, int8_t rssi,
+                              uint16_t intensity, uint32_t now) {
+  if (!sniff_should_emit(mac, subtype, now)) return;
+  s_sniff_count++;
+  bee_observation_t o; memset(&o, 0, sizeof(o));
+  o.kind = OBS_ANOMALY; o.channel = ch; o.rssi = rssi; o.ts_ms = now;
+  memcpy(o.mac, mac, 6);
+  o.flags = intensity;                 // multi-SSID: distinct SSID count; pwn/pineapple: 0
+  o.anom.subtype = subtype;
+  o.anom.sources = 0;                  // not a flood — no spoofed-source set to report
+  evt_t e = {}; e.topic = TOPIC_OBSERVATION; e.u.obs = o;
+  bus_publish(TOPIC_OBSERVATION, &e);
+  ESP_LOGW(TAG, "SNIFFER %s ch=%u rssi=%d mac=%02x:%02x:%02x:%02x:%02x:%02x n=%u",
+           subtype == ANOM_PWNAGOTCHI ? "pwnagotchi" :
+           subtype == ANOM_PINEAPPLE  ? "pineapple(OUI)" : "multi-SSID",
+           ch, rssi, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], (unsigned)intensity);
+}
+
+// Find/insert the multi-SSID tracker for a BSSID (LRU eviction when full).
+static mssid_ent_t* mssid_find(const uint8_t* mac, uint32_t now) {
+  int free_i = -1, lru_i = 0; uint32_t lru = 0xFFFFFFFFu;
+  for (int i = 0; i < MSSID_CAP; i++) {
+    if (!s_mssid[i].used) { if (free_i < 0) free_i = i; continue; }
+    if (memcmp(s_mssid[i].mac, mac, 6) == 0) return &s_mssid[i];
+    if (s_mssid[i].last_ms < lru) { lru = s_mssid[i].last_ms; lru_i = i; }
+  }
+  mssid_ent_t* e = &s_mssid[free_i >= 0 ? free_i : lru_i];
+  memset(e, 0, sizeof(*e));
+  e->used = true; memcpy(e->mac, mac, 6); e->last_ms = now;
+  return e;
+}
+
+// Runs on every parsed beacon/probe-resp (not just novel ones — KARMA repeats the same BSSID
+// with different SSIDs). `ap->mac` is the BSSID (addr3); addr2 (transmitter) is at offset 10.
+static void sniffer_watch(const rx_frame_t* f, const bee_observation_t* ap) {
+  if (f->len < 16) return;
+  const uint8_t* src = &f->buf[10];
+  uint32_t now = ap->ts_ms;
+
+  if (memcmp(src, PWN_MAC, 6) == 0) {                    // pwnagotchi: fixed source signature
+    emit_sniffer_anom(ANOM_PWNAGOTCHI, src, f->channel, f->rssi, 0, now);
+    return;                                              // its "SSID" is JSON, not a real AP
+  }
+  for (size_t i = 0; i < sizeof(PINE_OUI) / 3; i++) {    // pineapple: suspicious-OUI hint
+    if (memcmp(src, PINE_OUI[i], 3) == 0) {
+      emit_sniffer_anom(ANOM_PINEAPPLE, src, f->channel, f->rssi, 0, now);
+      break;
+    }
+  }
+  if (!ap->wifi_ap.ssid[0]) return;                      // multi-SSID: named beacons only
+  mssid_ent_t* e = mssid_find(ap->mac, now);
+  e->last_ms = now;
+  if (e->flagged) return;                                // already reported this BSSID
+  uint32_t h = strhash(ap->wifi_ap.ssid);
+  for (uint8_t i = 0; i < e->n; i++) if (e->ssid_hash[i] == h) return;   // SSID already counted
+  if (e->n < MSSID_SSID_MAX) e->ssid_hash[e->n++] = h;
+  if (e->n >= MSSID_THRESHOLD) {
+    e->flagged = true;
+    emit_sniffer_anom(ANOM_MULTISSID, ap->mac, f->channel, f->rssi, e->n, now);
+  }
+}
+
 static void enum_task(void*) {
   QueueHandle_t q = rx_ring();
   rx_frame_t f;
@@ -182,6 +305,7 @@ static void enum_task(void*) {
     deauth_watch(&f);                                    // flag deauth/disassoc floods
     bee_observation_t o;
     if (!parse_beacon(&f, &o)) continue;
+    sniffer_watch(&f, &o);                               // rogue-device sniffers (every beacon)
     if (table_upsert(&o)) {
       evt_t e = {};
       e.topic = TOPIC_OBSERVATION;
@@ -221,6 +345,7 @@ static cJSON* enum_status(void) {
   cJSON_AddNumberToObject(j, "aps", s_ap_count);
   cJSON_AddNumberToObject(j, "pub", s_pub_count);
   cJSON_AddNumberToObject(j, "floods", s_flood_count);
+  cJSON_AddNumberToObject(j, "sniffs", s_sniff_count);
   cJSON_AddNumberToObject(j, "rx_drop", rx_dropped());
   return j;
 }
