@@ -16,7 +16,10 @@ typedef enum : uint8_t {
   TLV_BLE  = 0x03,  // mac[6] rssi(i8) appearance(u16)
   TLV_PORT = 0x04,  // mac[6] port(u16) proto(u8)
   TLV_CSI  = 0x05,  // mac[6] doppler_cq(i16)
-  TLV_ANOM = 0x06,  // mac[6] flags(u16)
+  TLV_ANOM = 0x06,  // mac[6] flags(u16) ch(u8) rssi(i8) subtype(u8) sources(u8)
+                    //   flags = flood intensity (frames in window); subtype = anom_subtype_t;
+                    //   sources = distinct spoofed transmitter MACs seen (attack fingerprint).
+                    //   Legacy 8-byte form (mac+flags only) still decodes — extra bytes optional.
   TLV_MOOD = 0x10,  // mood(u8) forage(u8) alert(u8) bond(u8) reson(u8) stasis(u8)
   TLV_STAT = 0x11,  // reserved (stats currently fold into TLV_MOOD)
   TLV_ORIGIN = 0x20,  // origin_id(u16) — attribution marker: records that follow in this

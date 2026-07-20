@@ -120,7 +120,7 @@ byte-for-byte. A record is `type(1) len(1) value(len)`, values **little-endian**
 | `0x03` | `BLE` | `mac[6] rssi(i8) appearance(u16)` |
 | `0x04` | `PORT` | `mac[6] port(u16) proto(u8)` |
 | `0x05` | `CSI` | `mac[6] doppler_cq(i16)` |
-| `0x06` | `ANOM` | `mac[6] flags(u16)` |
+| `0x06` | `ANOM` | `mac[6] flags(u16) ch(u8) rssi(i8) subtype(u8) sources(u8)` — flags=flood intensity (frames/window); subtype: 0=deauth, 1=disassoc; sources=distinct spoofed transmitter MACs (1≈targeted, many≈carpet spoof). Legacy 8-byte form (mac+flags only) still decodes; trailing 4 bytes optional. |
 | `0x10` | `MOOD` | `mood(u8) forage(u8) alert(u8) bond(u8) reson(u8) stasis(u8)` |
 | `0x11` | `STAT` | reserved (stats currently fold into `0x10`) |
 | `0x20` | `ORIGIN` | `origin_id(u16)` — attribution marker (see below) |

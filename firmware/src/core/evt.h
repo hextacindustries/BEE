@@ -31,6 +31,14 @@ enum {
   OBSF_ROGUE_SUSPECT  = 1u << 2,
 };
 
+// OBS_ANOMALY subtype (bee_observation_t.anom.subtype). What kind of anomaly the sensing
+// module flagged — today only wifi_enum's deauth/disassoc flood detector produces these.
+// New subtypes (rogue-AP, CSI intrusion) slot in here without a wire change.
+typedef enum : uint8_t {
+  ANOM_DEAUTH   = 0,   // deauth-frame (fc 0xC0) flood dominant
+  ANOM_DISASSOC = 1,   // disassoc-frame (fc 0xA0) flood dominant
+} anom_subtype_t;
+
 typedef struct {
   obs_kind_t kind;      // 1
   uint8_t    channel;   // 1
@@ -44,6 +52,10 @@ typedef struct {
     struct { uint16_t port; uint8_t proto; }  port;
     struct { uint16_t appearance; }           ble;
     struct { int16_t doppler_cq; }            csi;   // compact CSI-derived metric
+    // OBS_ANOMALY: attack fingerprint. channel/rssi/flags(=intensity) are the shared
+    // top-level fields; these two classify it. sources = distinct spoofed transmitter
+    // MACs seen in the flood window (1 ≈ targeted, many ≈ band-wide/carpet spoof).
+    struct { uint8_t subtype; uint8_t sources; } anom;
   };
 } bee_observation_t;
 static_assert(sizeof(bee_observation_t) <= 52, "observation record too large");

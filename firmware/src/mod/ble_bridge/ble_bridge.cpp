@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_heap_caps.h"
 #include "core/module.h"
 #include "core/bus.h"
 #include "core/config.h"
@@ -33,6 +34,53 @@ static NimBLECharacteristic* s_vpet_stats;
 static QueueHandle_t         s_sub;
 static TaskHandle_t          s_task;
 static volatile bool         s_connected;
+static volatile uint16_t     s_conn_mtu;   // NEGOTIATED ATT MTU for the live link (0 until exchanged)
+static volatile uint32_t     s_conn_ms;    // millis() at connect — drives the resync fallback timer
+static volatile bool         s_resync_started;  // resync kicked off for the current connection?
+static volatile bool         s_scan_subscribed; // phone has enabled ScanStream notifications (CCCD)?
+
+// ---- Replay cache (fixes late-connect blindness). Sensing modules publish an AP/STA/BLE/port
+// exactly once — the moment it's novel (novelty-gated), and strong always-visible APs never
+// re-publish. A phone that connects after boot would therefore never learn about anything already
+// discovered; it only catches the rare refresh re-publish, which systematically skips the most
+// reliably-seen networks. So we dedup every observation that flows past — local OR peer — into this
+// PSRAM table AS IT ARRIVES, whether or not a phone is connected. On connect (once the MTU is
+// known) we replay the whole table into the ScanStream, giving the Queen the full current picture
+// immediately, then live deltas as before. Self-contained: no bus republish (that would re-gossip
+// the world) and no reach into other modules' tables.
+#define CACHE_CAP 512                       // power of two; ~28 KB PSRAM
+typedef struct { bool used; uint16_t origin; bee_observation_t obs; } cache_ent_t;
+static cache_ent_t*      s_cache;
+static volatile bool     s_resync;          // replay in progress (drained by ble_task)
+static uint32_t          s_resync_cur;      // replay cursor into s_cache
+static uint32_t          s_resync_total;    // records emitted in the current replay (for the log)
+
+static uint32_t obs_hash(uint16_t origin, const bee_observation_t* o) {
+  uint32_t h = 2166136261u;
+  h ^= origin;  h *= 16777619u;
+  h ^= o->kind; h *= 16777619u;
+  for (int i = 0; i < 6; i++) { h ^= o->mac[i]; h *= 16777619u; }
+  if (o->kind == OBS_PORT) { h ^= o->port.port; h *= 16777619u; }
+  return h;
+}
+static bool obs_same(const cache_ent_t* e, uint16_t origin, const bee_observation_t* o) {
+  if (e->origin != origin || e->obs.kind != o->kind) return false;
+  if (memcmp(e->obs.mac, o->mac, 6) != 0) return false;
+  if (o->kind == OBS_PORT && e->obs.port.port != o->port.port) return false;   // distinct ports
+  return true;
+}
+// Insert or refresh in place (keep the latest copy so replay shows current RSSI/flags).
+// Open-addressing, MAC-keyed; drops on full (MVP — CACHE_CAP sits well above a room's device
+// count, LRU is a later refinement).
+static void cache_put(uint16_t origin, const bee_observation_t* o) {
+  if (!s_cache) return;
+  uint32_t start = obs_hash(origin, o) & (CACHE_CAP - 1);
+  for (uint32_t i = 0; i < CACHE_CAP; i++) {
+    cache_ent_t* e = &s_cache[(start + i) & (CACHE_CAP - 1)];
+    if (!e->used)                    { e->used = true; e->origin = origin; e->obs = *o; return; }
+    if (obs_same(e, origin, o))      { e->obs = *o; return; }
+  }
+}
 
 // ---- ScanStream chunk builder (§7.2). A record never spans two chunks: if the next
 // TLV won't fit we flush and start fresh, so the phone can parse each chunk alone.
@@ -52,9 +100,14 @@ static uint16_t crc16(const uint8_t* d, uint16_t n) {
 }
 
 // TLV bytes that fit in one notification: (MTU-3 ATT overhead) - 6 B chunk header.
+// Size by the NEGOTIATED connection MTU, never the preferred value: NimBLE truncates a
+// notification larger than the link's real ATT_MTU, which corrupts the CRC and makes the
+// phone drop the entire chunk — so a phone that negotiates a small MTU would receive almost
+// nothing (only chunks tiny enough to survive truncation). Until the MTU exchange completes,
+// fall back to the BLE default (23) so early chunks stay safe rather than over-stuffed.
+#define BLE_DEFAULT_MTU 23
 static uint16_t tlv_room(void) {
-  uint16_t mtu = NimBLEDevice::getMTU();
-  if (!mtu) mtu = BLE_MTU;
+  uint16_t mtu = s_conn_mtu ? s_conn_mtu : BLE_DEFAULT_MTU;
   uint16_t room = (mtu - 3) - 6;
   return room > sizeof(s_payload) ? sizeof(s_payload) : room;
 }
@@ -152,7 +205,10 @@ static void ble_task(void*) {
   uint32_t last_flush = 0, last_tel = 0;
   for (;;) {
     if (xQueueReceive(s_sub, &e, pdMS_TO_TICKS(100)) == pdTRUE) {
-      if (e.topic & TOPIC_OBSERVATION) add_obs(e.origin_id, &e.u.obs);  // local + peer scans → phone
+      if (e.topic & TOPIC_OBSERVATION) {
+        cache_put(e.origin_id, &e.u.obs);                   // remember for late-connect replay
+        add_obs(e.origin_id, &e.u.obs);                     // local + peer scans → phone
+      }
       else if (e.topic & TOPIC_VPET) {
         if (e.origin_id == 0) notify_vpet(&e.u.vpet);       // this BEE → dedicated ring char
         else add_vpet(e.origin_id, &e.u.vpet);              // peer mood → attributed scan-stream record
@@ -160,6 +216,31 @@ static void ble_task(void*) {
       else if (e.topic & TOPIC_STATUS) notify_netscan_status(&e.u.ns_status);  // netscan progress/outcome
     }
     uint32_t now = millis();
+
+    // Kick off a replay once per connection, but ONLY after the phone has enabled ScanStream
+    // notifications — a notify sent before the CCCD write is silently dropped by the stack, so an
+    // MTU-triggered replay races ahead of the app's subscription and vanishes. Wait for the real
+    // MTU too (so chunks are sized right), or a 3 s fallback if no MTU-change event ever arrives.
+    if (s_connected && s_scan_subscribed && !s_resync_started &&
+        (s_conn_mtu != 0 || (now - s_conn_ms) > 3000)) {
+      s_resync_started = true; s_resync = true; s_resync_cur = 0;
+    }
+    // Drain a slice of the cache into the stream, paced across ticks so we never overrun the
+    // controller's notify buffers. One flush per slice bounds each burst (~48 records/100 ms).
+    if (s_resync && s_connected && s_cache) {
+      uint32_t emitted = 0;
+      while (s_resync_cur < CACHE_CAP && emitted < 48) {
+        cache_ent_t* c = &s_cache[s_resync_cur++];
+        if (c->used) { add_obs(c->origin, &c->obs); emitted++; s_resync_total++; }
+      }
+      flush_chunk();
+      if (s_resync_cur >= CACHE_CAP) {
+        s_resync = false;
+        ESP_LOGI(TAG, "resync replay complete: %u obs (mtu=%u)", s_resync_total, s_conn_mtu);
+        s_resync_total = 0;
+      }
+    }
+
     if (now - last_flush > 200) { flush_chunk(); last_flush = now; }
     if (now - last_tel  > 2000) { notify_telemetry(); last_tel = now; }
   }
@@ -167,8 +248,37 @@ static void ble_task(void*) {
 
 // ---- GATT callbacks ---------------------------------------------------------
 class SrvCb : public NimBLEServerCallbacks {
-  void onConnect(NimBLEServer*, ble_gap_conn_desc*) override { s_connected = true; s_chunk_seq = 0; s_plen = 0; s_cur_origin = 0; }
-  void onDisconnect(NimBLEServer*) override { s_connected = false; NimBLEDevice::startAdvertising(); }
+  void onConnect(NimBLEServer*, ble_gap_conn_desc*) override {
+    s_connected = true; s_chunk_seq = 0; s_plen = 0; s_cur_origin = 0;
+    s_conn_mtu = 0;                       // renegotiated per connection; onMTUChange fills it in
+    s_conn_ms = millis();                 // start the resync fallback timer
+    s_resync_started = false; s_resync = false;   // arm a fresh replay for this phone
+    s_scan_subscribed = false;            // wait for the phone to enable notifications before replay
+  }
+  void onDisconnect(NimBLEServer*) override {
+    s_connected = false; s_conn_mtu = 0; s_resync = false; s_scan_subscribed = false;
+    NimBLEDevice::startAdvertising();
+  }
+  // Fires when the ATT MTU exchange completes — the ONLY place we learn the link's real MTU.
+  void onMTUChange(uint16_t mtu, ble_gap_conn_desc*) override {
+    s_conn_mtu = mtu;
+    // (Re-)arm the replay at the negotiated size. Phones often exchange MTU a beat AFTER
+    // connecting; if the fallback already replayed at the 23-byte default, records bigger than a
+    // 14-byte chunk were dropped — so redo it now that we know the real MTU. Deduped on the phone,
+    // so a double replay is harmless.
+    s_resync_started = false; s_resync = false;
+    ESP_LOGI(TAG, "peer MTU negotiated: %u (tlv room now %u)", mtu, (mtu - 3) - 6);
+  }
+};
+
+// ScanStream subscription gate. The phone writing the CCCD (enabling notifications) is the only
+// signal that it's actually listening — replaying the cache before this drops the whole burst.
+// Restart the fallback timer from here so it counts from "listening", not from raw connect.
+class ScanStreamCb : public NimBLECharacteristicCallbacks {
+  void onSubscribe(NimBLECharacteristic*, ble_gap_conn_desc*, uint16_t subValue) override {
+    s_scan_subscribed = (subValue & 0x0001) != 0;   // bit0 = notifications enabled
+    if (s_scan_subscribed) s_conn_ms = millis();
+  }
 };
 
 // Phone control op → EVT_COMMAND (handlers live in the target modules).
@@ -270,6 +380,11 @@ static bool ble_init(void) {
   s_sub = bus_subscribe(TOPIC_OBSERVATION | TOPIC_VPET | TOPIC_STATUS, 64);
   if (!s_sub) { ESP_LOGE(TAG, "bus_subscribe failed"); return false; }
 
+  // Late-connect replay cache (PSRAM). Degrade gracefully: if the alloc fails the bridge still
+  // streams live observations, phones just miss whatever was discovered before they connected.
+  s_cache = (cache_ent_t*)heap_caps_calloc(CACHE_CAP, sizeof(cache_ent_t), MALLOC_CAP_SPIRAM);
+  if (!s_cache) ESP_LOGW(TAG, "replay cache alloc failed — late-connect replay disabled");
+
   if (!NimBLEDevice::getInitialized()) NimBLEDevice::init("BEE");  // shared controller (also ble_scan)
   NimBLEDevice::setMTU(BLE_MTU);
   NimBLEDevice::setPower(ESP_PWR_LVL_P9);
@@ -299,6 +414,7 @@ static bool ble_init(void) {
 
   NimBLEService* sd = s_server->createService(UUID_SVC_SCANDATA);
   s_scanstream = sd->createCharacteristic(UUID_CHR_SCANSTREAM, NIMBLE_PROPERTY::NOTIFY);
+  s_scanstream->setCallbacks(new ScanStreamCb());   // fire the replay only once the phone subscribes
   sd->createCharacteristic(UUID_CHR_SCANCTRL, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC)->setCallbacks(new ScanCtlCb());
   sd->start();
 

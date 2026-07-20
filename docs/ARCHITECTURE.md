@@ -175,11 +175,20 @@ a PSRAM blob handle). Bulk data (raw PCAP frames, full CSI matrices) never trave
 value event — it goes to a PSRAM ring and only a *handle* is published.
 
 ### 2.2 WiFi Enumeration (`mod/wifi_enum`)
-- **In:** parsed beacon/probe frames from `rx_pump`; scan-intensity config.
-- **Out:** `EVT_OBSERVATION{OBS_WIFI_AP|OBS_WIFI_STA}`.
+- **In:** promiscuous mgmt frames from `rx_pump` (beacon/probe **and** deauth/disassoc);
+  scan-intensity config.
+- **Out:** `EVT_OBSERVATION{OBS_WIFI_AP|OBS_WIFI_STA}`; `EVT_OBSERVATION{OBS_ANOMALY}` when a
+  deauth/disassoc **flood** is seen (rate-limited, one per detection window).
 - **Contract:** requests `RADIO_WIFI` promiscuous with **hop** dwell; keeps an AP/STA
   table in PSRAM (dedup by MAC, update RSSI/last-seen); publishes only *novel or
   changed* entries (rate-limited). Removing it just stops AP observations.
+- **Deauth-flood detector:** the same drain also counts deauth (fc `0xC0`) + disassoc
+  (`0xA0`) frames in a 1 s sliding window; ≥6/window trips an `OBS_ANOMALY` carrying the
+  fingerprint (channel, RSSI, subtype, and **distinct spoofed transmitter-MAC count** —
+  1≈targeted, many≈carpet spoof). It rides here, not in a standalone module, because
+  `rx_pump` allows exactly one modal consumer of the frame ring and this module is it.
+  That anomaly drives vpet Alertness, ships to the phone as a ⚠️ alert (Alerts dashboard),
+  and gossips to the swarm. Distinct from §2.4, which is about *transmitting* deauth.
 - **Core:** parse on `rx_pump` (0); table + publish on 1.
 
 ### 2.3 Active Connect + Port/Alive Scan (`mod/netscan`)

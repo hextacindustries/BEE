@@ -35,6 +35,22 @@ class PeerState {
   int get ageSeconds => DateTime.now().difference(lastSeen).inSeconds;
 }
 
+/// One entry in the Alerts dashboard log. Anomalies are deduped-by-MAC in the scan tables
+/// (a flooder spoofing 00:00:… would collapse to a single row), so the alert *history* lives
+/// in its own append-only, time-stamped, capped log instead — every flood the BEE flags,
+/// local or peer, newest last.
+class AlertEntry {
+  final Observation obs; // the anomaly record (carries channel/rssi/subtype/sources/intensity)
+  final DateTime at; // when the phone received it
+  AlertEntry(this.obs) : at = DateTime.now();
+
+  /// Origin label: this BEE (local) or the mesh code of the peer that saw it.
+  bool get isPeer => obs.isPeer;
+  String get sourceLabel =>
+      isPeer ? 'BEE-${obs.originId.toRadixString(16).padLeft(4, '0').toUpperCase()}' : 'THIS BEE';
+  int get ageSeconds => DateTime.now().difference(at).inSeconds;
+}
+
 /// A discovered-but-not-yet-connected BEE (or any advertiser we surface while scanning).
 class ScannedBee {
   final BluetoothDevice device;
@@ -104,6 +120,17 @@ class BleService extends ChangeNotifier {
   // Live decoded state surfaced to the UI.
   final Map<String, Observation> _obs = {}; // this BEE's own scans, keyed "kind:mac"
   List<Observation> get observations => _obs.values.toList();
+
+  // Append-only alert history for the Alerts dashboard (see AlertEntry). Capped ring so a
+  // sustained flood can't grow it without bound; newest last.
+  static const _alertCap = 250;
+  final List<AlertEntry> _alerts = [];
+  List<AlertEntry> get alerts => List.unmodifiable(_alerts);
+
+  void _logAlert(Observation o) {
+    _alerts.add(AlertEntry(o));
+    if (_alerts.length > _alertCap) _alerts.removeRange(0, _alerts.length - _alertCap);
+  }
 
   // Swarm members heard through the mesh, attributed by origin_id (TLV_ORIGIN).
   final Map<int, PeerState> _peers = {};
@@ -245,6 +272,7 @@ class BleService extends ChangeNotifier {
     _device = null;
     _obs.clear();
     _peers.clear();
+    _alerts.clear();
     vpet = null;
     beaconPreset = null;
     _setLink(LinkState.idle);
@@ -305,6 +333,7 @@ class BleService extends ChangeNotifier {
       } else {
         _obs['${o.kind.name}:${o.macString}'] = o;
       }
+      if (o.kind == ObsKind.anomaly) _logAlert(o); // history survives MAC-dedup (local + peer)
     }
     for (final v in res.batch.vpets) {
       // Peer moods are attributed to their origin; origin-0 (rare here) refreshes the ring.

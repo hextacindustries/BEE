@@ -6,6 +6,9 @@ import 'dart:typed_data';
 /// obs_kind_t (evt.h). Values must match the firmware enum ordering.
 enum ObsKind { wifiAp, wifiSta, bleDev, port, csiEvent, anomaly }
 
+/// anom_subtype_t (evt.h) — what kind of anomaly the flood detector flagged.
+enum AnomSubtype { deauth, disassoc }
+
 /// Coarse security flags packed into a WiFi AP record (OBSF_* in evt.h). Only the low
 /// byte survives the TLV_AP encoding (tlv.cpp writes flags & 0xFF).
 class ObsFlags {
@@ -18,9 +21,9 @@ class ObsFlags {
 class Observation {
   final ObsKind kind;
   final Uint8List mac; // 6 bytes (AP/STA/BLE addr, or target host for port)
-  final int rssi; // signed dBm; 0 for records that carry no RSSI (port/anom)
+  final int rssi; // signed dBm; 0 for records with no RSSI (port; legacy 8-byte anom)
   final int channel;
-  final int flags;
+  final int flags; // anomaly: flood intensity (frames counted in the window)
 
   // Provenance: which BEE sensed this. 0 = the connected BEE (local); non-zero = a swarm
   // peer, attributed by a TLV_ORIGIN marker in the ScanStream (see protocol/tlv.dart).
@@ -32,6 +35,8 @@ class Observation {
   final int? proto; // port
   final int? appearance; // bleDev
   final int? dopplerCq; // csiEvent (signed)
+  final int? anomSubtype; // anomaly (AnomSubtype index); null on legacy 8-byte records
+  final int? anomSources; // anomaly: distinct spoofed transmitter MACs seen in the window
 
   const Observation({
     required this.kind,
@@ -45,9 +50,43 @@ class Observation {
     this.proto,
     this.appearance,
     this.dopplerCq,
+    this.anomSubtype,
+    this.anomSources,
   });
 
   bool get isPeer => originId != 0;
+
+  // ---- anomaly fingerprint (OBS_ANOMALY) ------------------------------------
+  /// Flood intensity: deauth/disassoc frames counted in the detection window.
+  int get anomIntensity => flags;
+
+  /// deauth vs disassoc, when the record carries the extended fingerprint.
+  AnomSubtype? get anomKind => anomSubtype == null
+      ? null
+      : AnomSubtype.values[anomSubtype!.clamp(0, AnomSubtype.values.length - 1)];
+
+  /// True when the spoofed transmitter is the all-zero / broadcast address a flooder
+  /// sprays instead of a real BSSID — one signal that the source MAC isn't a real identity.
+  bool get _macIsSpoofPlaceholder =>
+      mac.every((b) => b == 0x00) || mac.every((b) => b == 0xFF);
+
+  /// Coarse attack shape from the distinct-source count: a single real source reads as a
+  /// targeted attack; many (or broadcast placeholders) as a band-wide carpet spoof.
+  String get anomClass {
+    final n = anomSources;
+    if (n == null) return 'flood';
+    if (n <= 1 && !_macIsSpoofPlaceholder) return 'targeted';
+    return 'broadcast';
+  }
+
+  /// Human label for the alerts UI, e.g. "DEAUTH FLOOD · broadcast".
+  String get anomLabel {
+    final k = anomKind;
+    final head = k == null
+        ? 'FLOOD'
+        : (k == AnomSubtype.disassoc ? 'DISASSOC FLOOD' : 'DEAUTH FLOOD');
+    return '$head · $anomClass';
+  }
 
   bool get isEncrypted => (flags & ObsFlags.encrypted) != 0;
   bool get isHidden => (flags & ObsFlags.hidden) != 0;
@@ -73,7 +112,8 @@ class Observation {
       case ObsKind.csiEvent:
         return 'CSI $macString dq=$dopplerCq';
       case ObsKind.anomaly:
-        return 'ANOM $macString flags=0x${flags.toRadixString(16)}';
+        return 'ANOM $anomLabel ch$channel ${rssi}dBm x$anomIntensity'
+            '${anomSources != null ? ' ($anomSources src)' : ''}';
     }
   }
 }

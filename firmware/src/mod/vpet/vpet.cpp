@@ -167,8 +167,11 @@ static void on_peer_mood(const vpet_evt_t* v) {
 }
 
 // Operator care (petting). Anti-farmed: gain scales with time since the last pet (mashing
-// inside the cooldown yields ~0) and is capped per rolling window. Still cheers a little
-// even when it grows no BOND, so the bee reacts to attention without being farmable.
+// inside the cooldown yields ~0) and is capped per rolling window. Petting drives BOND and
+// nothing else — it is care, not a sensing event, so it must NOT pulse the discovery/danger
+// flavours. (It used to pulse s_curio "to read warm", but that made a pet surface as CURIOUS
+// / "foraging" on the phone — dishonest. The warmth now lives in the rising BOND bar + the
+// app's heart burst; the mood ring stays whatever the bee's real sensing says it is.)
 static void on_pet(uint32_t now) {
   if (now - s_pet_window_start >= PET_WINDOW_MS) { s_pet_window_start = now; s_pet_window_gain = 0; }
   uint32_t since = s_last_pet_ms ? (now - s_last_pet_ms) : PET_COOLDOWN_MS;
@@ -179,7 +182,7 @@ static void on_pet(uint32_t now) {
   if (gain < 0) gain = 0;
   if (gain > 0) { bump(&s_bond, +gain); s_pet_window_gain += gain; }
   s_last_pet_ms = now;
-  bump(&s_reson, +1); arouse(+10); pulse(&s_curio, +8);   // affection reads warm, not alarmed
+  arouse(+6);   // a small liveliness blip only; no flavour pulse, so mood stays honest (CALM)
 }
 
 static void handle_event(const evt_t* e) {

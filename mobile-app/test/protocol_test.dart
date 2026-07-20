@@ -63,6 +63,63 @@ void main() {
       expect(o.dopplerCq, -100);
     });
 
+    test('TLV_ANOM extended: mac/intensity + ch/rssi/subtype/sources fingerprint', () {
+      // type=0x06 len=12 : mac[6] flags(u16 LE) ch rssi(i8) subtype sources
+      final rec = Uint8List.fromList([
+        0x06, 0x0C, //
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // spoofed src (all-zero placeholder)
+        0x0C, 0x00, // intensity = 12 in window
+        0x0B, // channel 11
+        0xD3, // rssi = -45
+        0x01, // subtype = disassoc
+        0x05, // 5 distinct sources
+      ]);
+      final r = decodeTlv(rec, 0);
+      expect(r.consumed, 14);
+      final o = r.obs!;
+      expect(o.kind, ObsKind.anomaly);
+      expect(o.anomIntensity, 12);
+      expect(o.channel, 11);
+      expect(o.rssi, -45);
+      expect(o.anomKind, AnomSubtype.disassoc);
+      expect(o.anomSources, 5);
+      // all-zero src + multiple sources → carpet/broadcast classification.
+      expect(o.anomClass, 'broadcast');
+      expect(o.anomLabel, 'DISASSOC FLOOD · broadcast');
+    });
+
+    test('TLV_ANOM targeted: single real source → targeted classification', () {
+      final rec = Uint8List.fromList([
+        0x06, 0x0C, //
+        0x38, 0xA0, 0x67, 0xA9, 0x82, 0x91, // a real BSSID
+        0x08, 0x00, // intensity 8
+        0x06, // channel 6
+        0xC2, // rssi -62
+        0x00, // subtype deauth
+        0x01, // 1 distinct source
+      ]);
+      final o = decodeTlv(rec, 0).obs!;
+      expect(o.anomKind, AnomSubtype.deauth);
+      expect(o.anomClass, 'targeted');
+      expect(o.anomLabel, 'DEAUTH FLOOD · targeted');
+    });
+
+    test('TLV_ANOM legacy 8-byte form still decodes (no fingerprint)', () {
+      // Old firmware: mac[6] flags(u16) only, len 8. Extra fields stay null/0.
+      final rec = Uint8List.fromList([
+        0x06, 0x08, //
+        0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, //
+        0x0A, 0x00, // intensity 10
+      ]);
+      final o = decodeTlv(rec, 0).obs!;
+      expect(o.kind, ObsKind.anomaly);
+      expect(o.anomIntensity, 10);
+      expect(o.anomSubtype, isNull);
+      expect(o.anomSources, isNull);
+      expect(o.anomKind, isNull);
+      expect(o.anomClass, 'flood'); // no source data → generic
+    });
+
     test('TLV_MOOD: mood + 4 stats (forage/alertness/bond/reson) + stasis', () {
       // byte order (tlv_encode_vpet): mood, forage, alertness, bond, resonance, stasis.
       final rec = Uint8List.fromList([

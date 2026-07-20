@@ -113,12 +113,20 @@ TlvRecord decodeTlv(Uint8List buf, int off, {int origin = 0}) {
             originId: origin,
           ));
     case TlvType.anom:
+      // mac[6] flags(u16) [ch(u8) rssi(i8) subtype(u8) sources(u8)]. The trailing 4-byte
+      // fingerprint is optional: legacy 8-byte records omit it (channel/rssi/subtype/sources
+      // stay null/0), matching tlv.cpp's `if (len >= 12)` extension guard.
       if (len < 8) return TlvRecord(total);
+      final extended = len >= 12;
       return TlvRecord(total,
           obs: Observation(
             kind: ObsKind.anomaly,
             mac: mac6(),
             flags: _u16(buf, v + 6),
+            channel: extended ? buf[v + 8] : 0,
+            rssi: extended ? _i8(buf[v + 9]) : 0,
+            anomSubtype: extended ? buf[v + 10] : null,
+            anomSources: extended ? buf[v + 11] : null,
             originId: origin,
           ));
     case TlvType.mood:

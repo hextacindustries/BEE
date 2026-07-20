@@ -52,6 +52,10 @@ uint16_t tlv_encode_obs(const bee_observation_t* o, uint8_t* buf, uint16_t cap) 
       memcpy(v, o->mac, 6); n = 6;
       v[n++] = o->flags & 0xFF;
       v[n++] = o->flags >> 8;
+      v[n++] = o->channel;                 // attack fingerprint (see tlv.h TLV_ANOM)
+      v[n++] = (uint8_t)o->rssi;
+      v[n++] = o->anom.subtype;
+      v[n++] = o->anom.sources;
       return put(buf, cap, TLV_ANOM, v, n);
   }
   return 0;
@@ -100,6 +104,12 @@ uint16_t tlv_decode_obs(const uint8_t* buf, uint16_t avail, bee_observation_t* o
       if (len < 8) return 2 + len;
       o->kind = OBS_ANOMALY;
       memcpy(o->mac, v, 6); o->flags = rd16(v + 6);
+      if (len >= 12) {                      // extended fingerprint (legacy 8-byte form omits it)
+        o->channel = v[8];
+        o->rssi = (int8_t)v[9];
+        o->anom.subtype = v[10];
+        o->anom.sources = v[11];
+      }
       break;
     default:
       return 2 + len;                                   // MOOD/STAT/unknown → skip cleanly

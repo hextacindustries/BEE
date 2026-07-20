@@ -845,8 +845,15 @@ class _SwarmScreen extends StatelessWidget {
             Expanded(child: _metricCard('NETWORKS SEEN', '$networks', _text)),
             const SizedBox(width: 10),
             Expanded(
+              child: InkWell(
+                borderRadius: BorderRadius.circular(10),
+                onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => const _AlertsDashboard())),
                 child: _metricCard('ACTIVE THREATS', '$threats',
-                    threats > 0 ? _red : _text)),
+                    threats > 0 ? _red : _text,
+                    footer: bee.alerts.isEmpty ? 'no alerts' : 'TAP TO VIEW ›'),
+              ),
+            ),
           ],
         ),
         const SizedBox(height: 16),
@@ -884,7 +891,9 @@ class _SwarmScreen extends StatelessWidget {
     );
   }
 
-  Widget _metricCard(String label, String value, Color valueColor) => Container(
+  Widget _metricCard(String label, String value, Color valueColor,
+          {String? footer}) =>
+      Container(
         decoration: BoxDecoration(
           color: _panel,
           border: Border.all(color: _border),
@@ -901,6 +910,14 @@ class _SwarmScreen extends StatelessWidget {
             Text(value,
                 style: TextStyle(
                     fontSize: 24, fontWeight: FontWeight.w800, color: valueColor)),
+            if (footer != null) ...[
+              const SizedBox(height: 3),
+              Text(footer,
+                  style: TextStyle(
+                      fontSize: 8.5,
+                      letterSpacing: 0.5,
+                      color: footer.startsWith('TAP') ? _amber : _muted)),
+            ],
           ],
         ),
       );
@@ -958,7 +975,7 @@ class _SwarmScreen extends StatelessWidget {
       case ObsKind.csiEvent:
         what = 'CSI motion';
       case ObsKind.anomaly:
-        what = 'ANOMALY ${o.macString}';
+        what = '⚠ ${o.anomLabel} ch${o.channel}';
     }
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),
@@ -984,6 +1001,188 @@ class _SwarmScreen extends StatelessWidget {
         ),
         padding: const EdgeInsets.all(14),
         child: Text(msg, style: const TextStyle(fontSize: 10.5, color: _muted)),
+      );
+}
+
+// ---- Alerts dashboard -------------------------------------------------------
+// Full-screen threat log reached by tapping the SWARM "ACTIVE THREATS" card. Unlike the
+// scan tables (deduped by MAC), this reads bee.alerts — the append-only history — so a
+// sustained flood shows as the stream of detections it actually is, with the firmware's
+// fingerprint (deauth/disassoc, channel, signal, distinct-source count) per hit.
+class _AlertsDashboard extends StatelessWidget {
+  const _AlertsDashboard();
+
+  // Severity tint: a band-wide (broadcast/carpet) spoof reads hotter than a single targeted
+  // source; both are red-family, targeted a touch cooler.
+  Color _tint(Observation o) => o.anomClass == 'broadcast' ? _red : _orange;
+
+  String _age(int s) => s < 60 ? '${s}s ago' : '${s ~/ 60}m ${s % 60}s ago';
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: _bg,
+      appBar: AppBar(
+        backgroundColor: _panelDark,
+        foregroundColor: _amber,
+        title: const Text('⚠  THREAT ALERTS',
+            style: TextStyle(
+                fontSize: 14, fontWeight: FontWeight.w800, letterSpacing: 1)),
+      ),
+      body: ListenableBuilder(
+        listenable: bee,
+        builder: (context, _) {
+          final alerts = bee.alerts.reversed.toList(); // newest first
+          if (alerts.isEmpty) {
+            return const Center(
+              child: Padding(
+                padding: EdgeInsets.all(32),
+                child: Text(
+                  'No threats detected.\n\nThe BEE flags deauth/disassoc floods automatically '
+                  'as it channel-hops — alerts land here the moment one is seen.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 11.5, height: 1.6, color: _muted),
+                ),
+              ),
+            );
+          }
+          final channels = alerts.map((a) => a.obs.channel).toSet()
+            ..removeWhere((c) => c == 0);
+          final broadcast =
+              alerts.where((a) => a.obs.anomClass == 'broadcast').length;
+          return ListView(
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 20),
+            children: [
+              Row(
+                children: [
+                  Expanded(child: _summary('DETECTIONS', '${alerts.length}', _red)),
+                  const SizedBox(width: 10),
+                  Expanded(
+                      child: _summary('CHANNELS HIT',
+                          channels.isEmpty ? '—' : channels.join(' '), _amber)),
+                  const SizedBox(width: 10),
+                  Expanded(child: _summary('CARPET', '$broadcast', _orange)),
+                ],
+              ),
+              const SizedBox(height: 16),
+              for (final a in alerts) _alertCard(a),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _summary(String label, String value, Color c) => Container(
+        decoration: BoxDecoration(
+          color: _panel,
+          border: Border.all(color: _border),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 11),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(label,
+                style: const TextStyle(
+                    fontSize: 8.5, letterSpacing: 0.8, color: _muted)),
+            const SizedBox(height: 5),
+            Text(value,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                    fontSize: 18, fontWeight: FontWeight.w800, color: c)),
+          ],
+        ),
+      );
+
+  Widget _alertCard(AlertEntry a) {
+    final o = a.obs;
+    final tint = _tint(o);
+    final k = o.anomKind;
+    final head = k == null
+        ? 'FLOOD'
+        : (k == AnomSubtype.disassoc ? 'DISASSOC FLOOD' : 'DEAUTH FLOOD');
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      decoration: BoxDecoration(
+        color: _panel,
+        border: Border(left: BorderSide(color: tint, width: 3)),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      padding: const EdgeInsets.fromLTRB(13, 11, 13, 11),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Text('⚠', style: TextStyle(fontSize: 13)),
+              const SizedBox(width: 6),
+              Text(head,
+                  style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 0.5,
+                      color: tint)),
+              const SizedBox(width: 7),
+              _classBadge(o.anomClass),
+              const Spacer(),
+              Text(_age(a.ageSeconds),
+                  style: const TextStyle(fontSize: 9, color: _muted)),
+            ],
+          ),
+          const SizedBox(height: 7),
+          Wrap(
+            spacing: 14,
+            runSpacing: 4,
+            children: [
+              _kv('CH', '${o.channel}'),
+              _kv('SIGNAL', '${o.rssi} dBm'),
+              _kv('INTENSITY', '${o.anomIntensity}/win'),
+              _kv('SOURCES',
+                  o.anomSources == null ? '—' : '${o.anomSources}'),
+              _kv('SEEN BY', a.sourceLabel),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text('spoofed src  ${o.macString}',
+              style: const TextStyle(
+                  fontSize: 9.5,
+                  letterSpacing: 0.5,
+                  color: _muted,
+                  fontFeatures: [FontFeature.tabularFigures()])),
+        ],
+      ),
+    );
+  }
+
+  Widget _classBadge(String cls) {
+    final broadcast = cls == 'broadcast';
+    final c = broadcast ? _red : _orange;
+    return Container(
+      decoration: BoxDecoration(
+        border: Border.all(color: c.withValues(alpha: 0.6)),
+        borderRadius: BorderRadius.circular(4),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+      child: Text(cls.toUpperCase(),
+          style: TextStyle(
+              fontSize: 8, letterSpacing: 0.8, fontWeight: FontWeight.w700, color: c)),
+    );
+  }
+
+  Widget _kv(String k, String v) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(k,
+              style: const TextStyle(
+                  fontSize: 8, letterSpacing: 0.8, color: _muted)),
+          const SizedBox(height: 1),
+          Text(v,
+              style: const TextStyle(
+                  fontSize: 11, fontWeight: FontWeight.w600, color: _text)),
+        ],
       );
 }
 
@@ -1092,7 +1291,7 @@ class _NetworkScreen extends StatelessWidget {
             children: [
               _TelemetryCard(),
               const SizedBox(height: 8),
-              const _ControlCard(),
+              _ControlCard(),
               if (bee.netscanStatus != null) ...[
                 const SizedBox(height: 8),
                 _NetscanStatusCard(),
@@ -1265,10 +1464,23 @@ class _TelemetryCard extends StatelessWidget {
       );
 }
 
-class _ControlCard extends StatelessWidget {
-  const _ControlCard();
+// Each action is a single button that toggles start/stop, not an action + a separate
+// stop. NOT const (reads the mutable global `bee`; see the file-header note).
+class _ControlCard extends StatefulWidget {
+  _ControlCard();
+  @override
+  State<_ControlCard> createState() => _ControlCardState();
+}
+
+class _ControlCardState extends State<_ControlCard> {
+  // Netscan run-state is authoritative from the BEE (netscanStatus notifications).
+  // BadUSB has no status characteristic, so its toggle is optimistic/local: a payload
+  // is short-lived and the operator can always tap again.
+  bool _badusbRunning = false;
+
   @override
   Widget build(BuildContext context) {
+    final scanning = bee.netscanStatus?.inProgress ?? false;
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(12),
@@ -1276,27 +1488,47 @@ class _ControlCard extends StatelessWidget {
           spacing: 8,
           runSpacing: 8,
           children: [
-            FilledButton.icon(
-              onPressed: () => bee.sendCommand(BeeCommand.netscanStart),
-              icon: const Icon(Icons.travel_explore, size: 18),
-              label: const Text('Netscan'),
+            _toggle(
+              running: scanning,
+              idleLabel: 'Netscan',
+              runningLabel: 'Stop scan',
+              idleIcon: Icons.travel_explore,
+              onTap: () => bee.sendCommand(
+                  scanning ? BeeCommand.netscanStop : BeeCommand.netscanStart),
             ),
-            OutlinedButton(
-              onPressed: () => bee.sendCommand(BeeCommand.netscanStop),
-              child: const Text('Stop scan'),
-            ),
-            FilledButton.icon(
-              onPressed: () => bee.sendCommand(BeeCommand.badusbRun),
-              icon: const Icon(Icons.keyboard, size: 18),
-              label: const Text('BadUSB run'),
-            ),
-            OutlinedButton(
-              onPressed: () => bee.sendCommand(BeeCommand.badusbStop),
-              child: const Text('Stop payload'),
+            _toggle(
+              running: _badusbRunning,
+              idleLabel: 'BadUSB run',
+              runningLabel: 'Stop payload',
+              idleIcon: Icons.keyboard,
+              onTap: () {
+                final run = !_badusbRunning;
+                bee.sendCommand(
+                    run ? BeeCommand.badusbRun : BeeCommand.badusbStop);
+                setState(() => _badusbRunning = run);
+              },
             ),
           ],
         ),
       ),
+    );
+  }
+
+  // Idle → filled accent (start); running → red "stop" affordance.
+  Widget _toggle({
+    required bool running,
+    required String idleLabel,
+    required String runningLabel,
+    required IconData idleIcon,
+    required VoidCallback onTap,
+  }) {
+    return FilledButton.icon(
+      style: running
+          ? FilledButton.styleFrom(backgroundColor: _red, foregroundColor: _ink)
+          : null,
+      onPressed: onTap,
+      icon: Icon(running ? Icons.stop : idleIcon, size: 18),
+      label: Text(running ? runningLabel : idleLabel),
     );
   }
 }
