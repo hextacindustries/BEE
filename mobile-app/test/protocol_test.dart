@@ -174,6 +174,38 @@ void main() {
       expect(o.anomLabel, 'MULTI-SSID / KARMA · 8 ssids');
     });
 
+    test('TLV_ANOM BLE sniffers: subtypes 5-8 decode to the right label + tint', () {
+      Observation bleAnom(int subtype) => decodeTlv(
+            Uint8List.fromList([
+              0x06, 0x0C, //
+              0x11, 0x22, 0x33, 0x44, 0x55, 0x66, // BLE device MAC
+              0x00, 0x00, // flags 0
+              0x00, // channel 0 (BLE carries none)
+              0xC0, // rssi -64
+              subtype, //
+              0x00, //
+            ]),
+            0,
+          ).obs!;
+
+      final airtag = bleAnom(5);
+      expect(airtag.anomKind, AnomSubtype.bleAirtag);
+      expect(airtag.anomIsBle, isTrue);
+      expect(airtag.anomIsFlood, isFalse);
+      expect(airtag.anomHeadline, 'FIND MY TRACKER');
+      expect(airtag.anomIsHot, isFalse); // privacy warning, not a red alert
+
+      expect(bleAnom(6).anomHeadline, 'FLIPPER ZERO');
+      expect(bleAnom(6).anomBadge, 'ble gear');
+
+      final skimmer = bleAnom(7);
+      expect(skimmer.anomHeadline, 'CARD SKIMMER');
+      expect(skimmer.anomIsHot, isTrue); // fraud device → hot
+
+      expect(bleAnom(8).anomHeadline, 'FLOCK CAMERA');
+      expect(bleAnom(8).anomIsHot, isTrue); // surveillance → hot
+    });
+
     test('TLV_MOOD: mood + 4 stats (forage/alertness/bond/reson) + stasis', () {
       // byte order (tlv_encode_vpet): mood, forage, alertness, bond, resonance, stasis.
       final rec = Uint8List.fromList([
@@ -298,6 +330,10 @@ void main() {
       expect(ScanPreset.ping.arg, -1);
       expect(buildCommand(BeeCommand.netscanStart, a: ScanPreset.ping.arg),
           [0x30, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]);
+      // ARP → a = -2.
+      expect(ScanPreset.arp.arg, -2);
+      expect(buildCommand(BeeCommand.netscanStart, a: ScanPreset.arp.arg),
+          [0x30, 0x00, 0xFE, 0xFF, 0xFF, 0xFF]);
     });
 
     test('deauthFire is the 16-byte target struct', () {

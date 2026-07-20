@@ -61,6 +61,88 @@ static bool table_upsert(const uint8_t* mac, uint32_t now) {
   return true;                                          // novel (or recycled a stale slot)
 }
 
+// ---- Rogue/tracker BLE sniffers (Marauder-style, ARCHITECTURE §2.5). Classify each
+// advertisement and flag notable devices as OBS_ANOMALY (new ANOM_BLE_* subtypes) — the same
+// path the WiFi sniffers use, so these land in the phone's Alerts dashboard and drive vpet
+// Alertness with no extra wiring. All passive: we only read advertisements, never connect or
+// spam. Signatures (company IDs are little-endian in the manufacturer-data blob):
+//   * AirTag / Find My — Apple mfg 0x004C with offline-finding type 0x12 (AirTag-class tracker).
+//   * Flipper Zero     — Flipper Devices mfg 0x0FBA, or service UUID 0x3081/0x3082/0x3083.
+//   * Card skimmer     — advertised name HC-03 / HC-05 / HC-06 (cheap BT-serial skimmer modules).
+//   * Flock camera     — XUNTONG mfg OUI 0x09C8 + a "TN"-prefixed serial (Flock Safety ALPR).
+#define BLE_ANOM_SEEN_CAP   32
+#define BLE_ANOM_REFRESH_MS 60000        // re-alert the same (mac,subtype) at most once a minute
+typedef struct { bool used; uint8_t mac[6]; uint8_t subtype; uint32_t last_ms; } ble_seen_t;
+static ble_seen_t s_ble_seen[BLE_ANOM_SEEN_CAP];
+static uint32_t s_ble_anoms;
+
+static bool ble_anom_should(const uint8_t* mac, uint8_t subtype, uint32_t now) {
+  int free_i = -1, lru_i = 0; uint32_t lru = 0xFFFFFFFFu;
+  for (int i = 0; i < BLE_ANOM_SEEN_CAP; i++) {
+    ble_seen_t* s = &s_ble_seen[i];
+    if (!s->used) { if (free_i < 0) free_i = i; continue; }
+    if (s->subtype == subtype && memcmp(s->mac, mac, 6) == 0) {
+      if (now - s->last_ms < BLE_ANOM_REFRESH_MS) return false;
+      s->last_ms = now; return true;
+    }
+    if (s->last_ms < lru) { lru = s->last_ms; lru_i = i; }
+  }
+  ble_seen_t* s = &s_ble_seen[free_i >= 0 ? free_i : lru_i];
+  s->used = true; memcpy(s->mac, mac, 6); s->subtype = subtype; s->last_ms = now;
+  return true;
+}
+
+static void ble_anom_emit(uint8_t subtype, const uint8_t* mac, int8_t rssi) {
+  uint32_t now = millis();
+  if (!ble_anom_should(mac, subtype, now)) return;
+  s_ble_anoms++;
+  bee_observation_t o = {};
+  o.kind = OBS_ANOMALY;
+  memcpy(o.mac, mac, 6);
+  o.rssi = rssi; o.channel = 0; o.ts_ms = now;
+  o.flags = 0;
+  o.anom.subtype = subtype; o.anom.sources = 0;
+  evt_t e = {}; e.topic = TOPIC_OBSERVATION; e.u.obs = o;
+  bus_publish(TOPIC_OBSERVATION, &e);
+  ESP_LOGW(TAG, "BLE SNIFF %s mac=%02x:%02x:%02x:%02x:%02x:%02x rssi=%d",
+           subtype == ANOM_BLE_AIRTAG  ? "findmy/airtag" :
+           subtype == ANOM_BLE_FLIPPER ? "flipper"       :
+           subtype == ANOM_BLE_SKIMMER ? "skimmer" : "flock",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], rssi);
+}
+
+// Inspect one advertisement for the sniffer signatures (own dedup — runs before the generic
+// novelty gate so a saturated device table never hides a tracker).
+static void classify_ble(NimBLEAdvertisedDevice* d, const uint8_t* mac) {
+  const int8_t rssi = (int8_t)d->getRSSI();
+  if (d->haveManufacturerData()) {
+    std::string md = d->getManufacturerData();
+    const uint8_t* m = (const uint8_t*)md.data();
+    const size_t n = md.size();
+    if (n >= 2) {
+      const uint16_t cid = (uint16_t)m[0] | ((uint16_t)m[1] << 8);   // company ID (LE)
+      if (cid == 0x004C) {                                           // Apple
+        if (n >= 3 && m[2] == 0x12) ble_anom_emit(ANOM_BLE_AIRTAG, mac, rssi);  // Find My
+      } else if (cid == 0x0FBA) {                                    // Flipper Devices Inc.
+        ble_anom_emit(ANOM_BLE_FLIPPER, mac, rssi);
+      } else if (cid == 0x09C8) {                                    // XUNTONG (Flock Safety)
+        bool tn = false;
+        for (size_t i = 2; i + 1 < n; i++) if (m[i] == 'T' && m[i + 1] == 'N') { tn = true; break; }
+        if (tn) ble_anom_emit(ANOM_BLE_FLOCK, mac, rssi);
+      }
+    }
+  }
+  if (d->isAdvertisingService(NimBLEUUID((uint16_t)0x3081)) ||       // Flipper variants
+      d->isAdvertisingService(NimBLEUUID((uint16_t)0x3082)) ||
+      d->isAdvertisingService(NimBLEUUID((uint16_t)0x3083)))
+    ble_anom_emit(ANOM_BLE_FLIPPER, mac, rssi);
+  if (d->haveName()) {
+    std::string nm = d->getName();
+    if (nm == "HC-03" || nm == "HC-05" || nm == "HC-06")
+      ble_anom_emit(ANOM_BLE_SKIMMER, mac, rssi);
+  }
+}
+
 class ScanCb : public NimBLEAdvertisedDeviceCallbacks {
   void onResult(NimBLEAdvertisedDevice* d) override {
     s_seen++;
@@ -72,6 +154,7 @@ class ScanCb : public NimBLEAdvertisedDeviceCallbacks {
     const uint8_t* raw = addr.getNative();
     uint8_t mac[6];
     for (int i = 0; i < 6; i++) mac[i] = raw[5 - i];
+    classify_ble(d, mac);                              // tracker/rogue sniffers (own dedup)
     if (!table_upsert(mac, millis())) return;
 
     bee_observation_t o = {};
@@ -114,6 +197,7 @@ static cJSON* ble_scan_status(void) {
   cJSON* j = cJSON_CreateObject();
   cJSON_AddNumberToObject(j, "seen", s_seen);   // advertisements observed
   cJSON_AddNumberToObject(j, "pub",  s_pub);    // devices published (deduped)
+  cJSON_AddNumberToObject(j, "sniffs", s_ble_anoms);  // tracker/rogue detections emitted
   return j;
 }
 

@@ -206,9 +206,9 @@ value event — it goes to a PSRAM ring and only a *handle* is published.
 - **In:** operator-picked target (`NetscanTarget` char → RAM-only `core/netscan_target`,
   preferred) or open-network auto-connect toggle (fallback); a **scan profile** in the
   `CMD_NETSCAN_START` `a` operand (`0`=full common-port scan, `-1`=ping/host-discovery,
-  `>0`=single TCP-port sweep of that port — the app's HTTP/SSH/RDP/… presets). Absent/old
-  app ⇒ `0` ⇒ full scan.
-- **Out:** `EVT_OBSERVATION{OBS_PORT}` (one per open port; **port 0 = a ping-sweep "host
+  `-2`=ARP/L2 host-discovery, `>0`=single TCP-port sweep of that port — the app's HTTP/SSH/RDP/…
+  presets). Absent/old app ⇒ `0` ⇒ full scan.
+- **Out:** `EVT_OBSERVATION{OBS_PORT}` (one per open port; **port 0 = a ping/ARP "host
   alive" marker**, no specific port); `EVT_STATUS{netscan_status_t}` on `TOPIC_STATUS`
   at each run transition (connecting → scanning → done/failed, with hosts/ports/ip),
   which `ble_bridge` forwards to the phone as `NetscanStatus` (`BEE00105`).
@@ -216,6 +216,11 @@ value event — it goes to a PSRAM ring and only a *handle* is published.
   promiscuous sniffers; scheduler enforces). lwIP sockets for TCP-connect scans +
   ICMP/ARP alive sweeps. Async, bounded concurrency to cap RAM. Auto-connect to open
   APs is **off by default**, config-gated, consent-logged.
+- **ARP profile (`-2`):** real layer-2 discovery — finds hosts that answer ARP but drop TCP
+  (silent/firewalled). lwIP's ARP table is 10 entries and this build has TCPIP core-locking
+  **off**, so `etharp_*` is touched only from the tcpip thread via `esp_netif_tcpip_exec`, in
+  table-sized batches (request → 250 ms settle → read stable entries → repeat). The host MAC is
+  logged to serial; shipping host+MAC/vendor to the phone is a tracked follow-up.
 - **Coexistence rule:** STA locks the radio to the AP's channel; the Radio Manager
   **suspends mesh rendezvous windows** while the STA lease is held (node briefly leaves
   swarm, scan monopolizes radio for bounded time ≤45s). Resume on scan completion or abort.
@@ -247,10 +252,18 @@ value event — it goes to a PSRAM ring and only a *handle* is published.
 
 ### 2.5 BLE Scanning (`mod/ble_scan`)
 - **In:** scan enable/interval.
-- **Out:** `EVT_OBSERVATION{OBS_BLE_DEV}` + small ad payload inline.
+- **Out:** `EVT_OBSERVATION{OBS_BLE_DEV}` + small ad payload inline; `EVT_OBSERVATION{OBS_ANOMALY}`
+  (ANOM_BLE_* subtypes) when a tracker/rogue-device sniffer matches.
 - **Contract:** BLE controller in **observer** role (passive, no scan requests). Coexists
   with WiFi via the coexistence layer; holds no radio lease (runs through BLE coexistence
   layer). Removable with no effect.
+- **Tracker/rogue sniffers:** each advertisement is classified (own per-device dedup, one alert
+  /min) and notable devices raise an `OBS_ANOMALY` that lands in the phone's Alerts dashboard and
+  drives Alertness — same path as the WiFi sniffers (§2.2). All **passive** (read-only; no spam):
+  - **AirTag / Find My** — Apple mfg `0x004C` with offline-finding type `0x12` (AirTag-class).
+  - **Flipper Zero** — Flipper mfg `0x0FBA`, or service UUID `0x3081/0x3082/0x3083`.
+  - **Card skimmer** — advertised name `HC-03 / HC-05 / HC-06` (BT-serial skimmer modules).
+  - **Flock camera** — XUNTONG mfg OUI `0x09C8` + a `TN`-prefixed serial (Flock Safety ALPR).
 - **Core:** 1.
 - **Critical ordering:** `ble_scan` **must start after `ble_bridge`** in the module registry.
   If `ble_scan::init()` calls `NimBLEDevice::init()` before `ble_bridge` has registered

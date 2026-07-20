@@ -42,6 +42,11 @@ typedef enum : uint8_t {
   ANOM_PWNAGOTCHI = 2,   // pwnagotchi beacon — src addr2 == de:ad:be:ef:de:ad (hard signature)
   ANOM_PINEAPPLE  = 3,   // beacon from a suspicious OUI (Pineapple/rogue vendor; spoofable hint)
   ANOM_MULTISSID  = 4,   // one BSSID advertising many SSIDs — KARMA / Evil-Twin behaviour
+  // BLE-advertisement sniffers (mod/ble_scan) — mac = the device address, channel unused (0).
+  ANOM_BLE_AIRTAG  = 5,  // Apple Find My tracker (AirTag-class): mfg 0x004C, offline-find type 0x12
+  ANOM_BLE_FLIPPER = 6,  // Flipper Zero: mfg 0x0FBA, or service UUID 0x3081/0x3082/0x3083
+  ANOM_BLE_SKIMMER = 7,  // card-skimmer serial module: advertised name HC-03 / HC-05 / HC-06
+  ANOM_BLE_FLOCK   = 8,  // Flock Safety ALPR camera: XUNTONG OUI 0x09C8 in mfg data + "TN" serial
 } anom_subtype_t;
 
 typedef struct {

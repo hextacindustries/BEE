@@ -6,10 +6,20 @@ import 'dart:typed_data';
 /// obs_kind_t (evt.h). Values must match the firmware enum ordering.
 enum ObsKind { wifiAp, wifiSta, bleDev, port, csiEvent, anomaly }
 
-/// anom_subtype_t (evt.h) — what kind of anomaly wifi_enum flagged. deauth/disassoc are the
-/// flood detector; pwnagotchi/pineapple/multiSsid are the rogue-device sniffers. Ordering
-/// must match the firmware enum.
-enum AnomSubtype { deauth, disassoc, pwnagotchi, pineapple, multiSsid }
+/// anom_subtype_t (evt.h) — what kind of anomaly a sensing module flagged. deauth/disassoc are
+/// wifi_enum's flood detector; pwnagotchi/pineapple/multiSsid are its rogue-AP sniffers; the
+/// bleXxx values are ble_scan's tracker/rogue-device sniffers. Ordering must match the firmware.
+enum AnomSubtype {
+  deauth,
+  disassoc,
+  pwnagotchi,
+  pineapple,
+  multiSsid,
+  bleAirtag,
+  bleFlipper,
+  bleSkimmer,
+  bleFlock,
+}
 
 /// Coarse security flags packed into a WiFi AP record (OBSF_* in evt.h). Only the low
 /// byte survives the TLV_AP encoding (tlv.cpp writes flags & 0xFF).
@@ -89,14 +99,32 @@ class Observation {
     return 'broadcast';
   }
 
-  /// Rogue APs (Pineapple / KARMA multi-SSID) and band-wide carpet floods read hot (red);
-  /// a lone pwnagotchi or a single targeted source is cooler/informational (orange).
+  /// True for the BLE tracker/rogue-device sniffers (vs the WiFi anomalies).
+  bool get anomIsBle {
+    switch (anomKind) {
+      case AnomSubtype.bleAirtag:
+      case AnomSubtype.bleFlipper:
+      case AnomSubtype.bleSkimmer:
+      case AnomSubtype.bleFlock:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /// Rogue APs (Pineapple / KARMA), band-wide carpet floods, and the fraud/surveillance BLE
+  /// hits (skimmer / Flock) read hot (red); other gear (pwnagotchi, Flipper) and single
+  /// targeted sources are cooler/informational (orange). AirTag is a privacy warning (orange).
   bool get anomIsHot {
     switch (anomKind) {
       case AnomSubtype.pineapple:
       case AnomSubtype.multiSsid:
+      case AnomSubtype.bleSkimmer:
+      case AnomSubtype.bleFlock:
         return true;
       case AnomSubtype.pwnagotchi:
+      case AnomSubtype.bleAirtag:
+      case AnomSubtype.bleFlipper:
         return false;
       default:
         return anomClass == 'broadcast';
@@ -118,6 +146,14 @@ class Observation {
         return 'PINEAPPLE?';
       case AnomSubtype.multiSsid:
         return 'MULTI-SSID / KARMA';
+      case AnomSubtype.bleAirtag:
+        return 'FIND MY TRACKER';
+      case AnomSubtype.bleFlipper:
+        return 'FLIPPER ZERO';
+      case AnomSubtype.bleSkimmer:
+        return 'CARD SKIMMER';
+      case AnomSubtype.bleFlock:
+        return 'FLOCK CAMERA';
     }
   }
 
@@ -131,6 +167,14 @@ class Observation {
         return 'oui hint';
       case AnomSubtype.multiSsid:
         return '$anomIntensity ssids';
+      case AnomSubtype.bleAirtag:
+        return 'ble tracker';
+      case AnomSubtype.bleFlipper:
+        return 'ble gear';
+      case AnomSubtype.bleSkimmer:
+        return 'ble skimmer';
+      case AnomSubtype.bleFlock:
+        return 'surveillance';
       default:
         return anomClass;
     }

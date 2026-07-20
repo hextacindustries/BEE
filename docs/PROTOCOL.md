@@ -88,7 +88,7 @@ structures like `deauth_cmd_t`).
 |-----|------|--------|-------|
 | `0x0010` | `CMD_VPET_INTERACT` | generic `command_evt_t` | user tapped/pet the bee |
 | `0x0020` | `CMD_DEAUTH_FIRE` | `deauth_cmd_t` (below) | explicit deauth TX order (requires `CFG_DEAUTH_TEST_MODE`) |
-| `0x0030` | `CMD_NETSCAN_START` | generic `command_evt_t`; `a` = scan profile (`0`=full, `-1`=ping/host-discovery, `>0`=single TCP port to sweep) | start STA connect + scan (requires `CFG_NETSCAN_ENABLED`) |
+| `0x0030` | `CMD_NETSCAN_START` | generic `command_evt_t`; `a` = scan profile (`0`=full, `-1`=ping/host-discovery, `-2`=ARP/L2 discovery, `>0`=single TCP port to sweep) | start STA connect + scan (requires `CFG_NETSCAN_ENABLED`) |
 | `0x0031` | `CMD_NETSCAN_STOP` | generic `command_evt_t` | abort in-progress scan, disconnect, resume mesh |
 | `0x0040` | `CMD_BADUSB_RUN` | generic `command_evt_t` | run loaded DuckyScript payload (requires `CFG_BADUSB_ARMED`) |
 | `0x0041` | `CMD_BADUSB_STOP` | generic `command_evt_t` | abort in-progress payload injection |
@@ -118,9 +118,9 @@ byte-for-byte. A record is `type(1) len(1) value(len)`, values **little-endian**
 | `0x01` | `AP` | `mac[6] rssi(i8) ch(u8) flags(u8) ssid_len(u8) ssid[ssid_len]` |
 | `0x02` | `STA` | `mac[6] rssi(i8) ch(u8)` |
 | `0x03` | `BLE` | `mac[6] rssi(i8) appearance(u16)` |
-| `0x04` | `PORT` | `mac[6] port(u16) proto(u8)` — host IPv4 in `mac[0..3]`. `port=0` (proto 0) = a ping-sweep "host alive" marker, not an open port. |
+| `0x04` | `PORT` | `mac[6] port(u16) proto(u8)` — host IPv4 in `mac[0..3]`. `port=0` (proto 0) = a ping/ARP "host alive" marker, not an open port. |
 | `0x05` | `CSI` | `mac[6] doppler_cq(i16)` |
-| `0x06` | `ANOM` | `mac[6] flags(u16) ch(u8) rssi(i8) subtype(u8) sources(u8)` — subtype: 0=deauth, 1=disassoc, 2=pwnagotchi, 3=pineapple(OUI hint), 4=multi-SSID/KARMA. For floods (0/1) `flags`=intensity (frames/window) and `sources`=distinct spoofed transmitter MACs (1≈targeted, many≈carpet spoof). For the device sniffers (2–4) `mac`=the device/BSSID source and `sources`=0; multi-SSID puts its distinct-SSID count in `flags`, pwn/pineapple leave `flags`=0. Legacy 8-byte form (mac+flags only) still decodes; trailing 4 bytes optional. |
+| `0x06` | `ANOM` | `mac[6] flags(u16) ch(u8) rssi(i8) subtype(u8) sources(u8)` — subtype: 0=deauth, 1=disassoc, 2=pwnagotchi, 3=pineapple(OUI hint), 4=multi-SSID/KARMA, 5=BLE Find-My/AirTag, 6=BLE Flipper Zero, 7=BLE card-skimmer, 8=BLE Flock camera. For floods (0/1) `flags`=intensity (frames/window) and `sources`=distinct spoofed transmitter MACs (1≈targeted, many≈carpet spoof). For the device sniffers (2–4) `mac`=the device/BSSID source and `sources`=0; multi-SSID puts its distinct-SSID count in `flags`, pwn/pineapple leave `flags`=0. Legacy 8-byte form (mac+flags only) still decodes; trailing 4 bytes optional. |
 | `0x10` | `MOOD` | `mood(u8) forage(u8) alert(u8) bond(u8) reson(u8) stasis(u8)` |
 | `0x11` | `STAT` | reserved (stats currently fold into `0x10`) |
 | `0x20` | `ORIGIN` | `origin_id(u16)` — attribution marker (see below) |

@@ -992,7 +992,7 @@ class _SwarmScreen extends StatelessWidget {
       case ObsKind.csiEvent:
         what = 'CSI motion';
       case ObsKind.anomaly:
-        what = '⚠ ${o.anomLabel} ch${o.channel}';
+        what = '⚠ ${o.anomLabel}${o.channel != 0 ? ' ch${o.channel}' : ''}';
     }
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),
@@ -1120,7 +1120,7 @@ class _AlertsDashboard extends StatelessWidget {
     // Detail rows + footer differ: floods carry intensity/spoofed-source; the device sniffers
     // carry a real source MAC instead (and multi-SSID carries its distinct-SSID count).
     final rows = <Widget>[
-      _kv('CH', '${o.channel}'),
+      if (o.channel != 0) _kv('CH', '${o.channel}'), // BLE hits carry no channel
       _kv('SIGNAL', '${o.rssi} dBm'),
     ];
     if (o.anomIsFlood) {
@@ -1141,6 +1141,12 @@ class _AlertsDashboard extends StatelessWidget {
         break;
       case AnomSubtype.multiSsid:
         footer = 'BSSID  ${o.macString}';
+        break;
+      case AnomSubtype.bleAirtag:
+      case AnomSubtype.bleFlipper:
+      case AnomSubtype.bleSkimmer:
+      case AnomSubtype.bleFlock:
+        footer = 'device  ${o.macString}';
         break;
       default:
         footer = 'spoofed src  ${o.macString}';

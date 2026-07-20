@@ -18,8 +18,10 @@
 #include <Arduino.h>
 #include <string.h>
 #include "lwip/sockets.h"
+#include "lwip/etharp.h"
 #include "esp_wifi.h"
 #include "esp_netif.h"
+#include "esp_netif_net_stack.h"   // esp_netif_get_netif_impl → the lwIP struct netif*
 #include "esp_event.h"
 #include "esp_log.h"
 #include "core/module.h"
@@ -61,9 +63,10 @@ static const uint16_t COMMON_PORTS[] = {
 // command op:  0 = FULL (COMMON_PORTS on gateway + /24 live hosts, the default),
 //             -1 = PING (host discovery only — report which hosts are up, no port scan),
 //             >0 = single TCP port sweep of that port across the /24 (SSH=22, HTTP=80, RDP=3389…).
-// (-2 ARP/L2 discovery is reserved for a later pass; not implemented yet.)
+//             -2 = ARP  (layer-2 host discovery — finds hosts that answer ARP but drop TCP).
 #define NS_PROFILE_FULL   0
 #define NS_PROFILE_PING  (-1)
+#define NS_PROFILE_ARP   (-2)
 
 // ---- state ------------------------------------------------------------------
 typedef enum { NS_IDLE, NS_CONNECTING, NS_SCANNING } ns_state_t;
@@ -252,6 +255,83 @@ static void ping_sweep(uint32_t net_h, uint32_t bcast_h, uint32_t self_h, int64_
   }
 }
 
+// ---- ARP (layer-2) host discovery -------------------------------------------
+// Real ARP sweep: "who has <ip>?" for every address on the /24, then read back the lwIP ARP
+// table. This finds hosts that answer ARP at L2 even when they drop every TCP SYN (silent,
+// firewalled boxes the TCP ping misses) — the reason ARP scan earns its place.
+//
+// Two constraints shape this: lwIP's ARP table holds only ARP_TABLE_SIZE (10) entries, and this
+// build has TCPIP core-locking OFF — so etharp_* MUST be touched only from the tcpip thread (via
+// esp_netif_tcpip_exec), and we work in table-sized batches: request a batch, let replies settle,
+// read the table, repeat. Only STABLE (answered) entries come back. Note: the host's real MAC is
+// logged to serial but not yet shipped to the phone (OBS_PORT carries the IP in its addr field);
+// a host+MAC/vendor record is a clean follow-up.
+#define NS_ARP_BATCH   8                         // <= ARP_TABLE_SIZE, leaving slack for the gw
+#define NS_ARP_WAIT_MS 250                       // settle time for replies before reading
+
+typedef struct {
+  struct netif* nif;
+  int      op;                                   // 0 = fire request batch, 1 = read table
+  uint32_t req[NS_ARP_BATCH]; int req_n;         // host-order IPs to query (op 0)
+  uint32_t got_ip[ARP_TABLE_SIZE]; int got_n;    // resolved hosts, host-order (op 1)
+  uint8_t  got_mac[ARP_TABLE_SIZE][6];
+} arp_ctx_t;
+
+// Runs IN the tcpip thread (thread-safe access to etharp_*). Keep it short.
+static esp_err_t arp_tcpip_cb(void* v) {
+  arp_ctx_t* c = (arp_ctx_t*)v;
+  if (c->op == 0) {
+    etharp_cleanup_netif(c->nif);                // clear so this batch owns the 10 slots
+    for (int i = 0; i < c->req_n; i++) {
+      ip4_addr_t ip; ip4_addr_set_u32(&ip, lwip_htonl(c->req[i]));
+      etharp_request(c->nif, &ip);
+    }
+  } else {
+    c->got_n = 0;
+    for (size_t i = 0; i < ARP_TABLE_SIZE; i++) {
+      ip4_addr_t* ip; struct netif* n; struct eth_addr* mac;
+      if (etharp_get_entry(i, &ip, &n, &mac) && n == c->nif) {   // stable entries only
+        c->got_ip[c->got_n] = lwip_ntohl(ip4_addr_get_u32(ip));
+        memcpy(c->got_mac[c->got_n], mac->addr, 6);
+        c->got_n++;
+      }
+    }
+  }
+  return ESP_OK;
+}
+
+static void arp_sweep(struct netif* nif, uint32_t net_h, uint32_t bcast_h,
+                      uint32_t self_h, int64_t budget) {
+  if (!nif) { ESP_LOGW(TAG, "arp: no lwIP netif"); return; }
+  static arp_ctx_t c;                            // static: keep this off the worker stack
+  static uint8_t seen[NETSCAN_MAX_HOSTS / 8];    // dedup by (ip - net_h), one bit per host
+  memset(seen, 0, sizeof(seen));
+  c.nif = nif;
+  for (uint32_t h = net_h + 1; h < bcast_h && !s_abort && millis() < budget; ) {
+    c.op = 0; c.req_n = 0;
+    for (; h < bcast_h && c.req_n < NS_ARP_BATCH; h++) {
+      if (h != self_h) c.req[c.req_n++] = h;
+    }
+    if (c.req_n == 0) break;
+    esp_netif_tcpip_exec(arp_tcpip_cb, &c);      // fire the who-has batch (tcpip thread)
+    vTaskDelay(pdMS_TO_TICKS(NS_ARP_WAIT_MS));    // let replies land
+    c.op = 1;
+    esp_netif_tcpip_exec(arp_tcpip_cb, &c);      // read the table
+    for (int i = 0; i < c.got_n; i++) {
+      uint32_t a = c.got_ip[i];
+      if (a <= net_h || a >= bcast_h || a == self_h) continue;
+      uint32_t off = a - net_h;
+      if (off >= NETSCAN_MAX_HOSTS || (seen[off >> 3] & (1 << (off & 7)))) continue;
+      seen[off >> 3] |= (1 << (off & 7));
+      const uint8_t* m = c.got_mac[i];
+      ESP_LOGI(TAG, "arp: %u.%u.%u.%u is-at %02x:%02x:%02x:%02x:%02x:%02x",
+               (a >> 24) & 0xff, (a >> 16) & 0xff, (a >> 8) & 0xff, a & 0xff,
+               m[0], m[1], m[2], m[3], m[4], m[5]);
+      publish_alive(a);                          // report the live host (MAC logged; see note)
+    }
+  }
+}
+
 // ---- the run ----------------------------------------------------------------
 static bool resolve_target(char* ssid, char* pass) {
 #if defined(NETSCAN_BENCH_SSID)
@@ -369,6 +449,11 @@ static void do_run(void) {
     ESP_LOGI(TAG, "profile: ping / host discovery");
     if (sweepable) ping_sweep(net_h, bcast_h, ip_h, budget);
     else publish_alive(gw_h);                            // can't sweep — at least the gateway is up
+  } else if (prof == NS_PROFILE_ARP) {                   // ---- layer-2 host discovery
+    ESP_LOGI(TAG, "profile: arp / L2 host discovery");
+    if (sweepable) arp_sweep((struct netif*)esp_netif_get_netif_impl(s_netif),
+                             net_h, bcast_h, ip_h, budget);
+    else publish_alive(gw_h);
   } else {                                               // ---- FULL (default)
     scan_host_ports(gw_h, htonl(gw_h));
     s_hosts_up++;

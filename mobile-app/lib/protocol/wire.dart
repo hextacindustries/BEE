@@ -86,6 +86,7 @@ enum StealthPreset {
 enum ScanPreset {
   full('Full scan', 0, 'Common ports on the gateway + every live host on the /24'),
   ping('Ping sweep', -1, 'Host discovery — which devices are up (TCP-based)'),
+  arp('ARP sweep', -2, 'Layer-2 host discovery — catches silent hosts the ping misses'),
   http('HTTP', 80, 'Web servers — TCP 80 across the subnet'),
   https('HTTPS', 443, 'TLS web servers — TCP 443'),
   ssh('SSH', 22, 'Remote shells — TCP 22'),
