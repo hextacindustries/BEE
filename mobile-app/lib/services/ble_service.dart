@@ -91,6 +91,14 @@ class BleService extends ChangeNotifier {
   ({int mode, int channel})? radioStatus;
   int chunkCrcErrors = 0;
 
+  /// Latest netscan run state/outcome pushed by the BEE (null until the first run,
+  /// or after [clearNetscanStatus]). Drives the scan-progress banner in the UI.
+  NetscanStatus? netscanStatus;
+  void clearNetscanStatus() {
+    netscanStatus = null;
+    notifyListeners();
+  }
+
   final List<StreamSubscription> _subs = [];
   StreamSubscription<List<ScanResult>>? _scanSub;
   StreamSubscription<BluetoothConnectionState>? _connSub;
@@ -154,6 +162,17 @@ class BleService extends ChangeNotifier {
       // Larger MTU = fewer chunks per scan batch (firmware asks for 247).
       if (defaultTargetPlatform == TargetPlatform.android) {
         await device.requestMtu(247);
+        // The BEE gates every control write behind an ENCRYPTED link (WRITE_ENC). Bond up
+        // front so commands/config/WiFi creds never attempt a plaintext write. "Just Works"
+        // pairing is silent (no PIN) for a NoInputNoOutput peripheral; bonds persist both
+        // sides, so this is a no-op on reconnect. iOS bonds transparently on first gated op.
+        try {
+          if (await device.bondState.first != BluetoothBondState.bonded) {
+            await device.createBond();
+          }
+        } catch (e) {
+          debugPrint('bond: $e'); // already bonding / vendor quirk — the write will still elevate
+        }
       }
       final services = await device.discoverServices();
       await _wireNotifications(services);
@@ -176,6 +195,7 @@ class BleService extends ChangeNotifier {
 
   BluetoothCharacteristic? _command;
   BluetoothCharacteristic? _config;
+  BluetoothCharacteristic? _netscanTarget;
   BluetoothCharacteristic? _vpetInteract;
 
   Future<void> _wireNotifications(List<BluetoothService> services) async {
@@ -184,6 +204,7 @@ class BleService extends ChangeNotifier {
         final u = c.uuid.str128.toLowerCase();
         if (u == BeeGatt.chrCommand.toLowerCase()) _command = c;
         if (u == BeeGatt.chrConfig.toLowerCase()) _config = c;
+        if (u == BeeGatt.chrNetscanTarget.toLowerCase()) _netscanTarget = c;
         if (u == BeeGatt.chrVpetInteract.toLowerCase()) _vpetInteract = c;
 
         if (u == BeeGatt.chrScanStream.toLowerCase()) {
@@ -194,6 +215,8 @@ class BleService extends ChangeNotifier {
           await _subscribe(c, _onMetrics);
         } else if (u == BeeGatt.chrStatus.toLowerCase()) {
           await _subscribe(c, _onStatus);
+        } else if (u == BeeGatt.chrNetscanStatus.toLowerCase()) {
+          await _subscribe(c, _onNetscanStatus);
         } else if (u == BeeGatt.chrBattery.toLowerCase()) {
           await _subscribe(c, _onBattery);
         }
@@ -256,6 +279,13 @@ class BleService extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _onNetscanStatus(Uint8List b) {
+    final s = parseNetscanStatus(b);
+    if (s == null) return;
+    netscanStatus = s;
+    notifyListeners();
+  }
+
   void _onBattery(Uint8List b) {
     if (b.isEmpty) return;
     batteryPct = b[0];
@@ -284,6 +314,27 @@ class BleService extends ChangeNotifier {
   Future<bool> sendConfig(BeeConfigKey key, int value) async {
     if (key.isGatedOverBle) return false;
     await _config?.write(buildConfig(key, value), withoutResponse: false);
+    return true;
+  }
+
+  /// Whether the connected BEE exposes the netscan-target characteristic (newer firmware).
+  bool get supportsNetscanTarget => _netscanTarget != null;
+
+  /// Push a chosen network to the BEE's RAM-only target store. Empty ssid clears it.
+  /// The characteristic is WRITE_ENC, so this rides the bonded/encrypted link (Just Works
+  /// today; MITM-authenticated QR/OOB pairing is the tracked hardening follow-up).
+  Future<bool> setNetscanTarget(String ssid, String pass) async {
+    final tgt = _netscanTarget;
+    if (tgt == null) return false;
+    await tgt.write(buildNetscanTarget(ssid, pass), withoutResponse: false);
+    return true;
+  }
+
+  /// Full picker flow: set the target, ensure netscan is enabled, then start the scan.
+  Future<bool> startNetscanOn(String ssid, String pass) async {
+    if (!await setNetscanTarget(ssid, pass)) return false;
+    await sendConfig(BeeConfigKey.netscanEnabled, 1); // opt-in (not a gated key)
+    await sendCommand(BeeCommand.netscanStart);
     return true;
   }
 

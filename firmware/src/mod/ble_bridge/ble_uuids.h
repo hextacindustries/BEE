@@ -10,6 +10,10 @@
 #define UUID_CHR_COMMAND    BEE_UUID("BEE00101")   // write:  {op(u16), a(i32), b(i32)}
 #define UUID_CHR_CONFIG     BEE_UUID("BEE00102")   // r/w:    {key(u16), value(i32)}
 #define UUID_CHR_STATUS     BEE_UUID("BEE00103")   // notify: {mode(u8), channel(u8)}
+#define UUID_CHR_NETSCAN_TGT BEE_UUID("BEE00104")  // write:  {ssid_len(u8), ssid, pass_len(u8), pass}
+                                                   //         (netscan STA target; empty = clear)
+#define UUID_CHR_NETSCAN_STAT BEE_UUID("BEE00105") // notify: {state(u8), reason(u8), hosts(u16),
+                                                   //         ports(u16), ip[4], ssid_len(u8), ssid}
 
 // Scan Data Service (bulk path, §7.2)
 #define UUID_SVC_SCANDATA   BEE_UUID("BEE00002")

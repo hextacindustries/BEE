@@ -14,6 +14,7 @@
 #include "core/module.h"
 #include "core/bus.h"
 #include "core/config.h"
+#include "core/netscan_target.h"
 #include "core/radio.h"
 #include "proto/tlv.h"
 #include "mod/ble_bridge/ble_uuids.h"
@@ -25,6 +26,7 @@ static const char* TAG = "ble";
 static NimBLEServer*         s_server;
 static NimBLECharacteristic* s_scanstream;
 static NimBLECharacteristic* s_status;
+static NimBLECharacteristic* s_netscan_stat;
 static NimBLECharacteristic* s_metrics;
 static NimBLECharacteristic* s_battery;
 static NimBLECharacteristic* s_vpet_stats;
@@ -82,6 +84,20 @@ static void notify_vpet(const vpet_evt_t* v) {
   s_vpet_stats->setValue(b, 6); s_vpet_stats->notify();
 }
 
+// Netscan run state/outcome (mod/netscan → TOPIC_STATUS). Wire layout:
+// {state(u8), reason(u8), hosts(u16 LE), ports(u16 LE), ip[4], ssid_len(u8), ssid[ssid_len]}.
+static void notify_netscan_status(const netscan_status_t* s) {
+  if (!s_connected) return;
+  uint8_t b[11 + 33];
+  b[0] = s->state; b[1] = s->reason;
+  b[2] = s->hosts & 0xFF; b[3] = s->hosts >> 8;
+  b[4] = s->ports & 0xFF; b[5] = s->ports >> 8;
+  b[6] = s->ip[0]; b[7] = s->ip[1]; b[8] = s->ip[2]; b[9] = s->ip[3];
+  uint8_t slen = (uint8_t)strnlen(s->ssid, 32);
+  b[10] = slen; memcpy(b + 11, s->ssid, slen);
+  s_netscan_stat->setValue(b, 11 + slen); s_netscan_stat->notify();
+}
+
 static void notify_telemetry(void) {
   if (!s_connected) return;
   uint8_t m[12];
@@ -102,6 +118,7 @@ static void ble_task(void*) {
     if (xQueueReceive(s_sub, &e, pdMS_TO_TICKS(100)) == pdTRUE) {
       if (e.topic & TOPIC_OBSERVATION) add_obs(&e.u.obs);   // local + peer scans → phone
       else if ((e.topic & TOPIC_VPET) && e.origin_id == 0) notify_vpet(&e.u.vpet);
+      else if (e.topic & TOPIC_STATUS) notify_netscan_status(&e.u.ns_status);  // netscan progress/outcome
     }
     uint32_t now = millis();
     if (now - last_flush > 200) { flush_chunk(); last_flush = now; }
@@ -185,25 +202,65 @@ class ScanCtlCb : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic*) override {}
 };
 
+// NetscanTarget write → the RAM-only target store (core/netscan_target). Wire layout:
+// {ssid_len(u8), ssid[ssid_len], pass_len(u8), pass[pass_len]}. The operator picked a
+// network + key in the app; netscan reads this at scan start (bypassing OPEN-only auto).
+// An empty write (or ssid_len 0) clears the target. The characteristic is WRITE_ENC, so
+// creds only cross an ENCRYPTED (Just Works bonded) link — not MITM-authenticated until
+// QR/OOB pairing lands. The store keeps them in RAM only, never flashed.
+class NetTgtCb : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* c) override {
+    std::string v = c->getValue();
+    if (v.empty()) { netscan_target_clear(); return; }
+    size_t i = 0;
+    uint8_t slen = (uint8_t)v[i++];
+    if (slen == 0 || slen > 32 || i + slen > v.size()) { netscan_target_clear(); return; }
+    char ssid[33] = {}; memcpy(ssid, v.data() + i, slen); i += slen;
+    char pass[64] = {};
+    if (i < v.size()) {
+      uint8_t plen = (uint8_t)v[i++];
+      if (plen > 63 || i + plen > v.size()) { ESP_LOGW(TAG, "bad netscan target frame"); return; }
+      memcpy(pass, v.data() + i, plen);
+    }
+    netscan_target_set(ssid, pass);
+    ESP_LOGI(TAG, "netscan target set: '%s' (%s)", ssid, pass[0] ? "wpa2" : "open");
+  }
+};
+
 static bool ble_init(void) {
-  s_sub = bus_subscribe(TOPIC_OBSERVATION | TOPIC_VPET, 64);
+  s_sub = bus_subscribe(TOPIC_OBSERVATION | TOPIC_VPET | TOPIC_STATUS, 64);
   if (!s_sub) { ESP_LOGE(TAG, "bus_subscribe failed"); return false; }
 
   if (!NimBLEDevice::getInitialized()) NimBLEDevice::init("BEE");  // shared controller (also ble_scan)
   NimBLEDevice::setMTU(BLE_MTU);
   NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+
+  // Link security: LE Secure Connections + bonding, so the control surface (all writes,
+  // incl. the WiFi passphrase on NetscanTarget) rides an ENCRYPTED link — a passive sniffer
+  // can no longer read creds off the air. The Xiao has no display/keypad (IO = NoInputNoOutput),
+  // so pairing is "Just Works": encrypted via ECDH, but NOT MITM-authenticated at first pairing.
+  // Closing MITM needs an out-of-band channel (QR/passkey) — the tracked follow-up. Bonds
+  // persist in NVS, so a returning Queen reconnects without re-pairing. Notifications
+  // (ScanStream/Status/telemetry) stay open so any phone can still watch the swarm.
+  NimBLEDevice::setSecurityAuth(true, false, true);         // bonding, no-MITM, secure-connections
+  NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
   s_server = NimBLEDevice::createServer();
   s_server->setCallbacks(new SrvCb());
 
+  // WRITE_ENC on every control write: NimBLE refuses the write (and triggers pairing) until
+  // the link is encrypted, so commands/config/creds never cross a plaintext link. READs and
+  // NOTIFYs are left open by design (the swarm view is public; only control is gated).
   NimBLEService* ctl = s_server->createService(UUID_SVC_CONTROL);
-  ctl->createCharacteristic(UUID_CHR_COMMAND, NIMBLE_PROPERTY::WRITE)->setCallbacks(new CmdCb());
-  ctl->createCharacteristic(UUID_CHR_CONFIG, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE)->setCallbacks(new CfgCb());
+  ctl->createCharacteristic(UUID_CHR_COMMAND, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC)->setCallbacks(new CmdCb());
+  ctl->createCharacteristic(UUID_CHR_CONFIG, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC)->setCallbacks(new CfgCb());
+  ctl->createCharacteristic(UUID_CHR_NETSCAN_TGT, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC)->setCallbacks(new NetTgtCb());
   s_status = ctl->createCharacteristic(UUID_CHR_STATUS, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+  s_netscan_stat = ctl->createCharacteristic(UUID_CHR_NETSCAN_STAT, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
   ctl->start();
 
   NimBLEService* sd = s_server->createService(UUID_SVC_SCANDATA);
   s_scanstream = sd->createCharacteristic(UUID_CHR_SCANSTREAM, NIMBLE_PROPERTY::NOTIFY);
-  sd->createCharacteristic(UUID_CHR_SCANCTRL, NIMBLE_PROPERTY::WRITE)->setCallbacks(new ScanCtlCb());
+  sd->createCharacteristic(UUID_CHR_SCANCTRL, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC)->setCallbacks(new ScanCtlCb());
   sd->start();
 
   NimBLEService* tel = s_server->createService(UUID_SVC_TELEMETRY);
@@ -213,7 +270,7 @@ static bool ble_init(void) {
 
   NimBLEService* vp = s_server->createService(UUID_SVC_VPET);
   s_vpet_stats = vp->createCharacteristic(UUID_CHR_VPET_STATS, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
-  vp->createCharacteristic(UUID_CHR_VPET_INT, NIMBLE_PROPERTY::WRITE)->setCallbacks(new IntCb());
+  vp->createCharacteristic(UUID_CHR_VPET_INT, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC)->setCallbacks(new IntCb());
   vp->start();
 
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();

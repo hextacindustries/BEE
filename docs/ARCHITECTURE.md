@@ -183,8 +183,11 @@ value event — it goes to a PSRAM ring and only a *handle* is published.
 - **Core:** parse on `rx_pump` (0); table + publish on 1.
 
 ### 2.3 Active Connect + Port/Alive Scan (`mod/netscan`)
-- **In:** target network / open-network auto-connect toggle.
-- **Out:** `EVT_OBSERVATION{OBS_PORT}`, connection-state events.
+- **In:** operator-picked target (`NetscanTarget` char → RAM-only `core/netscan_target`,
+  preferred) or open-network auto-connect toggle (fallback).
+- **Out:** `EVT_OBSERVATION{OBS_PORT}`; `EVT_STATUS{netscan_status_t}` on `TOPIC_STATUS`
+  at each run transition (connecting → scanning → done/failed, with hosts/ports/ip),
+  which `ble_bridge` forwards to the phone as `NetscanStatus` (`BEE00105`).
 - **Contract:** requests `RADIO_WIFI` **STA-connected** (exclusive — cannot co-run with
   promiscuous sniffers; scheduler enforces). lwIP sockets for TCP-connect scans +
   ICMP/ARP alive sweeps. Async, bounded concurrency to cap RAM. Auto-connect to open
@@ -192,8 +195,9 @@ value event — it goes to a PSRAM ring and only a *handle* is published.
 - **Coexistence rule:** STA locks the radio to the AP's channel; the Radio Manager
   **suspends mesh rendezvous windows** while the STA lease is held (node briefly leaves
   swarm, scan monopolizes radio for bounded time ≤45s). Resume on scan completion or abort.
-- **Safety rail:** `CFG_NETSCAN_OPEN_ONLY` (default 1) constrains auto-target to unencrypted
-  APs only; a bench override is commented out for dev testing.
+- **Safety rail:** `CFG_NETSCAN_OPEN_ONLY` (default 1) constrains the **auto**-target to
+  unencrypted APs only; a bench override is commented out for dev testing. An explicit
+  operator-picked target (with its key) is a deliberate choice and bypasses this rail.
 - **Core:** 1, radio via manager (priority 11).
 - **Shippable call:** "nmap-like" = TCP-connect + top-N ports + ARP alive sweep. No
   SYN-stealth or OS fingerprinting in MVP (v1.1).
@@ -615,6 +619,16 @@ GATT peripheral. MTU negotiated up front (target 247–517) to shrink chunk coun
   select USB mode (cdc/hid), arm + run/stop BadUSB payload, trigger pairing. Publishes
   `EVT_COMMAND`.
 - `Config` (read/write) — toggles, home channel, thresholds.
+- `NetscanTarget` (write) — `{ssid_len, ssid, pass_len, pass}`: the operator's picked
+  network for `netscan` to join, instead of auto-resolving the strongest OPEN AP. Landed
+  in a **RAM-only** store (`core/netscan_target`, never flashed); `netscan` prefers it
+  over the auto/OPEN-only path. The characteristic is `WRITE_ENC`, so creds cross an
+  **encrypted** (LE Secure Connections, Just Works bonded) link — a passive sniffer can't
+  read them. Not yet MITM-authenticated; QR/OOB pairing is the tracked hardening. Empty
+  write clears it.
+- `NetscanStatus` (notify) — `{state, reason, hosts, ports, ip[4], ssid}`: a netscan run's
+  live progress/outcome (connecting → scanning → done/failed), so the phone can show
+  whether a scan joined and what it found. Fed by `netscan`'s `TOPIC_STATUS` events.
 - `Status` (notify) — mode, active modules, current channel, health/error flags.
 
 **Scan Data Service** (`BEE0-0002`) — bulk path

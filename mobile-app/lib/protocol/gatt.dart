@@ -15,6 +15,10 @@ class BeeGatt {
   static final chrCommand = _bee('BEE00101'); // write:  {op:u16, a:i32, b:i32}
   static final chrConfig = _bee('BEE00102'); //  r/w:    {key:u16, value:i32}
   static final chrStatus = _bee('BEE00103'); //  notify: {mode:u8, channel:u8}
+  static final chrNetscanTarget =
+      _bee('BEE00104'); //             write:  {ssid_len:u8, ssid, pass_len:u8, pass} (empty = clear)
+  static final chrNetscanStatus =
+      _bee('BEE00105'); //             notify: {state:u8, reason:u8, hosts:u16, ports:u16, ip[4], ssid_len:u8, ssid}
 
   // Scan Data Service (bulk path, §7.2)
   static final svcScanData = _bee('BEE00002');

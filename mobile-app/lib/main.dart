@@ -48,6 +48,99 @@ Future<void> _renameBee(BuildContext context, String id, String? current) async 
   if (result != null) await bee.setNickname(id, result);
 }
 
+// Pick a WiFi AP as a netscan target: confirm (collect the SSID for a hidden AP and/or a
+// passphrase if secured), then hand {SSID, pass} to the BEE and kick off the connect→
+// port-scan run. A hidden AP has no SSID in its beacon, so the operator types it in — you
+// have to know it to join anyway.
+Future<void> _netscanPicker(BuildContext context, Observation ap) async {
+  final messenger = ScaffoldMessenger.of(context);
+  if (!bee.supportsNetscanTarget) {
+    messenger.showSnackBar(const SnackBar(
+        content: Text("This BEE's firmware has no netscan-target support.")));
+    return;
+  }
+  final named = ap.ssid?.isNotEmpty ?? false;
+  final hidden = !named || ap.isHidden;
+  final ssidCtl = TextEditingController(text: named ? ap.ssid : '');
+  final passCtl = TextEditingController();
+  // Hidden APs: the encrypted flag is less reliable and the user is already typing the
+  // SSID — always offer a passphrase field (leave it blank to join as open).
+  final showPass = hidden || ap.isEncrypted;
+  final security =
+      ap.isEncrypted ? '🔒 secured' : (hidden ? 'hidden' : 'open');
+  var obscure = true; // toggled by the reveal button so typos are checkable
+  final go = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setLocal) => AlertDialog(
+        title: Text(hidden ? 'Netscan hidden network' : 'Netscan "${ap.ssid}"'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('ch ${ap.channel}  ·  ${ap.rssi} dBm  ·  $security'),
+            const SizedBox(height: 12),
+            if (hidden) ...[
+              TextField(
+                controller: ssidCtl,
+                autofocus: true,
+                decoration: const InputDecoration(labelText: 'Network name (SSID)'),
+              ),
+              const SizedBox(height: 8),
+            ],
+            if (showPass)
+              TextField(
+                controller: passCtl,
+                autofocus: !hidden,
+                obscureText: obscure,
+                decoration: InputDecoration(
+                  labelText: hidden ? 'Passphrase (blank = open)' : 'Wi-Fi passphrase',
+                  suffixIcon: IconButton(
+                    icon: Icon(obscure ? Icons.visibility : Icons.visibility_off),
+                    tooltip: obscure ? 'Show passphrase' : 'Hide passphrase',
+                    onPressed: () => setLocal(() => obscure = !obscure),
+                  ),
+                ),
+                onSubmitted: (_) => Navigator.pop(ctx, true),
+              ),
+            const SizedBox(height: 12),
+            const Text(
+              '⚠️ The BEE leaves the swarm to join this network, then port-scans the LAN. '
+              'The passphrase is sent over the bonded (encrypted) BLE link — still, only '
+              'scan a network you own.',
+              style: TextStyle(fontSize: 11, color: Colors.white54),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true), child: const Text('Scan')),
+        ],
+      ),
+    ),
+  );
+  if (go != true) return;
+  final ssid = ssidCtl.text.trim();
+  if (ssid.isEmpty) {
+    messenger.showSnackBar(
+        const SnackBar(content: Text('Enter the network name (SSID).')));
+    return;
+  }
+  final pass = showPass ? passCtl.text : '';
+  // A visible secured AP must have a key; a hidden AP may be open (blank pass allowed).
+  if (!hidden && ap.isEncrypted && pass.isEmpty) {
+    messenger.showSnackBar(
+        const SnackBar(content: Text('Passphrase required for a secured network.')));
+    return;
+  }
+  final ok = await bee.startNetscanOn(ssid, pass);
+  messenger.showSnackBar(SnackBar(
+    content: Text(ok ? 'Netscan started on "$ssid"…' : 'Failed to start netscan.'),
+  ));
+}
+
 const _honey = Color(0xFFFFC107);
 const _ink = Color(0xFF1A1A1A);
 
@@ -172,23 +265,57 @@ class _Dashboard extends StatelessWidget {
   _Dashboard(); // non-const: reads mutable global `bee`, must rebuild on notify
   @override
   Widget build(BuildContext context) {
-    return ListView(
-      padding: const EdgeInsets.all(12),
+    // Split the merged observation stream into two tabs. BLE = advertising
+    // devices; WiFi = everything else in the RF/network domain (APs, STAs,
+    // netscan ports, CSI, anomalies). The WiFi tab also hosts the netscan picker.
+    final wifi =
+        _sorted(bee.observations.where((o) => o.kind != ObsKind.bleDev).toList());
+    final ble =
+        _sorted(bee.observations.where((o) => o.kind == ObsKind.bleDev).toList());
+    return Column(
       children: [
-        // NOT const: they read bee.vpet / bee.metrics and must rebuild on notify.
-        _VpetCard(),
-        const SizedBox(height: 8),
-        _TelemetryCard(),
-        const SizedBox(height: 8),
-        const _ControlCard(),
-        const SizedBox(height: 8),
-        _SectionHeader('Observations (${bee.observations.length})'),
-        for (final o in _sorted(bee.observations)) _ObsTile(o),
-        if (bee.observations.isEmpty)
-          const Padding(
-            padding: EdgeInsets.all(16),
-            child: Text('No scan data yet.', style: TextStyle(color: Colors.white38)),
+        // Fixed header cards (NOT const: they read bee.vpet / bee.metrics).
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+          child: Column(
+            children: [
+              _VpetCard(),
+              const SizedBox(height: 8),
+              _TelemetryCard(),
+              const SizedBox(height: 8),
+              const _ControlCard(),
+              if (bee.netscanStatus != null) ...[
+                const SizedBox(height: 8),
+                _NetscanStatusCard(),
+              ],
+            ],
           ),
+        ),
+        Expanded(
+          child: DefaultTabController(
+            length: 2,
+            child: Column(
+              children: [
+                TabBar(
+                  indicatorColor: _honey,
+                  labelColor: _honey,
+                  tabs: [
+                    Tab(text: '📶 WiFi (${wifi.length})'),
+                    Tab(text: '🅱️ BLE (${ble.length})'),
+                  ],
+                ),
+                Expanded(
+                  child: TabBarView(
+                    children: [
+                      _ObsList(wifi, empty: 'No WiFi findings yet.'),
+                      _ObsList(ble, empty: 'No BLE devices yet.'),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       ],
     );
   }
@@ -197,6 +324,108 @@ class _Dashboard extends StatelessWidget {
       o..sort((a, b) => a.kind.index != b.kind.index
           ? a.kind.index - b.kind.index
           : b.rssi.compareTo(a.rssi));
+}
+
+// A scrollable list of observations for one tab.
+class _ObsList extends StatelessWidget {
+  final List<Observation> items;
+  final String empty;
+  const _ObsList(this.items, {required this.empty});
+  @override
+  Widget build(BuildContext context) {
+    if (items.isEmpty) {
+      return Center(
+        child: Text(empty, style: const TextStyle(color: Colors.white38)),
+      );
+    }
+    return ListView(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      children: [for (final o in items) _ObsTile(o)],
+    );
+  }
+}
+
+// Live netscan run banner: turns the otherwise-invisible connect→scan→result path into
+// something the operator can see. Fed by bee.netscanStatus (BEE00105 notifications).
+class _NetscanStatusCard extends StatelessWidget {
+  _NetscanStatusCard(); // non-const: reads bee.netscanStatus
+  @override
+  Widget build(BuildContext context) {
+    final s = bee.netscanStatus;
+    if (s == null) return const SizedBox.shrink();
+    final counts = '${s.hosts} host(s), ${s.ports} open port(s)';
+    late final Widget leading;
+    late final String title;
+    late final String subtitle;
+    Color? tint;
+    switch (s.state) {
+      case NetscanState.connecting:
+        leading = const SizedBox(
+            width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2));
+        title = 'Joining "${s.ssid}"…';
+        subtitle = 'associating + DHCP';
+        tint = _honey;
+      case NetscanState.scanning:
+        leading = const SizedBox(
+            width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2));
+        title = 'Scanning "${s.ssid}"…';
+        subtitle = '${s.hasIp ? '${s.ip}  ·  ' : ''}$counts so far';
+        tint = _honey;
+      case NetscanState.done:
+        final aborted = s.reason == NetscanReason.aborted;
+        leading = Icon(aborted ? Icons.stop_circle : Icons.check_circle,
+            color: aborted ? Colors.orangeAccent : Colors.greenAccent);
+        title = 'Scanned "${s.ssid}"${aborted ? ' (stopped early)' : ''}';
+        subtitle = s.ports == 0 ? 'no open ports found · ${s.hosts} host(s)' : counts;
+        tint = aborted ? Colors.orangeAccent : Colors.greenAccent;
+      case NetscanState.failed:
+        leading = const Icon(Icons.error_outline, color: Colors.redAccent);
+        title = s.ssid.isEmpty ? 'Netscan failed' : 'Couldn\'t scan "${s.ssid}"';
+        subtitle = _netscanReasonText(s.reason);
+        tint = Colors.redAccent;
+      case NetscanState.idle:
+        leading = const Icon(Icons.travel_explore);
+        title = 'Netscan idle';
+        subtitle = '';
+    }
+    return Card(
+      child: ListTile(
+        dense: true,
+        leading: leading,
+        title: Text(title, style: TextStyle(color: tint, fontWeight: FontWeight.w600)),
+        subtitle: subtitle.isEmpty ? null : Text(subtitle),
+        trailing: s.inProgress
+            ? OutlinedButton(
+                onPressed: () => bee.sendCommand(BeeCommand.netscanStop),
+                child: const Text('Stop'),
+              )
+            : IconButton(
+                icon: const Icon(Icons.close, size: 18),
+                tooltip: 'Dismiss',
+                onPressed: bee.clearNetscanStatus,
+              ),
+      ),
+    );
+  }
+}
+
+String _netscanReasonText(NetscanReason r) {
+  switch (r) {
+    case NetscanReason.noTarget:
+      return 'no network selected, and no open AP to auto-join';
+    case NetscanReason.noLease:
+      return 'radio was busy — try again';
+    case NetscanReason.noSta:
+      return "couldn't switch the radio to client mode";
+    case NetscanReason.join:
+      return 'join failed — wrong passphrase, out of range, or no DHCP';
+    case NetscanReason.aborted:
+      return 'stopped before joining';
+    case NetscanReason.disabled:
+      return 'netscan is disabled on this BEE (enable it, or use the picker)';
+    case NetscanReason.none:
+      return '';
+  }
 }
 
 class _VpetCard extends StatelessWidget {
@@ -308,14 +537,29 @@ class _ObsTile extends StatelessWidget {
   const _ObsTile(this.o);
   @override
   Widget build(BuildContext context) {
+    // Any WiFi AP is a netscan target: tap it to join + port-scan that network. Hidden
+    // APs (no SSID in the beacon) are tappable too — the picker collects the name.
+    final named = o.ssid?.isNotEmpty ?? false;
+    final tappable = o.kind == ObsKind.wifiAp;
+    final title = named
+        ? o.ssid!
+        : (o.kind == ObsKind.wifiAp ? '‹hidden network›' : o.macString);
     return ListTile(
       dense: true,
       leading: Text(_kindEmoji(o.kind)),
-      title: Text(o.kind == ObsKind.wifiAp && (o.ssid?.isNotEmpty ?? false)
-          ? o.ssid!
-          : o.macString),
+      title: Text(title),
       subtitle: Text(o.toString()),
-      trailing: o.rssi != 0 ? Text('${o.rssi}') : null,
+      trailing: tappable
+          ? Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (o.rssi != 0) Text('${o.rssi}'),
+                const SizedBox(width: 6),
+                const Icon(Icons.travel_explore, size: 18, color: _honey),
+              ],
+            )
+          : (o.rssi != 0 ? Text('${o.rssi}') : null),
+      onTap: tappable ? () => _netscanPicker(context, o) : null,
     );
   }
 
@@ -335,16 +579,4 @@ class _ObsTile extends StatelessWidget {
         return '⚠️';
     }
   }
-}
-
-class _SectionHeader extends StatelessWidget {
-  final String text;
-  const _SectionHeader(this.text);
-  @override
-  Widget build(BuildContext context) => Padding(
-        padding: const EdgeInsets.fromLTRB(4, 12, 4, 4),
-        child: Text(text,
-            style: const TextStyle(
-                fontWeight: FontWeight.bold, color: _honey, letterSpacing: 0.5)),
-      );
 }

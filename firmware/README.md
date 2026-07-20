@@ -121,7 +121,7 @@ is the one exception — it carries a 16-byte target struct instead of `a`/`b`.
 |----|-------|-------------|--------|------|
 | `CMD_VPET_INTERACT` | `0x0010` | — | Pet the bee (stat bump). Same as VPet Interact char. | — |
 | `CMD_DEAUTH_FIRE`   | `0x0020` | `bssid[6] client[6] channel:u8 count:u8` | Send a bounded deauth burst at an explicit target. | `deauth.test_mode` must be on |
-| `CMD_NETSCAN_START` | `0x0030` | — | Connect to a target (auto-resolved: open AP / stored creds) + port scan. | `netscan_en` must be on |
+| `CMD_NETSCAN_START` | `0x0030` | — | Connect to a target + port scan. Target = the operator's picked network (NetscanTarget char) if set, else the strongest OPEN AP (auto). | `netscan_en` must be on |
 | `CMD_NETSCAN_STOP`  | `0x0031` | — | Abort an in-progress scan, disconnect, resume mesh. | — |
 | `CMD_BADUSB_RUN`    | `0x0040` | — | Run the loaded DuckyScript payload. | `badusb_arm` + HID build (else dry-run log) |
 | `CMD_BADUSB_STOP`   | `0x0041` | — | Abort an in-progress payload. | — |
@@ -157,6 +157,7 @@ still ride BLE by design (fire-from-pocket), but only work once locally armed.
 
 | Characteristic | UUID | Write | Effect |
 |----------------|------|-------|--------|
+| NetscanTarget | `BEE00104` | `{ssid_len:u8, ssid, pass_len:u8, pass}` | Sets the network `netscan` joins (RAM-only, never flashed; empty = clear). Passphrase rides an unauthenticated link today — bonded link is the tracked follow-up. |
 | VPet Interact | `BEE00402` | any bytes | Publishes `CMD_VPET_INTERACT` (a tap/pet) |
 | ScanControl | `BEE00202` | pagination/ack | Accepted and ignored in MVP (free-running stream) |
 
@@ -166,6 +167,7 @@ still ride BLE by design (fire-from-pocket), but only work once locally armed.
 |----------------|------|---------|
 | ScanStream | `BEE00201` | Chunked TLV scan records (`§7.2`: 6-byte header + TLV area) |
 | Status | `BEE00103` | `{mode:u8, channel:u8}` |
+| NetscanStatus | `BEE00105` | `{state:u8, reason:u8, hosts:u16, ports:u16, ip[4], ssid_len:u8, ssid}` — netscan run progress/outcome (connecting→scanning→done/failed) so the phone can show whether a scan joined and what it found |
 | Metrics | `BEE00302` | `{uptime_s:u32, free_heap:u32, bus_drops:u32}` |
 | Battery | `0x2A19` | Level 0..100 (placeholder until power module) |
 | VPet Stats | `BEE00401` | `{mood, alertness, threat, courage, resonance, stasis}` (6 B) |

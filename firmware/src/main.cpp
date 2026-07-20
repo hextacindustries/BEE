@@ -6,6 +6,7 @@
 #include <Arduino.h>
 #include "core/bus.h"
 #include "core/config.h"
+#include "core/netscan_target.h"
 #include "core/radio.h"
 #include "core/registry.h"
 
@@ -17,6 +18,7 @@ void setup() {
 
   bus_init();
   config_init();
+  netscan_target_init();   // RAM-only STA target store (netscan picker); no NVS
   radio_init(config_home_channel());
   registry_init_all();     // init() each feature; false = disabled cleanly
   radio_start();           // superframe task begins on Core 0

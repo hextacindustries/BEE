@@ -162,6 +162,82 @@ void main() {
       expect(BeeConfigKey.homeChannel.isGatedOverBle, false);
     });
   });
+
+  group('Netscan target frame (mirrors ble_bridge NetTgtCb)', () {
+    test('secured: {ssid_len, ssid, pass_len, pass}', () {
+      final b = buildNetscanTarget('bee', 'hunter2!');
+      expect(b, [
+        0x03, 0x62, 0x65, 0x65, // ssid_len=3 "bee"
+        0x08, 0x68, 0x75, 0x6E, 0x74, 0x65, 0x72, 0x32, 0x21, // pass_len=8 "hunter2!"
+      ]);
+    });
+
+    test('open network: pass_len 0, no pass bytes', () {
+      final b = buildNetscanTarget('cafe', '');
+      expect(b, [0x04, 0x63, 0x61, 0x66, 0x65, 0x00]); // "cafe" + pass_len 0
+    });
+
+    test('SSID is trimmed before framing', () {
+      final b = buildNetscanTarget('  bee  ', '');
+      expect(b, [0x03, 0x62, 0x65, 0x65, 0x00]);
+    });
+
+    test('empty/oversize inputs yield an empty frame (firmware clears the target)', () {
+      expect(buildNetscanTarget('', 'x'), isEmpty); // no SSID
+      expect(buildNetscanTarget('a' * 33, ''), isEmpty); // SSID > 32
+      expect(buildNetscanTarget('ap', 'p' * 64), isEmpty); // pass > 63
+    });
+  });
+
+  group('Netscan status frame (mirrors ble_bridge notify_netscan_status)', () {
+    test('scanning: state/reason/hosts/ports LE + ip + ssid', () {
+      // {state=2 scanning, reason=0, hosts=3 LE, ports=5 LE, ip=192.168.1.50, len=3 "bee"}
+      final f = Uint8List.fromList([
+        0x02, 0x00, //
+        0x03, 0x00, // hosts 3
+        0x05, 0x00, // ports 5
+        192, 168, 1, 50, // ip
+        0x03, 0x62, 0x65, 0x65, // "bee"
+      ]);
+      final s = parseNetscanStatus(f)!;
+      expect(s.state, NetscanState.scanning);
+      expect(s.reason, NetscanReason.none);
+      expect(s.hosts, 3);
+      expect(s.ports, 5);
+      expect(s.ip, '192.168.1.50');
+      expect(s.ssid, 'bee');
+      expect(s.inProgress, true);
+      expect(s.hasIp, true);
+    });
+
+    test('done: multi-byte counts decode little-endian', () {
+      final f = Uint8List.fromList([
+        0x03, 0x00, //
+        0x02, 0x00, // hosts 2
+        0x2C, 0x01, // ports 300 LE
+        10, 0, 0, 5, //
+        0x02, 0x68, 0x69, // "hi"
+      ]);
+      final s = parseNetscanStatus(f)!;
+      expect(s.state, NetscanState.done);
+      expect(s.ports, 300);
+      expect(s.hosts, 2);
+      expect(s.ssid, 'hi');
+    });
+
+    test('failed with empty ssid (no-target / disabled): len 0, ip zeroed', () {
+      final f = Uint8List.fromList([0x04, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0x00]);
+      final s = parseNetscanStatus(f)!;
+      expect(s.state, NetscanState.failed);
+      expect(s.reason, NetscanReason.disabled);
+      expect(s.ssid, '');
+      expect(s.hasIp, false); // 0.0.0.0
+    });
+
+    test('runt frame (<11 bytes) parses to null', () {
+      expect(parseNetscanStatus(Uint8List.fromList([0x02, 0x00, 0x03])), isNull);
+    });
+  });
 }
 
 // Local alias so the test reads cleanly without importing gatt.dart's ChunkFlag class.

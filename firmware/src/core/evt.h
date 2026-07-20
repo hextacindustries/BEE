@@ -73,6 +73,38 @@ typedef enum : uint16_t {
   CMD_BADUSB_STOP   = 0x0041,   // abort an in-progress payload
 } command_op_t;
 
+// ---- Netscan status (mod/netscan → ble_bridge → phone) ----------------------
+// Published on TOPIC_STATUS at each transition of a netscan run. The raw OBS_PORT
+// records alone can't tell the phone "joined the AP but found nothing" from "never
+// joined" — this event does. ble_bridge is the sole TOPIC_STATUS consumer today and
+// forwards it verbatim over UUID_CHR_NETSCAN_STAT.
+typedef enum : uint8_t {
+  NS_ST_IDLE = 0,
+  NS_ST_CONNECTING,   // associating + DHCP
+  NS_ST_SCANNING,     // got an IP, sweeping the LAN
+  NS_ST_DONE,         // run finished (reason flags an early stop)
+  NS_ST_FAILED,       // never reached the scan (reason says why)
+} netscan_state_t;
+
+typedef enum : uint8_t {
+  NS_REASON_NONE = 0,
+  NS_REASON_NO_TARGET,  // no key picked and no OPEN AP to auto-join
+  NS_REASON_NO_LEASE,   // radio busy — couldn't take the STA lease
+  NS_REASON_NO_STA,     // radio never reached STA mode (or set_config failed)
+  NS_REASON_JOIN,       // assoc/DHCP timed out (bad key, out of range, no DHCP)
+  NS_REASON_ABORTED,    // CMD_NETSCAN_STOP or mid-run disassociation
+  NS_REASON_DISABLED,   // the netscan_en gate is off (order refused)
+} netscan_reason_t;
+
+typedef struct {
+  uint8_t  state;      // netscan_state_t
+  uint8_t  reason;     // netscan_reason_t (meaningful on DONE/FAILED)
+  uint16_t hosts;      // live hosts port-scanned so far (this run)
+  uint16_t ports;      // open ports found so far (this run)
+  uint8_t  ip[4];      // our leased IPv4 (a.b.c.d; 0.0.0.0 before DHCP)
+  char     ssid[33];   // target network
+} netscan_status_t;    // 43 B
+
 // ---- VPet (ARCHITECTURE §2.12 / mod/vpet) -----------------------------------
 // 4 stats, no permadeath: a neglected BEE enters stasis ("encased in amber") — mood
 // DORMANT, stats frozen, no decay/guilt — and breaks out on any activity.
@@ -114,6 +146,7 @@ typedef struct {
     command_evt_t     command;
     deauth_cmd_t      deauth;
     vpet_evt_t        vpet;
+    netscan_status_t  ns_status;
     blob_handle_t     blob;
     uint8_t           raw[52];
   } u;

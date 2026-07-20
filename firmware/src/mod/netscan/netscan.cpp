@@ -25,6 +25,7 @@
 #include "core/module.h"
 #include "core/bus.h"
 #include "core/config.h"
+#include "core/netscan_target.h"
 #include "core/radio.h"
 
 // ---- BENCH ONLY: prove the full connect→DHCP→scan→publish path without a phone. Fills a
@@ -149,6 +150,21 @@ static void probe_batch(probe_t* p, int n, int timeout_ms) {
   for (int i = 0; i < n; i++) if (pending[i] && fd[i] >= 0) close(fd[i]);
 }
 
+// Announce a run transition to the phone (via ble_bridge, over TOPIC_STATUS). Counts are
+// snapshots of the live per-run totals; ip is filled once DHCP has bound.
+static void publish_status(uint8_t state, uint8_t reason, const char* ssid) {
+  evt_t e = {}; e.topic = TOPIC_STATUS;
+  netscan_status_t* s = &e.u.ns_status;
+  s->state = state; s->reason = reason;
+  s->hosts = (uint16_t)s_hosts_up; s->ports = (uint16_t)s_ports_open;
+  if (s_got_ip) {
+    uint32_t ip_h = ntohl(s_ip.ip.addr);
+    s->ip[0] = ip_h >> 24; s->ip[1] = ip_h >> 16; s->ip[2] = ip_h >> 8; s->ip[3] = ip_h;
+  }
+  if (ssid) strncpy(s->ssid, ssid, 32);
+  bus_publish(TOPIC_STATUS, &e);
+}
+
 static void publish_port(uint32_t ip_host, uint16_t port) {
   bee_observation_t o = {};
   o.kind = OBS_PORT;
@@ -182,8 +198,12 @@ static bool resolve_target(char* ssid, char* pass) {
   strncpy(pass, NETSCAN_BENCH_PASS, 63);
   return true;
 #endif
-  // Auto: the strongest OPEN AP wifi_enum has seen. OPEN-ONLY is a safety rail: we never
-  // auto-join an encrypted network (we have no key for it anyway).
+  // 1) Explicit target the operator picked in the app (network + key, delivered over BLE
+  //    into the RAM-only target store). A deliberate operator choice, so it bypasses the
+  //    OPEN-ONLY rail — that rail only ever governs AUTO-targeting.
+  if (netscan_target_get(ssid, 33, pass, 64)) return true;
+  // 2) Auto: the strongest OPEN AP wifi_enum has seen. OPEN-ONLY is a safety rail: we never
+  //    auto-join an encrypted network (we have no key for it anyway).
   if (config_get_bool(CFG_NETSCAN_OPEN_ONLY, true) && s_open_ssid[0]) {
     strncpy(ssid, s_open_ssid, 32); pass[0] = 0;
     return true;
@@ -200,15 +220,23 @@ static void cleanup(void) {
 
 static void do_run(void) {
   if (!config_get_bool(CFG_NETSCAN_ENABLED, false)) {
-    ESP_LOGW(TAG, "REFUSED: netscan_en is OFF"); return;
+    ESP_LOGW(TAG, "REFUSED: netscan_en is OFF");
+    publish_status(NS_ST_FAILED, NS_REASON_DISABLED, nullptr);
+    return;
   }
   if (s_state != NS_IDLE) { ESP_LOGW(TAG, "busy (state %d)", s_state); return; }
 
   char ssid[33] = {}, pass[64] = {};
-  if (!resolve_target(ssid, pass)) { ESP_LOGW(TAG, "no target (no open AP / no creds)"); return; }
+  s_hosts_up = 0; s_ports_open = 0;             // per-run counts (also what status() reports)
+  if (!resolve_target(ssid, pass)) {
+    ESP_LOGW(TAG, "no target (no open AP / no creds)");
+    publish_status(NS_ST_FAILED, NS_REASON_NO_TARGET, nullptr);
+    return;
+  }
   s_runs++; s_abort = false;
   strncpy(s_last_ssid, ssid, 32);
   ESP_LOGI(TAG, "target '%s' (%s)", ssid, pass[0] ? "wpa2" : "open");
+  publish_status(NS_ST_CONNECTING, NS_REASON_NONE, ssid);
 
   // 1) program the STA config, then take the radio. The connect itself waits until the
   // radio is actually in STA (promiscuous off) — the slice cb signals that.
@@ -216,19 +244,35 @@ static void do_run(void) {
   strncpy((char*)wc.sta.ssid, ssid, sizeof(wc.sta.ssid) - 1);
   strncpy((char*)wc.sta.password, pass, sizeof(wc.sta.password) - 1);
   wc.sta.threshold.authmode = pass[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
-  if (esp_wifi_set_config(WIFI_IF_STA, &wc) != ESP_OK) { ESP_LOGE(TAG, "set_config failed"); return; }
+  if (esp_wifi_set_config(WIFI_IF_STA, &wc) != ESP_OK) {
+    ESP_LOGE(TAG, "set_config failed");
+    publish_status(NS_ST_FAILED, NS_REASON_NO_STA, ssid);
+    return;
+  }
 
   s_state = NS_CONNECTING; s_radio_sta = false; s_got_ip = false;
   s_lease = radio_request(RADIO_WIFI_STA, 0, 0, NS_PRIO, on_slice, nullptr);
-  if (s_lease == RADIO_LEASE_INVALID) { ESP_LOGE(TAG, "no lease"); s_state = NS_IDLE; return; }
+  if (s_lease == RADIO_LEASE_INVALID) {
+    ESP_LOGE(TAG, "no lease"); s_state = NS_IDLE;
+    publish_status(NS_ST_FAILED, NS_REASON_NO_LEASE, ssid);
+    return;
+  }
 
   int64_t t0 = millis();
   while (!s_radio_sta && millis() - t0 < 3000) vTaskDelay(pdMS_TO_TICKS(20));
-  if (!s_radio_sta) { ESP_LOGE(TAG, "radio never reached STA"); cleanup(); return; }
+  if (!s_radio_sta) {
+    ESP_LOGE(TAG, "radio never reached STA"); cleanup();
+    publish_status(NS_ST_FAILED, NS_REASON_NO_STA, ssid);
+    return;
+  }
 
   esp_wifi_connect();
   while (!s_got_ip && !s_abort && millis() - t0 < NS_CONNECT_MS) vTaskDelay(pdMS_TO_TICKS(50));
-  if (!s_got_ip) { ESP_LOGW(TAG, "no IP (assoc/DHCP timeout)"); cleanup(); return; }
+  if (!s_got_ip) {
+    ESP_LOGW(TAG, "no IP (assoc/DHCP timeout)");
+    publish_status(NS_ST_FAILED, s_abort ? NS_REASON_ABORTED : NS_REASON_JOIN, ssid);
+    cleanup(); return;
+  }
 
   uint32_t ip_h   = ntohl(s_ip.ip.addr);
   uint32_t mask_h = ntohl(s_ip.netmask.addr);
@@ -243,6 +287,7 @@ static void do_run(void) {
 
   // 2) scan. Always hit the gateway; sweep the /24 for other live hosts if it's small.
   s_state = NS_SCANNING;
+  publish_status(NS_ST_SCANNING, NS_REASON_NONE, ssid);
   int64_t budget = t0 + NETSCAN_BUDGET_MS;
   s_hosts_up = 0;
 
@@ -273,6 +318,7 @@ static void do_run(void) {
   }
 
   ESP_LOGI(TAG, "scan done: %u host(s) up, %u open port(s)", s_hosts_up, s_ports_open);
+  publish_status(NS_ST_DONE, s_abort ? NS_REASON_ABORTED : NS_REASON_NONE, ssid);
   cleanup();
 }
 

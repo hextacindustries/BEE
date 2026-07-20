@@ -157,6 +157,8 @@ and the Flutter Queen must use them verbatim. Base 128-bit UUID is
 | Control | `BEE00001` | Command | `BEE00101` | write | `{op(u16), a(i32), b(i32)}` |
 | | | Config | `BEE00102` | r/w | `{key(u16), value(i32)}` |
 | | | Status | `BEE00103` | notify | `{mode(u8), channel(u8)}` |
+| | | NetscanTarget | `BEE00104` | write | `{ssid_len(u8), ssid, pass_len(u8), pass}` (empty = clear) |
+| | | NetscanStatus | `BEE00105` | notify | `{state(u8), reason(u8), hosts(u16), ports(u16), ip[4], ssid_len(u8), ssid}` |
 | Scan Data | `BEE00002` | ScanStream | `BEE00201` | notify | chunk frame (below) |
 | | | ScanControl | `BEE00202` | write | pagination/backpressure |
 | Telemetry | `BEE00003` | Battery | `0x2A19` | notify | SIG Battery Level |
@@ -174,6 +176,30 @@ and the Flutter Queen must use them verbatim. Base 128-bit UUID is
 ```
 
 - *(PCAP streams over USB-C CDC, not BLE; directed messaging is v1.1)*
+
+**NetscanTarget** (`BEE00104`, write) lets the operator pick the network `netscan` joins,
+instead of it auto-resolving the strongest OPEN AP. The phone writes
+`{ssid_len(u8), ssid[1..32], pass_len(u8), pass[0..63]}` (an empty write clears it);
+`ble_bridge` drops it into the **RAM-only** target store (`core/netscan_target`, never
+persisted to flash) which `netscan` reads at scan start, taking precedence over the
+auto/OPEN-only path. Security: the characteristic is `WRITE_ENC`, so the passphrase rides
+an **encrypted** link — `ble_bridge` runs LE Secure Connections with bonding, and the whole
+control-write surface (Command/Config/NetscanTarget/ScanControl/VPetInteract) requires an
+encrypted link, so a passive sniffer can't read creds or inject control. The Xiao is
+screenless (IO = NoInputNoOutput) so pairing is **Just Works** — encrypted but not
+MITM-authenticated at first pairing; QR/OOB pairing is the tracked hardening. Notifications
+(ScanStream/Status/telemetry) stay open so any phone can watch the swarm. Not a weapon gate
+(netscan itself is still gated by `CFG_NETSCAN_ENABLED`).
+
+**NetscanStatus** (`BEE00105`, notify) makes a netscan run observable to the phone — the
+raw `OBS_PORT` records alone can't tell "joined the AP but found nothing" from "never
+joined". `netscan` publishes a `netscan_status_t` on `TOPIC_STATUS` at each transition and
+`ble_bridge` forwards it as
+`{state(u8), reason(u8), hosts(u16 LE), ports(u16 LE), ip[4], ssid_len(u8), ssid}`.
+`state` ∈ {0 idle, 1 connecting, 2 scanning, 3 done, 4 failed}; `reason` ∈ {0 none,
+1 no_target, 2 no_lease, 3 no_sta, 4 join, 5 aborted, 6 disabled} (meaningful on
+done/failed). `ip` is the leased IPv4 (`0.0.0.0` before DHCP), and `hosts`/`ports` are the
+running per-run totals. `ble_bridge` is the sole `TOPIC_STATUS` consumer today.
 
 ## Configuration Keys (Config Characteristic, `BEE00102`)
 

@@ -4,6 +4,7 @@
 //
 // These builders produce the exact bytes ble_bridge's CmdCb/CfgCb expect. See the
 // command table in firmware/README.md.
+import 'dart:convert';
 import 'dart:typed_data';
 
 /// Control ops written to BeeGatt.chrCommand (command_op_t in evt.h).
@@ -83,6 +84,75 @@ Uint8List buildDeauthFire({
   b[14] = channel & 0xFF;
   b[15] = count & 0xFF;
   return b;
+}
+
+/// Build the NetscanTarget payload for BeeGatt.chrNetscanTarget:
+/// {ssid_len:u8, ssid, pass_len:u8, pass}. SSID 1..32, passphrase 0..63 (empty = OPEN).
+/// An empty return (ssid blank) clears the target on the firmware side. UTF-8 encoded.
+Uint8List buildNetscanTarget(String ssid, String pass) {
+  final s = utf8.encode(ssid.trim());
+  final p = utf8.encode(pass);
+  if (s.isEmpty || s.length > 32 || p.length > 63) return Uint8List(0);
+  final b = BytesBuilder();
+  b.addByte(s.length);
+  b.add(s);
+  b.addByte(p.length);
+  b.add(p);
+  return b.toBytes();
+}
+
+// ---- NetscanStatus (BEE → phone) -------------------------------------------
+// MIRRORS firmware/src/core/evt.h (netscan_state_t / netscan_reason_t) and the
+// serialization in ble_bridge.cpp notify_netscan_status(). Decode-only: the BEE
+// pushes this on BeeGatt.chrNetscanStatus at each transition of a netscan run.
+
+/// Run phase. Order MUST match netscan_state_t in evt.h.
+enum NetscanState { idle, connecting, scanning, done, failed }
+
+/// Why a run ended (meaningful on done/failed). Order MUST match netscan_reason_t.
+enum NetscanReason { none, noTarget, noLease, noSta, join, aborted, disabled }
+
+class NetscanStatus {
+  final NetscanState state;
+  final NetscanReason reason;
+  final int hosts; // live hosts port-scanned this run
+  final int ports; // open ports found this run
+  final String ip; // "a.b.c.d" (0.0.0.0 before DHCP)
+  final String ssid; // target network ('' when unknown, e.g. no-target failure)
+
+  const NetscanStatus({
+    required this.state,
+    required this.reason,
+    required this.hosts,
+    required this.ports,
+    required this.ip,
+    required this.ssid,
+  });
+
+  bool get inProgress =>
+      state == NetscanState.connecting || state == NetscanState.scanning;
+  bool get hasIp => ip.isNotEmpty && ip != '0.0.0.0';
+}
+
+/// Decode a NetscanStatus notification. Returns null on a runt frame (<11 bytes).
+NetscanStatus? parseNetscanStatus(Uint8List b) {
+  if (b.length < 11) return null;
+  NetscanState st(int i) =>
+      i < NetscanState.values.length ? NetscanState.values[i] : NetscanState.idle;
+  NetscanReason rs(int i) =>
+      i < NetscanReason.values.length ? NetscanReason.values[i] : NetscanReason.none;
+  final slen = b[10];
+  final ssid = (11 + slen <= b.length)
+      ? utf8.decode(b.sublist(11, 11 + slen), allowMalformed: true)
+      : '';
+  return NetscanStatus(
+    state: st(b[0]),
+    reason: rs(b[1]),
+    hosts: b[2] | (b[3] << 8),
+    ports: b[4] | (b[5] << 8),
+    ip: '${b[6]}.${b[7]}.${b[8]}.${b[9]}',
+    ssid: ssid,
+  );
 }
 
 /// Build the Config-characteristic payload {key:u16, value:i32} (6 bytes).
