@@ -15,6 +15,7 @@ class TlvType {
   static const anom = 0x06;
   static const mood = 0x10;
   static const stat = 0x11; // reserved
+  static const origin = 0x20; // origin_id(u16) attribution marker (ble_bridge scan stream)
 }
 
 /// Result of decoding one record: how many bytes were consumed, and whichever payload
@@ -23,7 +24,8 @@ class TlvRecord {
   final int consumed;
   final Observation? obs;
   final VpetState? vpet;
-  const TlvRecord(this.consumed, {this.obs, this.vpet});
+  final int? originMarker; // set by a TLV_ORIGIN record: switch the walker's current origin
+  const TlvRecord(this.consumed, {this.obs, this.vpet, this.originMarker});
   static const stop = TlvRecord(0);
 }
 
@@ -37,8 +39,10 @@ int _i8(int v) => v >= 0x80 ? v - 0x100 : v;
 
 /// Decode one TLV record at [buf] offset [off]. Mirrors tlv_decode_obs + tlv_decode_vpet:
 /// unknown/short-but-framed records are consumed and skipped (obs/vpet null); truncated
-/// records return [TlvRecord.stop].
-TlvRecord decodeTlv(Uint8List buf, int off) {
+/// records return [TlvRecord.stop]. [origin] is the current attribution (from the last
+/// TLV_ORIGIN marker) stamped onto produced records; a TLV_ORIGIN record itself yields an
+/// [TlvRecord.originMarker] the caller uses to update that current origin.
+TlvRecord decodeTlv(Uint8List buf, int off, {int origin = 0}) {
   final avail = buf.length - off;
   if (avail < 2) return TlvRecord.stop;
   final type = buf[off];
@@ -67,6 +71,7 @@ TlvRecord decodeTlv(Uint8List buf, int off) {
             channel: channel,
             flags: flags,
             ssid: ssid,
+            originId: origin,
           ));
     case TlvType.sta:
       if (len < 8) return TlvRecord(total);
@@ -76,6 +81,7 @@ TlvRecord decodeTlv(Uint8List buf, int off) {
             mac: mac6(),
             rssi: _i8(buf[v + 6]),
             channel: buf[v + 7],
+            originId: origin,
           ));
     case TlvType.ble:
       if (len < 9) return TlvRecord(total);
@@ -85,6 +91,7 @@ TlvRecord decodeTlv(Uint8List buf, int off) {
             mac: mac6(),
             rssi: _i8(buf[v + 6]),
             appearance: _u16(buf, v + 7),
+            originId: origin,
           ));
     case TlvType.port:
       if (len < 9) return TlvRecord(total);
@@ -94,6 +101,7 @@ TlvRecord decodeTlv(Uint8List buf, int off) {
             mac: mac6(),
             port: _u16(buf, v + 6),
             proto: buf[v + 8],
+            originId: origin,
           ));
     case TlvType.csi:
       if (len < 8) return TlvRecord(total);
@@ -102,6 +110,7 @@ TlvRecord decodeTlv(Uint8List buf, int off) {
             kind: ObsKind.csiEvent,
             mac: mac6(),
             dopplerCq: _i16(buf, v + 6),
+            originId: origin,
           ));
     case TlvType.anom:
       if (len < 8) return TlvRecord(total);
@@ -110,8 +119,10 @@ TlvRecord decodeTlv(Uint8List buf, int off) {
             kind: ObsKind.anomaly,
             mac: mac6(),
             flags: _u16(buf, v + 6),
+            originId: origin,
           ));
     case TlvType.mood:
+      // Byte order (tlv.cpp tlv_encode_vpet): mood, forage, alertness, bond, resonance, stasis.
       if (len < 6) return TlvRecord(total);
       final moodByte = buf[v];
       final mood = moodByte < VpetMood.values.length
@@ -120,12 +131,16 @@ TlvRecord decodeTlv(Uint8List buf, int off) {
       return TlvRecord(total,
           vpet: VpetState(
             mood: mood,
-            alertness: buf[v + 1],
-            threat: buf[v + 2],
-            courage: buf[v + 3],
+            forage: buf[v + 1],
+            alertness: buf[v + 2],
+            bond: buf[v + 3],
             resonance: buf[v + 4],
             stasis: buf[v + 5] != 0,
+            originId: origin,
           ));
+    case TlvType.origin:
+      if (len < 2) return TlvRecord(total);
+      return TlvRecord(total, originMarker: _u16(buf, v));
     default:
       return TlvRecord(total); // stat/unknown → skip cleanly
   }
@@ -143,9 +158,11 @@ TlvBatch decodeTlvArea(Uint8List area) {
   final obs = <Observation>[];
   final vpets = <VpetState>[];
   var off = 0;
+  var origin = 0; // per-area default (0 = this BEE) until a TLV_ORIGIN marker changes it
   while (off < area.length) {
-    final r = decodeTlv(area, off);
+    final r = decodeTlv(area, off, origin: origin);
     if (r.consumed == 0) break; // truncated/garbage
+    if (r.originMarker != null) origin = r.originMarker!;
     if (r.obs != null) obs.add(r.obs!);
     if (r.vpet != null) vpets.add(r.vpet!);
     off += r.consumed;

@@ -52,16 +52,19 @@ Body:
 ### 0x03 — VPet Info (wired, carried as TLV_MOOD)
 ```
 Type: VPet personality & mood
-Body (TLV format):
+Body (TLV format) — each stat maps 1:1 to a real driver (ARCHITECTURE §6):
   - Mood (1 byte) — 0=dormant, 1=calm, 2=curious, 3=alert, 4=agitated, 5=fierce
-  - Alertness (1 byte) — scan responsiveness, range 5–100
-  - Threat Sense (1 byte) — anomaly sensitivity, range 5–100
-  - Courage (1 byte) — aggressiveness, range 5–100
-  - Resonance (1 byte) — swarm influence, range 5–100
+  - Forage (1 byte) — ordinary discoveries (novel AP/STA/BLE/port), range 5–100
+  - Alertness (1 byte) — danger: anomalies, rogue-AP, CSI motion, deauth, range 5–100
+  - Bond (1 byte) — operator care (petting); anti-farmed, range 5–100
+  - Resonance (1 byte) — swarm proximity + mood contagion, range 5–100
   - Stasis (1 byte) — 1 if encased in amber (dormant), 0 otherwise
 ```
-VPet moods propagate across the swarm via gossip; receiving a peer's mood nudges 
-the local BEE's arousal up (never down) — "mood contagion" weighted by Resonance (ARCHITECTURE §6).
+The byte layout is unchanged from the pre-rework encoding (byte1..byte4); only the labels and
+byte-3's driver (Courage→Bond) changed, so old and new BEEs stay wire-compatible. VPet moods
+propagate across the swarm via gossip; receiving a peer's mood nudges the local BEE's arousal up
+(never down) — "mood contagion" weighted by Resonance (ARCHITECTURE §6). Mood is honest: its
+flavour follows the dominant recent driver, it is not `avg(stats)`.
 
 ### 0x04 — Encrypted Message (v1.1 — not in MVP)
 *Directed chat needs pairwise X25519 sessions (ARCHITECTURE.md §5.3); MVP messaging is swarm-broadcast only. Reserved body layout:*
@@ -118,8 +121,17 @@ byte-for-byte. A record is `type(1) len(1) value(len)`, values **little-endian**
 | `0x04` | `PORT` | `mac[6] port(u16) proto(u8)` |
 | `0x05` | `CSI` | `mac[6] doppler_cq(i16)` |
 | `0x06` | `ANOM` | `mac[6] flags(u16)` |
-| `0x10` | `MOOD` | `mood(u8) alert(u8) threat(u8) courage(u8) reson(u8) stasis(u8)` |
+| `0x10` | `MOOD` | `mood(u8) forage(u8) alert(u8) bond(u8) reson(u8) stasis(u8)` |
 | `0x11` | `STAT` | reserved (stats currently fold into `0x10`) |
+| `0x20` | `ORIGIN` | `origin_id(u16)` — attribution marker (see below) |
+
+**`0x20 ORIGIN` (attribution marker).** Emitted by `ble_bridge` into the ScanStream area when
+the origin of the records being forwarded changes: records that follow belong to that origin
+(a swarm peer's `origin_id`) until the next marker. Absence = origin `0` (this BEE) — local
+records need no marker, and each chunk resets to `0` (it parses standalone). This surfaces the
+provenance the mesh already tracks (gossip stamps `origin_id` on re-published peer records) so
+the phone can attribute peer scans/moods in Swarm Intel. A decoder that ignores `0x20` still
+parses the stream (forward-compatible); the marker is ble_bridge-only and harmless on the mesh.
 
 `AP.flags` bits: `0x01` encrypted (Privacy capability), `0x02` hidden SSID. Records never
 span chunk/frame boundaries — a serializer that can't fit the next record flushes first.
@@ -163,7 +175,7 @@ and the Flutter Queen must use them verbatim. Base 128-bit UUID is
 | | | ScanControl | `BEE00202` | write | pagination/backpressure |
 | Telemetry | `BEE00003` | Battery | `0x2A19` | notify | SIG Battery Level |
 | | | Metrics | `BEE00302` | notify | uptime/heap/drops |
-| VPet | `BEE00004` | Stats | `BEE00401` | notify/read | `{mood(u8), alert(u8), threat(u8), courage(u8), reson(u8), stasis(u8)}` |
+| VPet | `BEE00004` | Stats | `BEE00401` | notify/read | `{mood(u8), forage(u8), alert(u8), bond(u8), reson(u8), stasis(u8)}` (this BEE / origin 0) |
 | | | Interact | `BEE00402` | write | any write = interaction event (pet bump) |
 
 **ScanStream chunk frame** (§7.2), MTU target 247:
@@ -215,11 +227,18 @@ The phone writes a config key-value pair; the BEE persists it in NVS and publish
 | 4 | `CFG_DEAUTH_TEST_MODE` | 0=off, 1=armed | Ethics gate for deauth TX (requires explicit arm each session) |
 | 5 | `CFG_USB_MODE` | 0=cdc, 1=hid | USB role selection (CDC-ACM for PCAP/console, HID for BadUSB) |
 | 6 | `CFG_MAX_RELAY_DEPTH` | 1–10 | Gossip relay hop limit (default 3) |
-| 7 | `CFG_VPET_STATS` | packed u32 | Persistence: `alert \| (threat<<8) \| (courage<<16) \| (reson<<24)` (internal) |
+| 7 | `CFG_VPET_STATS` | packed u32 | Persistence: `forage \| (alert<<8) \| (bond<<16) \| (reson<<24)` (internal; byte order unchanged from the pre-rework packing) |
 | 8 | `CFG_CSI_ENABLED` | 0=off, 1=on | WiFi motion tripwire armed/disarmed (default off, opt-in) |
-| 9 | `CFG_NETSCAN_ENABLED` | 0=off, 1=on | STA connect + port scan enable/disable (default off, opt-in) |
-| 10 | `CFG_NETSCAN_OPEN_ONLY` | 0=allow all, 1=only OPEN | Auto-connect target filter (default 1; safety rail) |
-| 11 | `CFG_BADUSB_ARMED` | 0=off, 1=armed | Ethics gate for BadUSB HID injection (requires explicit arm each session; local-only) |
+| 9 | `CFG_PCAP_ENABLED` | 0=off, 1=on | PCAP USB capture arm/disarm (exclusive WiFi consumer, default off) |
+| 10 | `CFG_PCAP_CHANNEL` | 0–13 | Channel PCAP dwells on while armed (0 = home channel) |
+| 11 | `CFG_NETSCAN_ENABLED` | 0=off, 1=on | STA connect + port scan enable/disable (default off, opt-in) |
+| 12 | `CFG_NETSCAN_OPEN_ONLY` | 0=allow all, 1=only OPEN | Auto-connect target filter (default 1; safety rail) |
+| 13 | `CFG_BADUSB_ARMED` | 0=off, 1=armed | Ethics gate for BadUSB HID injection (requires explicit arm each session; local-only) |
+| 14 | `CFG_BEACON_MS` | ms (0=Dark) | Stealth Mode beacon cadence: Lively 5000 / Normal 15000 / Stealth 60000 / Dark 0 (mesh-silent). **Not gated** — benign, BLE-settable |
+
+**Gated keys** (`CFG_DEAUTH_TEST_MODE`, `CFG_USB_MODE`, `CFG_BADUSB_ARMED`) are refused over BLE
+by `ble_bridge`'s `cfg_key_is_gated()` — they require a physically-present operator. Every other
+key, including `CFG_BEACON_MS`, is BLE-settable.
 
 ## Backpressure & Flow Control
 

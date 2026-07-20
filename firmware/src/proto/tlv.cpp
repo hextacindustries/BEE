@@ -109,8 +109,13 @@ uint16_t tlv_decode_obs(const uint8_t* buf, uint16_t avail, bee_observation_t* o
 }
 
 uint16_t tlv_encode_vpet(const vpet_evt_t* v, uint8_t* buf, uint16_t cap) {
-  uint8_t val[6] = { v->mood, v->alertness, v->threat, v->courage, v->resonance, v->stasis };
+  uint8_t val[6] = { v->mood, v->forage, v->alertness, v->bond, v->resonance, v->stasis };
   return put(buf, cap, TLV_MOOD, val, sizeof(val));
+}
+
+uint16_t tlv_encode_origin(uint16_t origin_id, uint8_t* buf, uint16_t cap) {
+  uint8_t val[2] = { (uint8_t)(origin_id & 0xFF), (uint8_t)(origin_id >> 8) };
+  return put(buf, cap, TLV_ORIGIN, val, sizeof(val));
 }
 
 uint16_t tlv_decode_vpet(const uint8_t* buf, uint16_t avail, vpet_evt_t* v, bool* produced) {
@@ -120,8 +125,8 @@ uint16_t tlv_decode_vpet(const uint8_t* buf, uint16_t avail, vpet_evt_t* v, bool
   if ((uint16_t)2 + len > avail) return 0;              // truncated → stop the parse
   if (type != TLV_MOOD || len < 6) return 2 + len;      // not a mood record → skip cleanly
   const uint8_t* x = buf + 2;
-  v->mood = x[0]; v->alertness = x[1]; v->threat = x[2];
-  v->courage = x[3]; v->resonance = x[4]; v->stasis = x[5];
+  v->mood = x[0]; v->forage = x[1]; v->alertness = x[2];
+  v->bond = x[3]; v->resonance = x[4]; v->stasis = x[5];
   *produced = true;
   return 2 + len;
 }

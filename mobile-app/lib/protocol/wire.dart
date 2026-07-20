@@ -35,7 +35,8 @@ enum BeeConfigKey {
   pcapChannel(10),
   netscanEnabled(11),
   netscanOpenOnly(12),
-  badusbArmed(13); //    gated
+  badusbArmed(13), //    gated
+  beaconMs(14); //       Stealth Mode beacon cadence (ms); 0 = Dark. NOT gated (benign).
 
   const BeeConfigKey(this.key);
   final int key;
@@ -45,6 +46,37 @@ enum BeeConfigKey {
   /// writes — the write would be silently dropped by ble_bridge's cfg_key_is_gated().
   bool get isGatedOverBle =>
       this == deauthTestMode || this == usbMode || this == badusbArmed;
+}
+
+/// Stealth Mode beacon-cadence presets — mirror the CFG_BEACON_MS values in config.h.
+/// Governs how often this BEE beacons its presence/mood to the swarm. Dark (0) = mesh-silent:
+/// the BEE still listens and its own phone view keeps updating, but it originates no beacon.
+enum StealthPreset {
+  lively('Lively', 5000, 'Beacons every ~5s — loudest, snappiest swarm presence'),
+  normal('Normal', 15000, 'Beacons every ~15s — the default balance'),
+  stealth('Stealth', 60000, 'Beacons every ~60s — quiet, low RF noise'),
+  dark('Dark', 0, 'Silent — originates no beacon (still listens & relays)');
+
+  const StealthPreset(this.label, this.ms, this.blurb);
+  final String label;
+  final int ms;
+  final String blurb;
+
+  /// Closest preset for a raw ms value read back from the BEE (exact match, else nearest).
+  static StealthPreset fromMs(int ms) {
+    if (ms == 0) return StealthPreset.dark;
+    var best = StealthPreset.normal;
+    var bestDiff = 1 << 30;
+    for (final p in StealthPreset.values) {
+      if (p.ms == 0) continue;
+      final d = (p.ms - ms).abs();
+      if (d < bestDiff) {
+        bestDiff = d;
+        best = p;
+      }
+    }
+    return best;
+  }
 }
 
 /// Build the Command-characteristic payload for a simple op with optional i32 operands.

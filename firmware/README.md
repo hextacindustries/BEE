@@ -139,13 +139,14 @@ Layout `{key: u16, value: i32}` (6 bytes). A write persists to NVS and publishes
 | `CFG_DEAUTH_TEST_MODE` | 4 | 🔒 deauth ethics gate — **rejected over BLE** |
 | `CFG_USB_MODE` | 5 | 🔒 0=cdc 1=hid — **rejected over BLE** |
 | `CFG_MAX_RELAY_DEPTH` | 6 | Gossip hop bound (default 3) |
-| `CFG_VPET_STATS` | 7 | Packed `alert \| threat<<8 \| courage<<16 \| reson<<24` |
+| `CFG_VPET_STATS` | 7 | Packed `forage \| alert<<8 \| bond<<16 \| reson<<24` (byte order unchanged) |
 | `CFG_CSI_ENABLED` | 8 | CSI motion tripwire 0/1 (default off) |
 | `CFG_PCAP_ENABLED` | 9 | PCAP USB capture 0/1 (default off) |
 | `CFG_PCAP_CHANNEL` | 10 | Channel pcap dwells on (0 = home channel) |
 | `CFG_NETSCAN_ENABLED` | 11 | netscan connect+scan 0/1 (default off) |
 | `CFG_NETSCAN_OPEN_ONLY` | 12 | 1 = only auto-connect to OPEN APs (default 1, safety rail) |
 | `CFG_BADUSB_ARMED` | 13 | 🔒 BadUSB arm gate — **rejected over BLE** |
+| `CFG_BEACON_MS` | 14 | Stealth beacon cadence (ms): Lively 5000 / Normal 15000 / Stealth 60000 / Dark 0. Not gated |
 
 🔒 **Weapon/ethics gates cannot be set over BLE.** `CFG_DEAUTH_TEST_MODE`,
 `CFG_USB_MODE`, and `CFG_BADUSB_ARMED` are refused by `ble_bridge` on principle —
@@ -165,12 +166,12 @@ still ride BLE by design (fire-from-pocket), but only work once locally armed.
 
 | Characteristic | UUID | Payload |
 |----------------|------|---------|
-| ScanStream | `BEE00201` | Chunked TLV scan records (`§7.2`: 6-byte header + TLV area) |
+| ScanStream | `BEE00201` | Chunked TLV scan records (`§7.2`: 6-byte header + TLV area). Peer records carry a `TLV_ORIGIN` (0x20) attribution marker + peer MOOD records; local records default to origin 0 |
 | Status | `BEE00103` | `{mode:u8, channel:u8}` |
 | NetscanStatus | `BEE00105` | `{state:u8, reason:u8, hosts:u16, ports:u16, ip[4], ssid_len:u8, ssid}` — netscan run progress/outcome (connecting→scanning→done/failed) so the phone can show whether a scan joined and what it found |
 | Metrics | `BEE00302` | `{uptime_s:u32, free_heap:u32, bus_drops:u32}` |
 | Battery | `0x2A19` | Level 0..100 (placeholder until power module) |
-| VPet Stats | `BEE00401` | `{mood, alertness, threat, courage, resonance, stasis}` (6 B) |
+| VPet Stats | `BEE00401` | `{mood, forage, alertness, bond, resonance, stasis}` (6 B, this BEE / origin 0) |
 
 ## Power Modes
 

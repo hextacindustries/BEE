@@ -108,6 +108,8 @@ typedef struct {
 // ---- VPet (ARCHITECTURE §2.12 / mod/vpet) -----------------------------------
 // 4 stats, no permadeath: a neglected BEE enters stasis ("encased in amber") — mood
 // DORMANT, stats frozen, no decay/guilt — and breaks out on any activity.
+// Each stat maps 1:1 to a real driver: FORAGE←ordinary discoveries, ALERTNESS←danger
+// (anomaly/CSI/rogue/deauth), BOND←operator care (anti-farmed), RESONANCE←swarm proximity.
 typedef enum : uint8_t {
   MOOD_DORMANT = 0,  // in stasis
   MOOD_CALM,
@@ -122,10 +124,10 @@ typedef enum : uint8_t {
 // state gossip republished from a MOOD record — this is what drives mood contagion.
 typedef struct {
   uint8_t mood;        // vpet_mood_t
-  uint8_t alertness;   // 0..100  scan responsiveness
-  uint8_t threat;      // 0..100  anomaly sensitivity
-  uint8_t courage;     // 0..100  aggressiveness
-  uint8_t resonance;   // 0..100  swarm influence
+  uint8_t forage;      // 0..100  b1  ordinary discoveries (novel AP/STA/BLE/port)
+  uint8_t alertness;   // 0..100  b2  danger (anomaly/CSI/rogue/deauth)
+  uint8_t bond;        // 0..100  b3  operator care (anti-farmed)
+  uint8_t resonance;   // 0..100  b4  swarm proximity + mood contagion
   uint8_t stasis;      // 1 = amber/dormant
 } vpet_evt_t;          // 6 B
 

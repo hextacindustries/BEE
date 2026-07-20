@@ -66,7 +66,7 @@ Solo dev, 4-week sprint to DEFCON. Ship what's ready; iterate post-launch.
 **Goal:** Add personality layer and basic phone control.
 
 ### F2.1: VPet Stats System (MUST HAVE)
-- **Description:** 4 stats (Alertness, Threat Sense, Courage, Resonance); stasis mechanics
+- **Description:** 4 stats (Forage, Alertness, Bond, Resonance), each 1:1 with a real driver; stasis mechanics
 - **Complexity:** Low
 - **Effort:** ~2 days
 - **Subsystem:** `firmware/src/vpet/`

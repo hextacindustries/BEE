@@ -400,8 +400,8 @@ source emits one canonical record; each consumer serializes for its own transpor
         │                   → (b) gossip packet to peers
         │
         └───────────────► vpet         [Core 1]
-                            • OBS_WIFI_AP & novel      → Alertness  += f()
-                            • flags.is_rogue_suspect   → Threat Sense += f()
+                            • OBS_WIFI_AP & novel      → Forage    += f()
+                            • flags.is_rogue_suspect   → Alertness += f()
                             • no serialization; just integrates
                             → (c) vpet stat update
 ```
@@ -586,21 +586,42 @@ routed private-messaging system — that's v1.1.
 Rule: **mood and stats are just more gossip record types, carried by the same engine.**
 There is no second network.
 
-- **Stat gains are local.** `vpet` subscribes to the existing bus. Local scans, threat
-  detections, deauth actions, gossip-proximity (receiving peer records = swarm nearby),
-  and user interaction each map to one of the 4 stats (Alertness / Threat Sense / Courage
-  / Resonance). Earning stats generates **no** network traffic — it's a side effect of
-  events already flowing.
-- **Mood propagates as a `0x03` vpet TLV.** Periodically and on significant change `vpet`
-  publishes `EVT_VPET_MOOD`; `gossip` treats it exactly like an observation — dedup by
-  `(origin,seq)`, TTL, relay, seal. Nothing vpet-specific touches the wire beyond a type
-  byte.
-- **Mood contagion = a merge on receive.** When a peer's mood record arrives, `vpet`
-  nudges its own mood toward the neighbor's by a **Resonance-weighted** factor (higher
-  Resonance = more influence spread *and* more susceptibility). A bounded exponential
-  moving average — moods converge across the swarm without oscillating and without any
-  dedicated sync protocol. Resonance thereby literally *is* "swarm influence," closing the
-  loop between stat and mechanic.
+- **Four legible stats, each 1:1 with a real driver.** `vpet` subscribes to the existing bus.
+  Every stat has exactly one source so the phone can show it honestly:
+  - **FORAGE** ← ordinary discoveries (novel AP/STA/BLE/port). The whimsical "finding nectar"
+    stat — rises as the BEE explores.
+  - **ALERTNESS** ← danger: anomalies, rogue-AP suspects, CSI motion, deauth. The vigilance stat.
+  - **BOND** ← operator care (petting), **anti-farmed**: pet gains use diminishing returns keyed
+    on time-since-last-care and are capped per rolling window, so mashing yields ~0; a slower
+    decay means it rewards consistent attention, not a spam session. (Replaces the incoherent
+    "Courage" — offensive readiness is a per-session armed flag, not a grind stat.)
+  - **RESONANCE** ← swarm proximity + mood contagion (receiving peer records/moods = swarm near).
+
+  Earning stats generates **no** network traffic — it's a side effect of events already flowing.
+- **Mood is honest, not `avg(stats)`.** `compute_mood()` picks the flavour from the dominant
+  *recent* driver — a discovery pulse → CURIOUS, a danger pulse → ALERT/AGITATED/FIERCE by
+  intensity, quiet → CALM, stasis → DORMANT. A short-term arousal/pulse accumulator stays
+  internal (no wire byte). The app shows the real mood string **plus a one-line "why"** derived
+  from the stat vector, so the mood is legible without faking stat→mood math.
+- **Mood propagates as a `0x10` MOOD TLV.** Periodically (cadence = `CFG_BEACON_MS`, the Stealth
+  knob) and on significant change `vpet` publishes `EVT_VPET`; `gossip` treats it exactly like an
+  observation — dedup by `(origin,seq)`, TTL, relay, seal. Nothing vpet-specific touches the wire
+  beyond a type byte. The 6-byte layout is `{mood, forage, alertness, bond, resonance, stasis}`;
+  byte order is unchanged from the pre-rework encoding, so old and new BEEs interoperate.
+- **Mood contagion = a merge on receive.** When a peer's mood record arrives, `vpet` nudges its
+  own arousal toward the neighbour's (infection only excites — a calm peer never drags an alert
+  BEE down); presence lifts Resonance. Resonance thereby literally *is* "swarm influence,"
+  closing the loop between stat and mechanic.
+- **Stealth Mode (`CFG_BEACON_MS`).** The presence/mood beacon cadence is a non-gated config knob
+  with named presets — Lively ~5s / Normal ~15s / Stealth ~60s / **Dark = 0**. In Dark the BEE
+  originates **no** gossip frames (`gossip` skips origination when the key is 0) — it goes
+  mesh-silent while still listening, relaying, and updating its own local vpet + phone GATT view.
+  This lets a solo BEE limit its RF footprint without losing its own screen.
+- **Attribution over BLE (`TLV_ORIGIN 0x20`).** `gossip` already re-publishes peer records on the
+  bus stamped with `origin_id`; `ble_bridge` now surfaces that to the phone by emitting a
+  `TLV_ORIGIN` marker into the ScanStream whenever the forwarded origin changes, and by forwarding
+  peer MOOD records too. The phone attributes peer scans/moods to specific swarm members
+  (Swarm Intel) instead of flattening them. See PROTOCOL.md.
 - **Stasis in the mesh:** a DORMANT BEE still emits heartbeat/mood beacons (so the swarm
   and the Queen know it exists) but its stats don't move. It reads as "encased in amber"
   on the app and resumes on activity — same state, no special protocol.

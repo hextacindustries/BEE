@@ -16,6 +16,25 @@ import '../models/observation.dart';
 
 enum LinkState { idle, scanning, connecting, connected, disconnected }
 
+/// A swarm member heard *through* the connected BEE's mesh, attributed by origin_id (the
+/// low 16 bits of that BEE's MAC, carried in the gossip frame and surfaced to the phone via
+/// TLV_ORIGIN markers). Not a BLE connection — this is the mesh view the Queen aggregates.
+class PeerState {
+  final int originId;
+  VpetState? vpet; // latest attributed mood, if the peer has beaconed one
+  DateTime lastSeen;
+  int recordCount; // attributed records seen from this peer (this session)
+  final Map<String, Observation> obs = {}; // attributed observations, keyed "kind:mac"
+
+  PeerState(this.originId) : lastSeen = DateTime.now(), recordCount = 0;
+
+  /// 4-hex mesh code shown in the UI (e.g. "A524").
+  String get code => originId.toRadixString(16).padLeft(4, '0').toUpperCase();
+
+  /// Seconds since we last heard this peer — drives dot decay in the UI.
+  int get ageSeconds => DateTime.now().difference(lastSeen).inSeconds;
+}
+
 /// A discovered-but-not-yet-connected BEE (or any advertiser we surface while scanning).
 class ScannedBee {
   final BluetoothDevice device;
@@ -83,9 +102,43 @@ class BleService extends ChangeNotifier {
       _device == null ? '—' : labelFor(_device!.remoteId.str, advName: _connectedAdvName);
 
   // Live decoded state surfaced to the UI.
-  final Map<String, Observation> _obs = {}; // keyed by "kind:mac"
+  final Map<String, Observation> _obs = {}; // this BEE's own scans, keyed "kind:mac"
   List<Observation> get observations => _obs.values.toList();
+
+  // Swarm members heard through the mesh, attributed by origin_id (TLV_ORIGIN).
+  final Map<int, PeerState> _peers = {};
+  List<PeerState> get peers =>
+      _peers.values.toList()..sort((a, b) => a.lastSeen.compareTo(b.lastSeen) * -1);
+
+  /// A swarm BEE we haven't heard from in this long is considered gone: it leaves the
+  /// mesh count and stops rendering (HIVE + SWARM). Tuned to ~2 missed beacons at the
+  /// Normal preset (15 s) so an unplugged BEE drops fast. NOTE: a live BEE on the
+  /// Stealth preset (60 s cadence) will blink out between beacons — bump this if you
+  /// run Stealth swarms.
+  static const peerExpiry = Duration(seconds: 35);
+
+  Timer? _peerReaper;
+  BleService() {
+    _peerReaper =
+        Timer.periodic(const Duration(seconds: 3), (_) => _reapPeers());
+  }
+
+  /// Drop peers gone silent past [peerExpiry]. Runs on a timer because a BEE going
+  /// away sends nothing — without this the count/scene would never refresh downward.
+  void _reapPeers() {
+    final before = _peers.length;
+    _peers.removeWhere((_, p) => p.ageSeconds >= peerExpiry.inSeconds);
+    if (_peers.length != before) notifyListeners();
+  }
+
+  /// This BEE's own vpet (origin 0) — the mood ring on the VPET screen. Peer moods live in
+  /// [peers], never here, so the ring is always this connected BEE, honestly.
   VpetState? vpet;
+
+  /// Current Stealth Mode cadence, as last set from the app (the BEE has no config-readback
+  /// characteristic, so this reflects our intent, not a device echo). Null until first set.
+  StealthPreset? beaconPreset;
+
   int? batteryPct;
   ({int uptimeS, int freeHeap, int busDrops})? metrics;
   ({int mode, int channel})? radioStatus;
@@ -190,6 +243,10 @@ class BleService extends ChangeNotifier {
     _subs.clear();
     await _device?.disconnect();
     _device = null;
+    _obs.clear();
+    _peers.clear();
+    vpet = null;
+    beaconPreset = null;
     _setLink(LinkState.idle);
   }
 
@@ -240,22 +297,38 @@ class BleService extends ChangeNotifier {
       return;
     }
     for (final o in res.batch.observations) {
-      _obs['${o.kind.name}:${o.macString}'] = o;
+      if (o.isPeer) {
+        final p = _peers.putIfAbsent(o.originId, () => PeerState(o.originId));
+        p.obs['${o.kind.name}:${o.macString}'] = o;
+        p.recordCount++;
+        p.lastSeen = DateTime.now();
+      } else {
+        _obs['${o.kind.name}:${o.macString}'] = o;
+      }
     }
     for (final v in res.batch.vpets) {
-      vpet = v; // peer moods also arrive here; last write wins for the aggregate view
+      // Peer moods are attributed to their origin; origin-0 (rare here) refreshes the ring.
+      if (v.isPeer) {
+        final p = _peers.putIfAbsent(v.originId, () => PeerState(v.originId));
+        p.vpet = v;
+        p.lastSeen = DateTime.now();
+      } else {
+        vpet = v;
+      }
     }
     notifyListeners();
   }
 
   void _onVpetStats(Uint8List b) {
+    // Dedicated VPet Stats characteristic = this BEE only (origin 0). Byte order mirrors
+    // tlv_encode_vpet / notify_vpet: mood, forage, alertness, bond, resonance, stasis.
     if (b.length < 6) return;
     final mood = b[0] < VpetMood.values.length ? VpetMood.values[b[0]] : VpetMood.dormant;
     vpet = VpetState(
       mood: mood,
-      alertness: b[1],
-      threat: b[2],
-      courage: b[3],
+      forage: b[1],
+      alertness: b[2],
+      bond: b[3],
       resonance: b[4],
       stasis: b[5] != 0,
     );
@@ -338,6 +411,17 @@ class BleService extends ChangeNotifier {
     return true;
   }
 
+  /// Set the Stealth Mode beacon cadence (writes CFG_BEACON_MS — a benign, non-gated key).
+  /// Dark (0) makes the BEE mesh-silent; its own mood view here keeps updating regardless.
+  Future<bool> setBeaconPreset(StealthPreset p) async {
+    final ok = await sendConfig(BeeConfigKey.beaconMs, p.ms);
+    if (ok) {
+      beaconPreset = p;
+      notifyListeners();
+    }
+    return ok;
+  }
+
   Future<void> petBee() async {
     // Any write to the interact characteristic counts as a pet. The firmware declares
     // it WRITE (with response), not WRITE_NR — so withoutResponse must be false, or
@@ -352,6 +436,7 @@ class BleService extends ChangeNotifier {
 
   @override
   void dispose() {
+    _peerReaper?.cancel();
     _scanSub?.cancel();
     _connSub?.cancel();
     for (final s in _subs) {

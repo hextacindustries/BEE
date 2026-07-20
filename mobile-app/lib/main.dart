@@ -1,4 +1,4 @@
-// PROJECT BEE — Queen Bee controller. Entry point + home dashboard (v1 scaffold).
+// PROJECT BEE — Queen Bee controller. Entry point + connected shell (HIVE / SWARM / NETWORK).
 // One BleService instance drives everything; the UI is ListenableBuilder over it.
 //
 // The private widgets below read the mutable global `bee` directly, so they must
@@ -8,6 +8,8 @@
 // lints for this file. (A later refactor could pass state down as params or give
 // each card its own ListenableBuilder, restoring const.)
 // ignore_for_file: prefer_const_constructors_in_immutables, prefer_const_constructors
+import 'dart:async';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import 'services/ble_service.dart';
@@ -21,8 +23,43 @@ void main() {
 
 final bee = BleService();
 
-// Rename a BEE (phone-local). Returns via the nickname store, which notifies the UI.
-// Cancel → null (no change); Clear → '' (remove name); Save → the entered text.
+// ---- palette (mockup: JetBrains-Mono terminal look) -------------------------
+const _bg = Color(0xFF0A0B08);
+const _vpetBg = Color(0xFF120C04);
+const _amber = Color(0xFFF0B90B);
+const _text = Color(0xFFE9E6D6);
+const _muted = Color(0xFF6B7263);
+const _dim = Color(0xFF8A6A1F);
+const _panel = Color(0xFF12140D);
+const _panelDark = Color(0xFF0D0F09);
+const _border = Color(0xFF262A1C);
+const _green = Color(0xFF7EE787);
+const _orange = Color(0xFFFF9F5B);
+const _blue = Color(0xFF8EC7FF);
+const _red = Color(0xFFFF6B6B);
+const _slate = Color(0xFF7A8296);
+const _ink = _bg; // FAB foreground on the amber "Scan" button
+
+// Mood → colour + label. The 6 firmware moods map 1:1; no averaging, no fiction.
+({Color color, String label}) _moodInfo(VpetMood? m) {
+  switch (m) {
+    case VpetMood.fierce:
+      return (color: _red, label: 'FIERCE');
+    case VpetMood.agitated:
+      return (color: _orange, label: 'AGITATED');
+    case VpetMood.alert:
+      return (color: _amber, label: 'ALERT');
+    case VpetMood.curious:
+      return (color: _blue, label: 'CURIOUS');
+    case VpetMood.calm:
+      return (color: _green, label: 'CALM');
+    case VpetMood.dormant:
+    case null:
+      return (color: _slate, label: 'DORMANT');
+  }
+}
+
+// ---- rename dialog (phone-local nickname) -----------------------------------
 Future<void> _renameBee(BuildContext context, String id, String? current) async {
   final controller = TextEditingController(text: current ?? '');
   final result = await showDialog<String>(
@@ -63,12 +100,9 @@ Future<void> _netscanPicker(BuildContext context, Observation ap) async {
   final hidden = !named || ap.isHidden;
   final ssidCtl = TextEditingController(text: named ? ap.ssid : '');
   final passCtl = TextEditingController();
-  // Hidden APs: the encrypted flag is less reliable and the user is already typing the
-  // SSID — always offer a passphrase field (leave it blank to join as open).
   final showPass = hidden || ap.isEncrypted;
-  final security =
-      ap.isEncrypted ? '🔒 secured' : (hidden ? 'hidden' : 'open');
-  var obscure = true; // toggled by the reveal button so typos are checkable
+  final security = ap.isEncrypted ? '🔒 secured' : (hidden ? 'hidden' : 'open');
+  var obscure = true;
   final go = await showDialog<bool>(
     context: context,
     builder: (ctx) => StatefulBuilder(
@@ -129,7 +163,6 @@ Future<void> _netscanPicker(BuildContext context, Observation ap) async {
     return;
   }
   final pass = showPass ? passCtl.text : '';
-  // A visible secured AP must have a key; a hidden AP may be open (blank pass allowed).
   if (!hidden && ap.isEncrypted && pass.isEmpty) {
     messenger.showSnackBar(
         const SnackBar(content: Text('Passphrase required for a secured network.')));
@@ -141,23 +174,22 @@ Future<void> _netscanPicker(BuildContext context, Observation ap) async {
   ));
 }
 
-const _honey = Color(0xFFFFC107);
-const _ink = Color(0xFF1A1A1A);
-
 class QueenApp extends StatelessWidget {
   const QueenApp({super.key});
   @override
   Widget build(BuildContext context) {
+    final scheme = ColorScheme.fromSeed(
+      seedColor: _amber,
+      brightness: Brightness.dark,
+    ).copyWith(surface: _bg);
     return MaterialApp(
       title: 'BEE Queen',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: _honey,
-          brightness: Brightness.dark,
-        ),
-        scaffoldBackgroundColor: _ink,
+        colorScheme: scheme,
+        scaffoldBackgroundColor: _bg,
+        fontFamily: 'monospace', // terminal feel without vendoring a font
       ),
       home: const HomeScreen(),
     );
@@ -166,63 +198,43 @@ class QueenApp extends StatelessWidget {
 
 class HomeScreen extends StatelessWidget {
   const HomeScreen({super.key});
-
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
       listenable: bee,
       builder: (context, _) {
-        final connected = bee.link == LinkState.connected;
-        return Scaffold(
-          appBar: AppBar(
-            title: Text(
-              connected ? '🐝  ${bee.connectedLabel}' : '🐝 Queen  ·  ${bee.link.name}',
-            ),
-            backgroundColor: Colors.transparent,
-            actions: [
-              if (connected && bee.connectedId != null)
-                IconButton(
-                  icon: const Icon(Icons.edit, size: 20),
-                  tooltip: 'Rename BEE',
-                  onPressed: () => _renameBee(
-                      context, bee.connectedId!, bee.nicknameFor(bee.connectedId!)),
-                ),
-              if (bee.batteryPct != null)
-                Padding(
-                  padding: const EdgeInsets.only(right: 12),
-                  child: Center(child: Text('🔋 ${bee.batteryPct}%')),
-                ),
-            ],
-          ),
-          // NOT const: these read the mutable global `bee`. A const child is
-          // canonicalized to one instance, so ListenableBuilder would see
-          // identical(old,new) and skip rebuilding it — freezing the body at its
-          // first render while the app bar (built inline) keeps updating.
-          body: connected ? _Dashboard() : _ScanList(),
-          floatingActionButton: connected
-              ? FloatingActionButton.extended(
-                  onPressed: bee.disconnect,
-                  label: const Text('Disconnect'),
-                  icon: const Icon(Icons.bluetooth_disabled),
-                )
-              : FloatingActionButton.extended(
-                  backgroundColor: _honey,
-                  foregroundColor: _ink,
-                  onPressed: bee.link == LinkState.scanning
-                      ? bee.stopScan
-                      : () => bee.startScan(),
-                  label: Text(bee.link == LinkState.scanning ? 'Stop' : 'Scan'),
-                  icon: const Icon(Icons.radar),
-                ),
-        );
+        // NOT const: both branches read the mutable global `bee`.
+        return bee.link == LinkState.connected ? _ConnectedShell() : _PreConnect();
       },
     );
   }
 }
 
-// ---- pre-connect: list of discovered BEEs -----------------------------------
+// ---- pre-connect: scan for + list discovered BEEs ---------------------------
+class _PreConnect extends StatelessWidget {
+  _PreConnect();
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Text('🐝 Queen  ·  ${bee.link.name}'),
+        backgroundColor: Colors.transparent,
+      ),
+      body: _ScanList(),
+      floatingActionButton: FloatingActionButton.extended(
+        backgroundColor: _amber,
+        foregroundColor: _ink,
+        onPressed:
+            bee.link == LinkState.scanning ? bee.stopScan : () => bee.startScan(),
+        label: Text(bee.link == LinkState.scanning ? 'Stop' : 'Scan'),
+        icon: const Icon(Icons.radar),
+      ),
+    );
+  }
+}
+
 class _ScanList extends StatelessWidget {
-  _ScanList(); // non-const: reads mutable global `bee`, must rebuild on notify
+  _ScanList();
   @override
   Widget build(BuildContext context) {
     if (bee.found.isEmpty) {
@@ -260,27 +272,824 @@ class _ScanList extends StatelessWidget {
   }
 }
 
-// ---- connected dashboard ----------------------------------------------------
-class _Dashboard extends StatelessWidget {
-  _Dashboard(); // non-const: reads mutable global `bee`, must rebuild on notify
+// ---- connected shell: 5-tab bottom nav + toast ------------------------------
+// HIVE / SWARM / NETWORK are live; CHAT / SETTINGS flash "MODULE OFFLINE" (not yet built).
+class _ConnectedShell extends StatefulWidget {
+  _ConnectedShell();
+  @override
+  State<_ConnectedShell> createState() => _ConnectedShellState();
+}
+
+class _ConnectedShellState extends State<_ConnectedShell> {
+  int _tab = 0; // 0 HIVE · 1 SWARM · 2 NETWORK
+  String? _toast;
+  Timer? _toastTimer;
+
+  void _flashToast(String msg) {
+    _toastTimer?.cancel();
+    setState(() => _toast = msg);
+    _toastTimer = Timer(const Duration(milliseconds: 2200),
+        () => mounted ? setState(() => _toast = null) : null);
+  }
+
+  @override
+  void dispose() {
+    _toastTimer?.cancel();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
-    // Split the merged observation stream into two tabs. BLE = advertising
-    // devices; WiFi = everything else in the RF/network domain (APs, STAs,
-    // netscan ports, CSI, anomalies). The WiFi tab also hosts the netscan picker.
+    final body = switch (_tab) {
+      0 => _HiveScreen(onOpenTasks: () => setState(() => _tab = 2)),
+      1 => _SwarmScreen(),
+      _ => _NetworkScreen(),
+    };
+    return Scaffold(
+      backgroundColor: _bg,
+      body: SafeArea(
+        child: Stack(
+          children: [
+            Positioned.fill(bottom: 58, child: body),
+            if (_toast != null)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 70,
+                child: Center(child: _Toast(_toast!)),
+              ),
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              child: _BottomNav(
+                index: _tab,
+                onLive: (i) => setState(() => _tab = i),
+                onOffline: () => _flashToast('MODULE OFFLINE — NOT YET FLASHED'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _Toast extends StatelessWidget {
+  final String msg;
+  const _Toast(this.msg);
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: BoxDecoration(
+        color: const Color(0xFF171A10),
+        border: Border.all(color: const Color(0xFF3A3218)),
+        borderRadius: BorderRadius.circular(20),
+        boxShadow: const [BoxShadow(color: Colors.black45, blurRadius: 24, offset: Offset(0, 8))],
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+      child: Text(msg,
+          style: const TextStyle(
+              color: _amber, fontSize: 10.5, letterSpacing: 0.5)),
+    );
+  }
+}
+
+class _BottomNav extends StatelessWidget {
+  final int index;
+  final void Function(int) onLive;
+  final VoidCallback onOffline;
+  const _BottomNav(
+      {required this.index, required this.onLive, required this.onOffline});
+
+  @override
+  Widget build(BuildContext context) {
+    Widget item(String label, int i, {bool live = true}) {
+      final active = live && i == index;
+      final color = active ? _amber : _muted;
+      return Expanded(
+        child: InkWell(
+          onTap: live ? () => onLive(i) : onOffline,
+          child: Opacity(
+            opacity: live ? 1 : 0.4,
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                        color: color, borderRadius: BorderRadius.circular(2))),
+                const SizedBox(height: 3),
+                Text(label,
+                    style: TextStyle(
+                        fontSize: 8.5, letterSpacing: 0.5, color: color)),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      height: 58,
+      decoration: const BoxDecoration(
+        color: _panelDark,
+        border: Border(top: BorderSide(color: Color(0xFF1C1F14))),
+      ),
+      child: Row(
+        children: [
+          item('HIVE', 0),
+          item('SWARM', 1),
+          item('NETWORK', 2),
+          item('CHAT', 3, live: false),
+          item('SETTINGS', 4, live: false),
+        ],
+      ),
+    );
+  }
+}
+
+// A small "N LINKED / SOLO" pill with a pulsing dot — real peer count from the mesh.
+class _LinkedPill extends StatelessWidget {
+  _LinkedPill();
+  @override
+  Widget build(BuildContext context) {
+    final n = bee.peers.length;
+    return Container(
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.35),
+        border: Border.all(color: const Color(0xFF33381F)),
+        borderRadius: BorderRadius.circular(20),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+              width: 7,
+              height: 7,
+              decoration: BoxDecoration(
+                  color: n > 0 ? _green : _muted, shape: BoxShape.circle)),
+          const SizedBox(width: 6),
+          Text(n > 0 ? '$n LINKED' : 'SOLO',
+              style: const TextStyle(
+                  fontSize: 10, letterSpacing: 0.5, color: Color(0xFFC8CDB8))),
+        ],
+      ),
+    );
+  }
+}
+
+// Shared screen header: title (tap to rename this BEE), subtitle, trailing pill + disconnect.
+Widget _screenHeader(BuildContext context,
+    {required String title, required String subtitle, bool renamable = false}) {
+  return Row(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Expanded(
+        child: GestureDetector(
+          onTap: renamable && bee.connectedId != null
+              ? () => _renameBee(
+                  context, bee.connectedId!, bee.nicknameFor(bee.connectedId!))
+              : null,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 1,
+                      color: _amber)),
+              const SizedBox(height: 2),
+              Text(subtitle,
+                  style: const TextStyle(
+                      fontSize: 9.5, letterSpacing: 1.5, color: _dim)),
+            ],
+          ),
+        ),
+      ),
+      const SizedBox(width: 8),
+      _LinkedPill(),
+      IconButton(
+        icon: const Icon(Icons.bluetooth_disabled, size: 18),
+        color: _muted,
+        tooltip: 'Disconnect',
+        onPressed: bee.disconnect,
+      ),
+    ],
+  );
+}
+
+// ---- HIVE screen ------------------------------------------------------------
+// The phone IS the Queen: her avatar sits at the centre. The BLE-linked BEE is a
+// bright foreground node close to her; mesh-only peers (heard via gossip) drift in
+// the dimmer background. Stats / mood / "why" below describe the linked BEE.
+class _HiveScreen extends StatefulWidget {
+  // Tapping the linked BEE opens its tasks page (the NETWORK tab: scans + control).
+  final VoidCallback onOpenTasks;
+  _HiveScreen({required this.onOpenTasks});
+  @override
+  State<_HiveScreen> createState() => _HiveScreenState();
+}
+
+class _HiveScreenState extends State<_HiveScreen>
+    with TickerProviderStateMixin {
+  late final AnimationController _pulse =
+      AnimationController(vsync: this, duration: const Duration(seconds: 2))
+        ..repeat(reverse: true);
+  // one-shot heart burst + bounce when the Queen is petted
+  late final AnimationController _heart =
+      AnimationController(vsync: this, duration: const Duration(milliseconds: 650));
+  DateTime? _lastPet;
+  Timer? _petTimer;
+
+  bool get _petCooling =>
+      _lastPet != null &&
+      DateTime.now().difference(_lastPet!) < const Duration(seconds: 3);
+
+  Future<void> _pet() async {
+    if (_petCooling) return;
+    _heart.forward(from: 0);
+    await bee.petBee();
+    setState(() => _lastPet = DateTime.now());
+    _petTimer?.cancel();
+    _petTimer = Timer(const Duration(seconds: 3),
+        () => mounted ? setState(() {}) : null);
+  }
+
+  @override
+  void dispose() {
+    _pulse.dispose();
+    _heart.dispose();
+    _petTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: bee,
+      builder: (context, _) {
+        final v = bee.vpet;
+        final m = _moodInfo(v?.mood);
+        final peers = bee.peers;
+        return Container(
+          color: _vpetBg,
+          child: Stack(
+            children: [
+              // grid-glow backdrop
+              const Positioned.fill(child: _VpetBackdrop()),
+              Column(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 8, 0),
+                    child: _screenHeader(context,
+                        title: 'HIVE',
+                        subtitle:
+                            'QUEEN + ${peers.isEmpty ? "SOLO LINK" : "${peers.length} IN SWARM"}',
+                        renamable: false),
+                  ),
+                  const SizedBox(height: 14),
+                  // 4 stat readouts
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: Row(
+                      children: [
+                        _statCell('FORAGE', v?.forage, _green),
+                        _statCell('ALERTNESS', v?.alertness, _amber),
+                        _statCell('BOND', v?.bond, _orange),
+                        _statCell('RESONANCE', v?.resonance, _blue),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  // Queen at centre · linked BEE foreground · mesh peers background
+                  Expanded(
+                    child: AnimatedBuilder(
+                      animation: Listenable.merge([_pulse, _heart]),
+                      builder: (context, _) =>
+                          _hiveScene(m.color, v?.stasis == true, peers, _pulse.value),
+                    ),
+                  ),
+                  // mood label + why
+                  Text(v?.stasis == true ? 'DORMANT' : m.label,
+                      style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: 1,
+                          color: v?.stasis == true ? _slate : m.color)),
+                  const SizedBox(height: 3),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 24),
+                    child: Text(v?.why ?? 'waiting for vpet stats…',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                            fontSize: 10, color: Color(0xFF8A9578))),
+                  ),
+                  const SizedBox(height: 10),
+                  // care = tap the Queen herself (anti-farmed server-side; this is just a hint)
+                  Text(_petCooling ? 'resting…  ♥' : 'tap the Queen to pet her',
+                      style: TextStyle(
+                          fontSize: 9,
+                          letterSpacing: 0.5,
+                          color: _petCooling ? _orange : const Color(0xFF6E7860))),
+                  const SizedBox(height: 16),
+                ],
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _statCell(String label, int? value, Color color) {
+    final v = value ?? 0;
+    return Expanded(
+      child: Column(
+        children: [
+          Text('$v',
+              style: TextStyle(
+                  fontSize: 18, fontWeight: FontWeight.w800, color: color)),
+          const SizedBox(height: 3),
+          // thin fill bar
+          Container(
+            height: 3,
+            margin: const EdgeInsets.symmetric(horizontal: 6),
+            decoration: BoxDecoration(
+                color: _border, borderRadius: BorderRadius.circular(2)),
+            child: FractionallySizedBox(
+              alignment: Alignment.centerLeft,
+              widthFactor: (v / 100).clamp(0, 1).toDouble(),
+              child: Container(
+                  decoration: BoxDecoration(
+                      color: color, borderRadius: BorderRadius.circular(2))),
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(label,
+              style: const TextStyle(
+                  fontSize: 7.5, letterSpacing: 0.5, color: _dim)),
+        ],
+      ),
+    );
+  }
+
+  // The hive tableau. Centre = the Queen (this phone). One bright foreground node =
+  // the BLE-linked BEE (its own mood colour). Dimmer background nodes = mesh-only
+  // peers, arranged on a wider orbit and faded by how long since we last heard them.
+  Widget _hiveScene(Color linkedMood, bool stasis, List<PeerState> peers, double pulse) {
+    final queenGlow = stasis ? _slate : linkedMood;
+    final heart = _heart.value; // 0..1 one-shot
+    final n = peers.length;
+    final bg = <Widget>[]; // mesh-only peers, gathered along the bottom of the hive
+    for (var i = 0; i < n && i < 12; i++) {
+      final p = peers[i];
+      // The rest of the swarm sits low, spread across the bottom in a shallow arc
+      // (fractional/Align space stays in-bounds; a Stack hard-clips overflow). A
+      // lone peer sits bottom-centre; more peers fan out to either side.
+      final t = n == 1 ? 0.5 : i / (n - 1); // 0..1 across the row
+      final ax = n == 1 ? 0.0 : (-0.72 + 1.44 * t);
+      final ay = 0.86 - 0.08 * math.sin(math.pi * t); // gentle upward bow in middle
+      final pm = _moodInfo(p.vpet?.mood);
+      final age = p.ageSeconds;
+      // Fade toward nothing as a peer goes quiet, then it's reaped from the list
+      // entirely (see BleService.peerExpiry) so it stops rendering — not just dims.
+      final op = age <= 12 ? 1.0 : (1.0 - (age - 12) / 23 * 0.85).clamp(0.15, 1.0);
+      bg.add(Align(
+        alignment: Alignment(ax.clamp(-0.82, 0.82).toDouble(), ay),
+        child: Opacity(
+          opacity: op.toDouble(),
+          // Ambient only: smaller = further away (mesh-only, heard over gossip).
+          // Not pokeable — per-peer detail lives on the SWARM tab.
+          child: _beeNode(size: 28, mood: pm.color, glow: 5),
+        ),
+      ));
+    }
+    // the one BLE-linked BEE — the bright foreground node near screen centre,
+    // looking up at the Queen as if speaking to her. Tap it to open its tasks page.
+    final linkedColor = stasis ? _slate : linkedMood;
+    final linked = Align(
+      alignment: const Alignment(0, 0.06),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // name sits with the BEE, not up in the header — tap to rename
+          GestureDetector(
+            onTap: bee.connectedId != null
+                ? () => _renameBee(context, bee.connectedId!,
+                    bee.nicknameFor(bee.connectedId!))
+                : null,
+            child: Text(bee.connectedLabel,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 1,
+                    color: _amber)),
+          ),
+          const SizedBox(height: 5),
+          _beeNode(
+            size: 56,
+            mood: linkedColor,
+            glow: 12 + 8 * pulse,
+            onTap: widget.onOpenTasks,
+          ),
+          const SizedBox(height: 3),
+          const Text('tap · scans + control',
+              style: TextStyle(
+                  fontSize: 8, letterSpacing: 0.5, color: Color(0xFF6E7860))),
+        ],
+      ),
+    );
+    // pet bounce: brief scale pop on the front half of the heart animation
+    final bounce = 1.0 + 0.10 * math.sin(math.pi * heart.clamp(0.0, 1.0));
+    return Stack(
+      clipBehavior: Clip.none,
+      alignment: Alignment.center,
+      children: [
+        ...bg,
+        // Queen: the phone. Sits high and centred (she'll wander later); the linked
+        // BEE below looks up at her. Transparent-bg avatar over a mood-tinted halo.
+        // Tap her to pet (care → the linked BEE's Bond, anti-farmed server-side).
+        Align(
+          alignment: const Alignment(0, -0.66),
+          child: GestureDetector(
+            onTap: _petCooling ? null : _pet,
+            child: Transform.scale(
+              scale: bounce,
+              child: Container(
+                width: 176,
+                height: 176,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: RadialGradient(colors: [
+                    queenGlow.withValues(alpha: 0.28 + 0.12 * pulse),
+                    Colors.transparent,
+                  ], stops: const [0.1, 1.0]),
+                ),
+                alignment: Alignment.center,
+                child: Image.asset('assets/jooubachi.png',
+                    width: 142,
+                    height: 142,
+                    filterQuality: FilterQuality.none,
+                    fit: BoxFit.contain),
+              ),
+            ),
+          ),
+        ),
+        linked,
+        // floating heart on pet: rises and fades, just above her head
+        if (heart > 0 && heart < 1)
+          Align(
+            alignment: Alignment(0, -0.86 - 0.12 * heart),
+            child: Opacity(
+              opacity: (1 - heart).clamp(0.0, 1.0),
+              child: Text('♥',
+                  style: TextStyle(fontSize: 30, color: _orange)),
+            ),
+          ),
+      ],
+    );
+  }
+
+  // A BEE in the hive: the hachi.png pixel-bee icon sitting in a soft mood-tinted
+  // aura. The bee art is fixed amber/black; mood is carried honestly by the glow
+  // colour behind it (not by recolouring the sprite).
+  Widget _beeNode({
+    required double size,
+    required Color mood,
+    required double glow,
+    VoidCallback? onTap,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          gradient: RadialGradient(colors: [
+            mood.withValues(alpha: 0.42),
+            Colors.transparent,
+          ], stops: const [0.2, 1.0]),
+          boxShadow: [
+            BoxShadow(color: mood.withValues(alpha: 0.65), blurRadius: glow),
+          ],
+        ),
+        alignment: Alignment.center,
+        child: Image.asset('assets/hachi.png',
+            width: size * 0.86,
+            height: size * 0.86,
+            filterQuality: FilterQuality.none,
+            fit: BoxFit.contain),
+      ),
+    );
+  }
+}
+
+// pixel-grid glow backdrop for the HIVE screen
+class _VpetBackdrop extends StatelessWidget {
+  const _VpetBackdrop();
+  @override
+  Widget build(BuildContext context) {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: RadialGradient(
+          center: const Alignment(0, -0.15),
+          radius: 0.9,
+          colors: [_amber.withValues(alpha: 0.09), Colors.transparent],
+        ),
+      ),
+    );
+  }
+}
+
+// ---- SWARM INTEL screen -----------------------------------------------------
+class _SwarmScreen extends StatelessWidget {
+  _SwarmScreen();
+  @override
+  Widget build(BuildContext context) {
+    final networks =
+        bee.observations.where((o) => o.kind == ObsKind.wifiAp).length;
+    final threats =
+        bee.observations.where((o) => o.kind == ObsKind.anomaly).length +
+            bee.peers.fold<int>(
+                0,
+                (a, p) =>
+                    a + p.obs.values.where((o) => o.kind == ObsKind.anomaly).length);
+    final peers = bee.peers;
+
+    // attributed observation feed: newest-heard peers first, a few obs each.
+    final feed = <Widget>[];
+    for (final p in peers) {
+      final pm = _moodInfo(p.vpet?.mood);
+      for (final o in p.obs.values.take(4)) {
+        feed.add(_feedLine('BEE-${p.code}', o, pm.color));
+      }
+    }
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+      children: [
+        _screenHeader(context,
+            title: 'SWARM INTEL', subtitle: 'MESH RELAY // ATTRIBUTED'),
+        const SizedBox(height: 18),
+        Row(
+          children: [
+            Expanded(child: _metricCard('NETWORKS SEEN', '$networks', _text)),
+            const SizedBox(width: 10),
+            Expanded(
+                child: _metricCard('ACTIVE THREATS', '$threats',
+                    threats > 0 ? _red : _text)),
+          ],
+        ),
+        const SizedBox(height: 16),
+        _StealthControl(),
+        const SizedBox(height: 18),
+        const Text('SWARM NODES',
+            style: TextStyle(fontSize: 10.5, letterSpacing: 1, color: _muted)),
+        const SizedBox(height: 8),
+        if (peers.isEmpty)
+          _emptyPanel('No peers heard yet. A second BEE in mesh range appears here.')
+        else
+          for (final p in peers) _peerRow(p),
+        const SizedBox(height: 18),
+        const Text('ATTRIBUTED OBSERVATIONS',
+            style: TextStyle(fontSize: 10.5, letterSpacing: 1, color: _muted)),
+        const SizedBox(height: 8),
+        Container(
+          decoration: BoxDecoration(
+            color: _panelDark,
+            border: Border.all(color: const Color(0xFF1C1F14)),
+            borderRadius: BorderRadius.circular(10),
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: feed.isEmpty
+                ? [
+                    const Text('no peer observations yet',
+                        style: TextStyle(fontSize: 10, color: _muted))
+                  ]
+                : feed,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _metricCard(String label, String value, Color valueColor) => Container(
+        decoration: BoxDecoration(
+          color: _panel,
+          border: Border.all(color: _border),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(label,
+                style: const TextStyle(
+                    fontSize: 9.5, letterSpacing: 1, color: _muted)),
+            const SizedBox(height: 4),
+            Text(value,
+                style: TextStyle(
+                    fontSize: 24, fontWeight: FontWeight.w800, color: valueColor)),
+          ],
+        ),
+      );
+
+  Widget _peerRow(PeerState p) {
+    final pm = _moodInfo(p.vpet?.mood);
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      decoration: BoxDecoration(
+        color: _panel,
+        border: Border.all(color: _border),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 11),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('BEE-${p.code}',
+                    style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: _text)),
+                const SizedBox(height: 2),
+                Text('${p.recordCount} obs · heard ${p.ageSeconds}s ago',
+                    style: const TextStyle(
+                        fontSize: 9.5, letterSpacing: 0.5, color: _muted)),
+              ],
+            ),
+          ),
+          Text(p.vpet == null ? '—' : pm.label,
+              style: TextStyle(
+                  fontSize: 9.5,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 0.5,
+                  color: pm.color)),
+        ],
+      ),
+    );
+  }
+
+  Widget _feedLine(String who, Observation o, Color color) {
+    String what;
+    switch (o.kind) {
+      case ObsKind.wifiAp:
+        what = 'AP ${(o.ssid?.isNotEmpty ?? false) ? '"${o.ssid}"' : o.macString}';
+      case ObsKind.wifiSta:
+        what = 'STA ${o.macString}';
+      case ObsKind.bleDev:
+        what = 'BLE ${o.macString}';
+      case ObsKind.port:
+        what = 'PORT ${o.macString}:${o.port}';
+      case ObsKind.csiEvent:
+        what = 'CSI motion';
+      case ObsKind.anomaly:
+        what = 'ANOMALY ${o.macString}';
+    }
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: RichText(
+        text: TextSpan(
+          style: const TextStyle(fontSize: 10, height: 1.4, color: Color(0xFF8EA883)),
+          children: [
+            TextSpan(
+                text: '$who ',
+                style: TextStyle(color: color, fontWeight: FontWeight.w700)),
+            TextSpan(text: what),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _emptyPanel(String msg) => Container(
+        decoration: BoxDecoration(
+          color: _panel,
+          border: Border.all(color: _border),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        padding: const EdgeInsets.all(14),
+        child: Text(msg, style: const TextStyle(fontSize: 10.5, color: _muted)),
+      );
+}
+
+// Stealth Mode: named beacon-cadence presets. Writes CFG_BEACON_MS (benign, non-gated).
+class _StealthControl extends StatelessWidget {
+  _StealthControl();
+  @override
+  Widget build(BuildContext context) {
+    final current = bee.beaconPreset;
+    return Container(
+      decoration: BoxDecoration(
+        color: _panel,
+        border: Border.all(color: _border),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Text('STEALTH MODE',
+                  style:
+                      TextStyle(fontSize: 9.5, letterSpacing: 1, color: _muted)),
+              const Spacer(),
+              Text(
+                  current == null
+                      ? 'BEACON: default'
+                      : 'BEACON: ${current.label.toUpperCase()}',
+                  style: TextStyle(
+                      fontSize: 9.5,
+                      fontWeight: FontWeight.w700,
+                      color: current == StealthPreset.dark ? _red : _green)),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final p in StealthPreset.values)
+                _presetChip(context, p, p == current),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+              current?.blurb ??
+                  'How often this BEE beacons its presence/mood to the swarm.',
+              style: const TextStyle(fontSize: 9.5, color: _muted, height: 1.4)),
+        ],
+      ),
+    );
+  }
+
+  Widget _presetChip(BuildContext context, StealthPreset p, bool active) {
+    final isDark = p == StealthPreset.dark;
+    final accent = isDark ? _red : _amber;
+    return GestureDetector(
+      onTap: () async {
+        final ok = await bee.setBeaconPreset(p);
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text(ok
+                  ? 'Beacon set: ${p.label}${isDark ? ' (mesh-silent)' : ''}'
+                  : 'Failed to set beacon cadence')));
+        }
+      },
+      child: Container(
+        decoration: BoxDecoration(
+          color: active ? accent.withValues(alpha: 0.15) : Colors.transparent,
+          border: Border.all(color: active ? accent : _border),
+          borderRadius: BorderRadius.circular(20),
+        ),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+        child: Text(p.label.toUpperCase(),
+            style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0.5,
+                color: active ? accent : _muted)),
+      ),
+    );
+  }
+}
+
+// ---- NETWORK screen (re-homed dashboard: telemetry/control/netscan + obs tabs) ----
+class _NetworkScreen extends StatelessWidget {
+  _NetworkScreen();
+  @override
+  Widget build(BuildContext context) {
     final wifi =
         _sorted(bee.observations.where((o) => o.kind != ObsKind.bleDev).toList());
     final ble =
         _sorted(bee.observations.where((o) => o.kind == ObsKind.bleDev).toList());
     return Column(
       children: [
-        // Fixed header cards (NOT const: they read bee.vpet / bee.metrics).
         Padding(
-          padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+          padding: const EdgeInsets.fromLTRB(16, 12, 8, 0),
+          child: _screenHeader(context,
+              title: 'NETWORK', subtitle: 'THIS BEE // SCANS + CONTROL'),
+        ),
+        const SizedBox(height: 8),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 0),
           child: Column(
             children: [
-              _VpetCard(),
-              const SizedBox(height: 8),
               _TelemetryCard(),
               const SizedBox(height: 8),
               const _ControlCard(),
@@ -297,8 +1106,8 @@ class _Dashboard extends StatelessWidget {
             child: Column(
               children: [
                 TabBar(
-                  indicatorColor: _honey,
-                  labelColor: _honey,
+                  indicatorColor: _amber,
+                  labelColor: _amber,
                   tabs: [
                     Tab(text: '📶 WiFi (${wifi.length})'),
                     Tab(text: '🅱️ BLE (${ble.length})'),
@@ -326,7 +1135,6 @@ class _Dashboard extends StatelessWidget {
           : b.rssi.compareTo(a.rssi));
 }
 
-// A scrollable list of observations for one tab.
 class _ObsList extends StatelessWidget {
   final List<Observation> items;
   final String empty;
@@ -345,10 +1153,8 @@ class _ObsList extends StatelessWidget {
   }
 }
 
-// Live netscan run banner: turns the otherwise-invisible connect→scan→result path into
-// something the operator can see. Fed by bee.netscanStatus (BEE00105 notifications).
 class _NetscanStatusCard extends StatelessWidget {
-  _NetscanStatusCard(); // non-const: reads bee.netscanStatus
+  _NetscanStatusCard();
   @override
   Widget build(BuildContext context) {
     final s = bee.netscanStatus;
@@ -364,13 +1170,13 @@ class _NetscanStatusCard extends StatelessWidget {
             width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2));
         title = 'Joining "${s.ssid}"…';
         subtitle = 'associating + DHCP';
-        tint = _honey;
+        tint = _amber;
       case NetscanState.scanning:
         leading = const SizedBox(
             width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2));
         title = 'Scanning "${s.ssid}"…';
         subtitle = '${s.hasIp ? '${s.ip}  ·  ' : ''}$counts so far';
-        tint = _honey;
+        tint = _amber;
       case NetscanState.done:
         final aborted = s.reason == NetscanReason.aborted;
         leading = Icon(aborted ? Icons.stop_circle : Icons.check_circle,
@@ -428,45 +1234,8 @@ String _netscanReasonText(NetscanReason r) {
   }
 }
 
-class _VpetCard extends StatelessWidget {
-  _VpetCard(); // non-const: reads bee.vpet
-  @override
-  Widget build(BuildContext context) {
-    final v = bee.vpet;
-    return Card(
-      child: ListTile(
-        leading: Text(_moodEmoji(v?.mood), style: const TextStyle(fontSize: 32)),
-        title: Text('Mood: ${v?.mood.name ?? '—'}${v?.stasis == true ? '  (amber)' : ''}'),
-        subtitle: v == null
-            ? const Text('waiting for vpet stats…')
-            : Text('ALERT ${v.alertness}  ·  THREAT ${v.threat}  ·  '
-                'COURAGE ${v.courage}  ·  RESONANCE ${v.resonance}'),
-        trailing: FilledButton.tonal(onPressed: bee.petBee, child: const Text('Pet')),
-      ),
-    );
-  }
-
-  String _moodEmoji(VpetMood? m) {
-    switch (m) {
-      case VpetMood.fierce:
-        return '😤';
-      case VpetMood.agitated:
-        return '😠';
-      case VpetMood.alert:
-        return '👀';
-      case VpetMood.curious:
-        return '🤔';
-      case VpetMood.calm:
-        return '😌';
-      case VpetMood.dormant:
-      case null:
-        return '😴';
-    }
-  }
-}
-
 class _TelemetryCard extends StatelessWidget {
-  _TelemetryCard(); // non-const: reads bee.metrics / bee.radioStatus
+  _TelemetryCard();
   @override
   Widget build(BuildContext context) {
     final m = bee.metrics;
@@ -537,8 +1306,6 @@ class _ObsTile extends StatelessWidget {
   const _ObsTile(this.o);
   @override
   Widget build(BuildContext context) {
-    // Any WiFi AP is a netscan target: tap it to join + port-scan that network. Hidden
-    // APs (no SSID in the beacon) are tappable too — the picker collects the name.
     final named = o.ssid?.isNotEmpty ?? false;
     final tappable = o.kind == ObsKind.wifiAp;
     final title = named
@@ -555,7 +1322,7 @@ class _ObsTile extends StatelessWidget {
               children: [
                 if (o.rssi != 0) Text('${o.rssi}'),
                 const SizedBox(width: 6),
-                const Icon(Icons.travel_explore, size: 18, color: _honey),
+                const Icon(Icons.travel_explore, size: 18, color: _amber),
               ],
             )
           : (o.rssi != 0 ? Text('${o.rssi}') : null),

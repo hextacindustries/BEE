@@ -17,8 +17,12 @@ typedef enum : uint8_t {
   TLV_PORT = 0x04,  // mac[6] port(u16) proto(u8)
   TLV_CSI  = 0x05,  // mac[6] doppler_cq(i16)
   TLV_ANOM = 0x06,  // mac[6] flags(u16)
-  TLV_MOOD = 0x10,  // mood(u8) alert(u8) threat(u8) courage(u8) reson(u8) stasis(u8)
+  TLV_MOOD = 0x10,  // mood(u8) forage(u8) alert(u8) bond(u8) reson(u8) stasis(u8)
   TLV_STAT = 0x11,  // reserved (stats currently fold into TLV_MOOD)
+  TLV_ORIGIN = 0x20,  // origin_id(u16) — attribution marker: records that follow in this
+                      //   scan-stream area belong to this origin until the next marker.
+                      //   Absent = origin 0 (this BEE). A decoder that ignores 0x20 still
+                      //   parses (forward-compatible). ble_bridge-only today; harmless on mesh.
 } tlv_type_t;
 
 // Append one observation as a TLV record at buf (cap = bytes free there). Returns
@@ -38,3 +42,8 @@ uint16_t tlv_decode_obs(const uint8_t* buf, uint16_t avail, bee_observation_t* o
 // tlv_decode_obs. *produced true when v was filled.
 uint16_t tlv_encode_vpet(const vpet_evt_t* v, uint8_t* buf, uint16_t cap);
 uint16_t tlv_decode_vpet(const uint8_t* buf, uint16_t avail, vpet_evt_t* v, bool* produced);
+
+// Attribution marker (TLV_ORIGIN): emit into the scan-stream area when the origin of the
+// records being forwarded changes. value = origin_id(u16, little-endian). Returns bytes
+// written, or 0 if it would not fit (caller flushes + retries, same contract as _obs).
+uint16_t tlv_encode_origin(uint16_t origin_id, uint8_t* buf, uint16_t cap);

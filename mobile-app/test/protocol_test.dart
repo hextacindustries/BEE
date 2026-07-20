@@ -63,18 +63,40 @@ void main() {
       expect(o.dopplerCq, -100);
     });
 
-    test('TLV_MOOD: mood + 4 stats + stasis', () {
+    test('TLV_MOOD: mood + 4 stats (forage/alertness/bond/reson) + stasis', () {
+      // byte order (tlv_encode_vpet): mood, forage, alertness, bond, resonance, stasis.
       final rec = Uint8List.fromList([
         0x10, 0x06, //
-        0x03, 0x32, 0x28, 0x1E, 0x14, 0x00, // ALERT, 50,40,30,20, stasis=0
+        0x03, 0x32, 0x28, 0x1E, 0x14, 0x00, // ALERT, forage50, alert40, bond30, reson20
       ]);
       final v = decodeTlv(rec, 0).vpet!;
       expect(v.mood, VpetMood.alert);
-      expect(v.alertness, 50);
-      expect(v.threat, 40);
-      expect(v.courage, 30);
+      expect(v.forage, 50);
+      expect(v.alertness, 40);
+      expect(v.bond, 30);
       expect(v.resonance, 20);
       expect(v.stasis, false);
+      expect(v.originId, 0); // no marker → local
+    });
+
+    test('TLV_ORIGIN marker sets the current origin for the walker', () {
+      // type=0x20 len=2 value=0xA524 (LE) → origin 0x24A5.
+      final rec = Uint8List.fromList([0x20, 0x02, 0xA5, 0x24]);
+      final r = decodeTlv(rec, 0);
+      expect(r.consumed, 4);
+      expect(r.originMarker, 0x24A5);
+      expect(r.obs, isNull);
+      expect(r.vpet, isNull);
+    });
+
+    test('decodeTlv stamps the passed origin onto produced records', () {
+      final rec = Uint8List.fromList([
+        0x02, 0x08, // TLV_STA
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xC4, 0x06,
+      ]);
+      final o = decodeTlv(rec, 0, origin: 0x1234).obs!;
+      expect(o.originId, 0x1234);
+      expect(o.isPeer, true);
     });
 
     test('unknown type is consumed and skipped, not fatal', () {
@@ -88,6 +110,23 @@ void main() {
     test('truncated record stops the parse (consumed==0)', () {
       final rec = Uint8List.fromList([0x01, 0x0D, 0xAA]); // claims 13, has 1
       expect(decodeTlv(rec, 0).consumed, 0);
+    });
+
+    test('decodeTlvArea attributes records to origin markers (default 0 first)', () {
+      // local STA (no marker → origin 0), then ORIGIN 0xBEEF, then a peer STA + peer MOOD.
+      final area = Uint8List.fromList([
+        0x02, 0x08, 0x0A, 0, 0, 0, 0, 0, 0xC4, 0x01, // local STA
+        0x20, 0x02, 0xEF, 0xBE, //                     ORIGIN 0xBEEF
+        0x02, 0x08, 0x0B, 0, 0, 0, 0, 0, 0xC0, 0x06, // peer STA
+        0x10, 0x06, 0x02, 0x10, 0x20, 0x30, 0x40, 0x00, // peer MOOD (CURIOUS)
+      ]);
+      final batch = decodeTlvArea(area);
+      expect(batch.observations.length, 2);
+      expect(batch.observations[0].originId, 0); // before any marker
+      expect(batch.observations[1].originId, 0xBEEF); // after marker
+      expect(batch.vpets.length, 1);
+      expect(batch.vpets.first.originId, 0xBEEF);
+      expect(batch.vpets.first.isPeer, true);
     });
   });
 

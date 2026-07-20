@@ -22,6 +22,10 @@ class Observation {
   final int channel;
   final int flags;
 
+  // Provenance: which BEE sensed this. 0 = the connected BEE (local); non-zero = a swarm
+  // peer, attributed by a TLV_ORIGIN marker in the ScanStream (see protocol/tlv.dart).
+  final int originId;
+
   // kind-specific
   final String? ssid; // wifiAp
   final int? port; // port
@@ -35,12 +39,15 @@ class Observation {
     this.rssi = 0,
     this.channel = 0,
     this.flags = 0,
+    this.originId = 0,
     this.ssid,
     this.port,
     this.proto,
     this.appearance,
     this.dopplerCq,
   });
+
+  bool get isPeer => originId != 0;
 
   bool get isEncrypted => (flags & ObsFlags.encrypted) != 0;
   bool get isHidden => (flags & ObsFlags.hidden) != 0;
@@ -72,22 +79,60 @@ class Observation {
 }
 
 /// VPet mood/stats — mirror of vpet_evt_t (evt.h), carried as a TLV_MOOD record.
+/// The 4 stats each map 1:1 to a real driver (firmware mod/vpet):
+///   forage←discoveries · alertness←danger · bond←operator care · resonance←swarm proximity.
 enum VpetMood { dormant, calm, curious, alert, agitated, fierce }
 
 class VpetState {
   final VpetMood mood;
-  final int alertness; // 0..100
-  final int threat;
-  final int courage;
-  final int resonance;
+  final int forage; // 0..100  ordinary discoveries
+  final int alertness; // 0..100  danger (anomaly/CSI/rogue)
+  final int bond; // 0..100  operator care (anti-farmed)
+  final int resonance; // 0..100  swarm proximity + contagion
   final bool stasis; // amber/dormant
+
+  // 0 = the connected BEE; non-zero = a swarm peer (attributed via TLV_ORIGIN).
+  final int originId;
 
   const VpetState({
     required this.mood,
+    required this.forage,
     required this.alertness,
-    required this.threat,
-    required this.courage,
+    required this.bond,
     required this.resonance,
     required this.stasis,
+    this.originId = 0,
   });
+
+  bool get isPeer => originId != 0;
+
+  static const zero = VpetState(
+    mood: VpetMood.calm,
+    forage: 0,
+    alertness: 0,
+    bond: 0,
+    resonance: 0,
+    stasis: false,
+  );
+
+  /// One-line honest "why": names the dominant stat driving the current mood, so the UI can
+  /// explain the mood string instead of faking mood = avg(stats).
+  String get why {
+    if (stasis) return 'dormant — encased in amber, no activity';
+    switch (mood) {
+      case VpetMood.fierce:
+      case VpetMood.agitated:
+        return 'high alertness — danger nearby';
+      case VpetMood.alert:
+        return 'alertness rising — something noticed';
+      case VpetMood.curious:
+        return 'foraging — new signals discovered';
+      case VpetMood.calm:
+        return bond >= forage && bond >= alertness
+            ? 'settled — well tended'
+            : 'calm — quiet airwaves';
+      case VpetMood.dormant:
+        return 'dormant — encased in amber';
+    }
+  }
 }

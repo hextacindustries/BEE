@@ -60,6 +60,7 @@ static TaskHandle_t  s_task;
 static uint16_t      s_my_id;
 static uint16_t      s_tx_seq;
 static uint8_t       s_max_relay_depth = 3;
+static uint32_t      s_beacon_ms = BEACON_MS_NORMAL;  // Stealth Mode: 0 = Dark = originate nothing
 
 // pending local records, batched into one frame
 static uint8_t  s_pl[TX_PAYLOAD_MAX];
@@ -199,9 +200,12 @@ static void gossip_task(void*) {
     while (xQueueReceive(s_sub, &e, 0) == pdTRUE) {
       if (e.topic == TOPIC_CONFIG) {
         if (e.u.config.key == CFG_MAX_RELAY_DEPTH) s_max_relay_depth = (uint8_t)e.u.config.value;
+        else if (e.u.config.key == CFG_BEACON_MS)  s_beacon_ms = (uint32_t)e.u.config.value;
         continue;
       }
       if (e.origin_id != 0) continue;                  // only originate locally-sourced state
+      if (s_beacon_ms == 0) continue;                  // Stealth Dark: originate no frames (still
+                                                       //   listens + relays; phone GATT unaffected)
       if (e.topic == TOPIC_OBSERVATION) queue_local(&e.u.obs);
       else if (e.topic == TOPIC_VPET)   queue_local_vpet(&e.u.vpet);
     }
@@ -223,6 +227,7 @@ static bool gossip_init(void) {
   esp_wifi_get_mac(WIFI_IF_STA, mac);
   s_my_id = (mac[4] << 8) | mac[5];
   s_max_relay_depth = (uint8_t)config_get_u32(CFG_MAX_RELAY_DEPTH, 3);
+  s_beacon_ms = config_get_u32(CFG_BEACON_MS, BEACON_MS_NORMAL);
 
   xTaskCreatePinnedToCore(gossip_task, "gossip", 4096, NULL, 5, &s_task, 1);
   ESP_LOGI(TAG, "init ok id=%04X relay_depth=%u", s_my_id, s_max_relay_depth);

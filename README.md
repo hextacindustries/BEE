@@ -17,7 +17,7 @@ A modular, open-source security/recon tool disguised as a gamified "bee waifu" v
 - 🕸️ **CSI motion detection** — WiFi tripwire using AP beacon signals
 - 🐝 **Gossip mesh** — ESP-NOW distributed intelligence sharing (ESP-NOW)
 - 🔐 **Encrypted messaging** — Meshtastic-style routable encryption with QR code pairing
-- 💕 **VPet system** — gamified personality with Alertness, Threat Sense, Courage, Resonance stats (no permadeath)
+- 💕 **VPet system** — gamified personality with Forage, Alertness, Bond, Resonance stats, each tied 1:1 to real telemetry (no permadeath)
 - 📱 **Mobile app** — BLE Queen Bee controller with network visualization and swarm status
 
 ### Post-Launch (v1.1+)
@@ -36,9 +36,9 @@ A modular, open-source security/recon tool disguised as a gamified "bee waifu" v
 - WIO SX1262 LoRa module (extends mesh range; graceful degradation if absent)
 
 **Specs:**
-- 8MB PSRAM, 16MB Flash
+- 8MB PSRAM, 8MB Flash
 - Dual-core processor
-- Built-in WiFi 6 + Bluetooth 5.0
+- Built-in WiFi (2.4 GHz 802.11 b/g/n) + Bluetooth 5.0 LE
 - ~2–4 hours continuous scanning (depends on battery size and power mode)
 
 ---

@@ -39,6 +39,8 @@ static volatile bool         s_connected;
 static uint8_t  s_payload[BLE_MTU];   // TLV area of the current chunk
 static uint16_t s_plen;
 static uint8_t  s_chunk_seq;
+static uint16_t s_cur_origin;         // origin the records in this chunk belong to so far
+                                      //   (TLV_ORIGIN attribution; 0 = this BEE, per-chunk default)
 
 static uint16_t crc16(const uint8_t* d, uint16_t n) {
   uint16_t c = 0xFFFF;
@@ -58,7 +60,9 @@ static uint16_t tlv_room(void) {
 }
 
 static void flush_chunk(void) {
-  if (!s_connected || s_plen == 0) { s_plen = 0; return; }
+  // Each chunk parses standalone, so attribution resets per chunk: the phone assumes origin 0
+  // until the first TLV_ORIGIN marker. Reset s_cur_origin here so the next chunk re-emits one.
+  if (!s_connected || s_plen == 0) { s_plen = 0; s_cur_origin = 0; return; }
   uint8_t frame[BLE_MTU + 8];
   uint16_t crc = crc16(s_payload, s_plen);
   frame[0] = CHUNK_MORE;               // continuous stream, unknown total
@@ -69,18 +73,50 @@ static void flush_chunk(void) {
   s_scanstream->setValue(frame, 6 + s_plen);
   s_scanstream->notify();
   s_plen = 0;
+  s_cur_origin = 0;
 }
 
-static void add_obs(const bee_observation_t* o) {
+// Emit a TLV_ORIGIN marker so records that follow are attributed to `origin`. Only needed
+// when the origin changes; local records (origin 0 at chunk start) need none.
+static void emit_origin_marker(uint16_t origin) {
+  uint16_t room = tlv_room();
+  uint16_t w = tlv_encode_origin(origin, s_payload + s_plen, room - s_plen);
+  if (w == 0) { flush_chunk(); w = tlv_encode_origin(origin, s_payload + s_plen, room - s_plen); }
+  s_plen += w;
+  s_cur_origin = origin;
+}
+static void ensure_origin(uint16_t origin) {
+  if (origin != s_cur_origin) emit_origin_marker(origin);
+}
+
+static void add_obs(uint16_t origin, const bee_observation_t* o) {
+  ensure_origin(origin);
   uint16_t room = tlv_room();
   uint16_t w = tlv_encode_obs(o, s_payload + s_plen, room - s_plen);
-  if (w == 0) { flush_chunk(); w = tlv_encode_obs(o, s_payload + s_plen, room - s_plen); }
+  if (w == 0) {                        // didn't fit → flush, re-mark the origin, retry
+    flush_chunk(); ensure_origin(origin);
+    w = tlv_encode_obs(o, s_payload + s_plen, room - s_plen);
+  }
+  s_plen += w;
+}
+
+// Peer moods (origin != 0) ride the ScanStream as attributed TLV_MOOD records, so the phone
+// can show each swarm member's real mood in Swarm Intel. This BEE's own mood goes to the
+// dedicated VPet Stats characteristic instead (notify_vpet) — that's the ring on the app.
+static void add_vpet(uint16_t origin, const vpet_evt_t* v) {
+  ensure_origin(origin);
+  uint16_t room = tlv_room();
+  uint16_t w = tlv_encode_vpet(v, s_payload + s_plen, room - s_plen);
+  if (w == 0) {
+    flush_chunk(); ensure_origin(origin);
+    w = tlv_encode_vpet(v, s_payload + s_plen, room - s_plen);
+  }
   s_plen += w;
 }
 
 static void notify_vpet(const vpet_evt_t* v) {
   if (!s_connected) return;
-  uint8_t b[6] = { v->mood, v->alertness, v->threat, v->courage, v->resonance, v->stasis };
+  uint8_t b[6] = { v->mood, v->forage, v->alertness, v->bond, v->resonance, v->stasis };
   s_vpet_stats->setValue(b, 6); s_vpet_stats->notify();
 }
 
@@ -116,8 +152,11 @@ static void ble_task(void*) {
   uint32_t last_flush = 0, last_tel = 0;
   for (;;) {
     if (xQueueReceive(s_sub, &e, pdMS_TO_TICKS(100)) == pdTRUE) {
-      if (e.topic & TOPIC_OBSERVATION) add_obs(&e.u.obs);   // local + peer scans → phone
-      else if ((e.topic & TOPIC_VPET) && e.origin_id == 0) notify_vpet(&e.u.vpet);
+      if (e.topic & TOPIC_OBSERVATION) add_obs(e.origin_id, &e.u.obs);  // local + peer scans → phone
+      else if (e.topic & TOPIC_VPET) {
+        if (e.origin_id == 0) notify_vpet(&e.u.vpet);       // this BEE → dedicated ring char
+        else add_vpet(e.origin_id, &e.u.vpet);              // peer mood → attributed scan-stream record
+      }
       else if (e.topic & TOPIC_STATUS) notify_netscan_status(&e.u.ns_status);  // netscan progress/outcome
     }
     uint32_t now = millis();
@@ -128,7 +167,7 @@ static void ble_task(void*) {
 
 // ---- GATT callbacks ---------------------------------------------------------
 class SrvCb : public NimBLEServerCallbacks {
-  void onConnect(NimBLEServer*, ble_gap_conn_desc*) override { s_connected = true; s_chunk_seq = 0; s_plen = 0; }
+  void onConnect(NimBLEServer*, ble_gap_conn_desc*) override { s_connected = true; s_chunk_seq = 0; s_plen = 0; s_cur_origin = 0; }
   void onDisconnect(NimBLEServer*) override { s_connected = false; NimBLEDevice::startAdvertising(); }
 };
 

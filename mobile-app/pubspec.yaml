@@ -65,10 +65,14 @@ flutter:
   # the material Icons class.
   uses-material-design: true
 
-  # To add assets to your application, add an assets section, like this:
-  # assets:
-  #   - images/a_dot_burr.jpeg
-  #   - images/a_dot_ham.jpeg
+  assets:
+    - assets/jooubachi.png
+    - assets/hachi.png
+
+  # The VPET/SWARM screens want a terminal-mono feel (mockup used JetBrains Mono). We use
+  # the platform monospace family rather than vendoring a ttf — no asset-licensing burden for
+  # the open-source giveaway. To pin JetBrains Mono later, drop the OFL ttf in assets/fonts/
+  # and declare a `fonts:` family here.
 
   # An image asset can refer to one or more resolution-specific "variants", see
   # https://flutter.dev/to/resolution-aware-images
