@@ -32,8 +32,31 @@ class BeeGatt {
   static final chrVpetStats = _bee('BEE00401'); // notify/read: 6 bytes (mood + 4 stats + stasis)
   static final chrVpetInteract = _bee('BEE00402'); // write: any bytes = a pet
 
-  // The name the firmware advertises (ble_bridge: NimBLEDevice::init("BEE")).
-  static const advertisedName = 'BEE';
+  // The firmware advertises "BEE-XXXXXX" (ble_bridge: adv->setName), where XXXXXX is
+  // the last 3 bytes of the BT MAC. Match on this prefix, not an exact string.
+  static const advertisedNamePrefix = 'BEE';
+}
+
+/// Per-unit BEE identity. The 6-hex code is stable hardware identity (last 3 MAC
+/// bytes); a nickname is layered on top phone-side. Sourced from the advertised
+/// name when present, else derived from the remoteId MAC (Android exposes it).
+class BeeId {
+  BeeId._();
+
+  static final _fromName = RegExp(r'^BEE[-_ ]?([0-9A-Fa-f]{6})$', caseSensitive: false);
+
+  /// "38A496" from adv name "BEE-38A496", else from a MAC like "DC:B4:D9:38:A4:96".
+  static String code({String advName = '', String id = ''}) {
+    final m = _fromName.firstMatch(advName.trim());
+    if (m != null) return m.group(1)!.toUpperCase();
+    final hex = id.replaceAll(RegExp('[:-]'), '');
+    if (hex.length >= 6) return hex.substring(hex.length - 6).toUpperCase();
+    return '??????';
+  }
+
+  /// Canonical label with no nickname, e.g. "BEE-38A496".
+  static String label({String advName = '', String id = ''}) =>
+      'BEE-${code(advName: advName, id: id)}';
 }
 
 // ScanStream chunk header flags (§7.2 byte 0) — mirrors ble_uuids.h.

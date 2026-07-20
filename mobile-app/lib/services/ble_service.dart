@@ -7,6 +7,7 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../protocol/gatt.dart';
 import '../protocol/chunk.dart';
@@ -19,8 +20,11 @@ enum LinkState { idle, scanning, connecting, connected, disconnected }
 class ScannedBee {
   final BluetoothDevice device;
   final int rssi;
-  ScannedBee(this.device, this.rssi);
+  final String advName; // advertised name captured at scan time ("BEE-XXXXXX")
+  ScannedBee(this.device, this.rssi, {this.advName = ''});
   String get id => device.remoteId.str;
+  /// Stable 6-hex hardware code (from the advertised name, else the MAC).
+  String get code => BeeId.code(advName: advName, id: id);
 }
 
 class BleService extends ChangeNotifier {
@@ -32,7 +36,51 @@ class BleService extends ChangeNotifier {
       _found.values.toList()..sort((a, b) => b.rssi.compareTo(a.rssi));
 
   BluetoothDevice? _device;
-  String? get connectedName => _device?.platformName;
+  String _connectedAdvName = '';
+  String? get connectedId => _device?.remoteId.str;
+
+  // ---- phone-local nicknames ({remoteId -> name}) ---------------------------
+  // Names live on this phone only. Cross-Queen/device-stored identity needs BLE
+  // bonding+auth first (any phone can currently control any BEE) — a later feature.
+  final Map<String, String> _nicknames = {};
+  static const _nickPrefix = 'nick:';
+
+  Future<void> loadNicknames() async {
+    final prefs = await SharedPreferences.getInstance();
+    for (final k in prefs.getKeys()) {
+      if (k.startsWith(_nickPrefix)) {
+        final v = prefs.getString(k);
+        if (v != null && v.isNotEmpty) _nicknames[k.substring(_nickPrefix.length)] = v;
+      }
+    }
+    notifyListeners();
+  }
+
+  String? nicknameFor(String id) => _nicknames[id];
+
+  /// Display label: "Nickname (BEE-XXXXXX)" if named, else "BEE-XXXXXX".
+  String labelFor(String id, {String advName = ''}) {
+    final code = BeeId.code(advName: advName, id: id);
+    final nick = _nicknames[id];
+    return (nick != null && nick.isNotEmpty) ? '$nick (BEE-$code)' : 'BEE-$code';
+  }
+
+  Future<void> setNickname(String id, String? name) async {
+    final prefs = await SharedPreferences.getInstance();
+    final trimmed = name?.trim() ?? '';
+    if (trimmed.isEmpty) {
+      _nicknames.remove(id);
+      await prefs.remove('$_nickPrefix$id');
+    } else {
+      _nicknames[id] = trimmed;
+      await prefs.setString('$_nickPrefix$id', trimmed);
+    }
+    notifyListeners();
+  }
+
+  /// Label for the currently-connected BEE (uses the name we saw while scanning).
+  String get connectedLabel =>
+      _device == null ? '—' : labelFor(_device!.remoteId.str, advName: _connectedAdvName);
 
   // Live decoded state surfaced to the UI.
   final Map<String, Observation> _obs = {}; // keyed by "kind:mac"
@@ -58,18 +106,20 @@ class BleService extends ChangeNotifier {
     _scanSub = FlutterBluePlus.scanResults.listen((results) {
       for (final r in results) {
         // Names can arrive with stray whitespace / null padding, and platformName is
-        // often empty pre-connect — normalize before comparing.
+        // often empty pre-connect — normalize before comparing. Every BEE now
+        // advertises "BEE-XXXXXX", so match the "BEE" prefix, not an exact string.
         final name = r.device.platformName.trim();
         final advName = r.advertisementData.advName.trim();
-        final want = BeeGatt.advertisedName.toLowerCase();
+        final prefix = BeeGatt.advertisedNamePrefix.toLowerCase();
         // Also surface anything advertising our Control service UUID (covers platforms
         // that hide the name pre-connect).
         final advertisesControl = r.advertisementData.serviceUuids
             .any((g) => g.str128.toLowerCase() == BeeGatt.svcControl.toLowerCase());
-        if (name.toLowerCase() == want ||
-            advName.toLowerCase() == want ||
+        if (name.toLowerCase().startsWith(prefix) ||
+            advName.toLowerCase().startsWith(prefix) ||
             advertisesControl) {
-          _found[r.device.remoteId.str] = ScannedBee(r.device, r.rssi);
+          _found[r.device.remoteId.str] = ScannedBee(r.device, r.rssi,
+              advName: advName.isNotEmpty ? advName : name);
         }
       }
       notifyListeners();
@@ -86,9 +136,10 @@ class BleService extends ChangeNotifier {
   }
 
   // ---- connect / discover ---------------------------------------------------
-  Future<void> connect(BluetoothDevice device) async {
+  Future<void> connect(BluetoothDevice device, {String advName = ''}) async {
     await stopScan();
     _device = device;
+    _connectedAdvName = advName;
     _setLink(LinkState.connecting);
 
     _connSub?.cancel();

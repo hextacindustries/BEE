@@ -8,7 +8,9 @@
 #include <NimBLEDevice.h>
 #include <Arduino.h>
 #include <string.h>
+#include <stdio.h>
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "core/module.h"
 #include "core/bus.h"
 #include "core/config.h"
@@ -217,7 +219,15 @@ static bool ble_init(void) {
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
   adv->addServiceUUID(UUID_SVC_CONTROL);
   adv->addServiceUUID(UUID_SVC_SCANDATA);
-  adv->setName("BEE");
+  // Advertise a per-unit identity: "BEE-XXXXXX" from the last 3 bytes of the BT MAC
+  // (= the BLE advertising address the phone sees as remoteId). Deterministic, no
+  // storage — this is stable hardware identity; the phone layers a nickname on top.
+  uint8_t mac[6] = {0};
+  esp_read_mac(mac, ESP_MAC_BT);
+  char name[16];
+  snprintf(name, sizeof name, "BEE-%02X%02X%02X", mac[3], mac[4], mac[5]);
+  adv->setName(name);
+  ESP_LOGI(TAG, "advertising as %s", name);
   return true;
 }
 

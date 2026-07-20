@@ -14,9 +14,39 @@ import 'services/ble_service.dart';
 import 'protocol/wire.dart';
 import 'models/observation.dart';
 
-void main() => runApp(const QueenApp());
+void main() {
+  runApp(const QueenApp());
+  bee.loadNicknames(); // restore phone-local BEE names ({remoteId -> nickname})
+}
 
 final bee = BleService();
+
+// Rename a BEE (phone-local). Returns via the nickname store, which notifies the UI.
+// Cancel → null (no change); Clear → '' (remove name); Save → the entered text.
+Future<void> _renameBee(BuildContext context, String id, String? current) async {
+  final controller = TextEditingController(text: current ?? '');
+  final result = await showDialog<String>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('Rename BEE'),
+      content: TextField(
+        controller: controller,
+        autofocus: true,
+        decoration: const InputDecoration(hintText: 'e.g. Hive Alpha'),
+        onSubmitted: (v) => Navigator.pop(ctx, v),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+        if ((current ?? '').isNotEmpty)
+          TextButton(onPressed: () => Navigator.pop(ctx, ''), child: const Text('Clear')),
+        FilledButton(
+            onPressed: () => Navigator.pop(ctx, controller.text),
+            child: const Text('Save')),
+      ],
+    ),
+  );
+  if (result != null) await bee.setNickname(id, result);
+}
 
 const _honey = Color(0xFFFFC107);
 const _ink = Color(0xFF1A1A1A);
@@ -52,9 +82,18 @@ class HomeScreen extends StatelessWidget {
         final connected = bee.link == LinkState.connected;
         return Scaffold(
           appBar: AppBar(
-            title: Text('🐝 Queen  ·  ${bee.link.name}'),
+            title: Text(
+              connected ? '🐝  ${bee.connectedLabel}' : '🐝 Queen  ·  ${bee.link.name}',
+            ),
             backgroundColor: Colors.transparent,
             actions: [
+              if (connected && bee.connectedId != null)
+                IconButton(
+                  icon: const Icon(Icons.edit, size: 20),
+                  tooltip: 'Rename BEE',
+                  onPressed: () => _renameBee(
+                      context, bee.connectedId!, bee.nicknameFor(bee.connectedId!)),
+                ),
               if (bee.batteryPct != null)
                 Padding(
                   padding: const EdgeInsets.only(right: 12),
@@ -108,10 +147,20 @@ class _ScanList extends StatelessWidget {
         for (final b in bee.found)
           ListTile(
             leading: const Text('🐝', style: TextStyle(fontSize: 24)),
-            title: Text(b.device.platformName.isEmpty ? 'BEE' : b.device.platformName),
+            title: Text(bee.labelFor(b.id, advName: b.advName)),
             subtitle: Text(b.id),
-            trailing: Text('${b.rssi} dBm'),
-            onTap: () => bee.connect(b.device),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text('${b.rssi} dBm'),
+                IconButton(
+                  icon: const Icon(Icons.edit, size: 18),
+                  tooltip: 'Rename',
+                  onPressed: () => _renameBee(context, b.id, bee.nicknameFor(b.id)),
+                ),
+              ],
+            ),
+            onTap: () => bee.connect(b.device, advName: b.advName),
           ),
       ],
     );

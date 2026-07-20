@@ -39,6 +39,9 @@ dependencies:
   # release and carries the full API this app uses.
   flutter_blue_plus: ^1.36.8
   flutter_riverpod: ^3.3.2
+  # Phone-local BEE nicknames ({remoteId -> name}). Names live on this phone only;
+  # device-stored/bonded identity is a later feature (needs BLE auth — see memory).
+  shared_preferences: ^2.3.2
 
 dev_dependencies:
   flutter_test:
