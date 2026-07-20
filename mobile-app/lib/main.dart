@@ -320,6 +320,7 @@ class _ConnectedShellState extends State<_ConnectedShell> {
     final body = switch (_tab) {
       0 => _HiveScreen(onOpenTasks: () => setState(() => _tab = 2)),
       1 => _SwarmScreen(),
+      3 => _StingerScreen(),
       _ => _NetworkScreen(),
     };
     return Scaffold(
@@ -419,8 +420,9 @@ class _BottomNav extends StatelessWidget {
           item('HIVE', 0),
           item('SWARM', 1),
           item('NETWORK', 2),
-          item('CHAT', 3, live: false),
-          item('SETTINGS', 4, live: false),
+          item('STINGER', 3),
+          item('CHAT', 4, live: false),
+          item('SETTINGS', 5, live: false),
         ],
       ),
     );
@@ -1669,11 +1671,8 @@ class _ControlCard extends StatefulWidget {
 }
 
 class _ControlCardState extends State<_ControlCard> {
-  // Netscan run-state is authoritative from the BEE (netscanStatus notifications).
-  // BadUSB has no status characteristic, so its toggle is optimistic/local: a payload
-  // is short-lived and the operator can always tap again.
-  bool _badusbRunning = false;
-
+  // Netscan run-state is authoritative from the BEE (netscanStatus notifications). The
+  // offensive controls (Deauth / BadUSB) moved to their own STINGER tab, behind the arm gate.
   @override
   Widget build(BuildContext context) {
     final scanning = bee.netscanStatus?.inProgress ?? false;
@@ -1691,18 +1690,6 @@ class _ControlCardState extends State<_ControlCard> {
               idleIcon: Icons.travel_explore,
               onTap: () => bee.sendCommand(
                   scanning ? BeeCommand.netscanStop : BeeCommand.netscanStart),
-            ),
-            _toggle(
-              running: _badusbRunning,
-              idleLabel: 'BadUSB run',
-              runningLabel: 'Stop payload',
-              idleIcon: Icons.keyboard,
-              onTap: () {
-                final run = !_badusbRunning;
-                bee.sendCommand(
-                    run ? BeeCommand.badusbRun : BeeCommand.badusbStop);
-                setState(() => _badusbRunning = run);
-              },
             ),
           ],
         ),
@@ -1727,6 +1714,369 @@ class _ControlCardState extends State<_ControlCard> {
       label: Text(running ? runningLabel : idleLabel),
     );
   }
+}
+
+// ---- STINGER screen ---------------------------------------------------------
+// The offensive surface: Deauth (real 802.11 TX) + BadUSB (HID injection). Both ride BLE as
+// FIRE/RUN *orders*, but only take effect once the BEE is ARMED by its onboard BOOT button — a
+// physically-present operator. The arm gate itself is NEVER settable over BLE (firmware refuses
+// it); this screen only *reads* the arm state (Status characteristic byte 2) and won't send an
+// order it already knows the BEE will bounce.
+const _broadcastMac = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+
+class _StingerScreen extends StatefulWidget {
+  _StingerScreen();
+  @override
+  State<_StingerScreen> createState() => _StingerScreenState();
+}
+
+class _StingerScreenState extends State<_StingerScreen> {
+  Observation? _target; // chosen deauth target AP (from the scan tables)
+  int _count = 8; // frames per burst; the firmware hard-caps at 8
+  bool _badusbRunning = false; // optimistic local toggle (badusb has no status char)
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 8, 0),
+          child: _screenHeader(context,
+              title: 'STINGER', subtitle: 'OFFENSIVE // ARM ON DEVICE'),
+        ),
+        const SizedBox(height: 8),
+        Expanded(
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 20),
+            children: [
+              _armBanner(),
+              const SizedBox(height: 10),
+              _deauthCard(context),
+              const SizedBox(height: 10),
+              _badusbCard(),
+              const SizedBox(height: 12),
+              _footerNote(),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  // ---- arm-state banner (honest: physical-only) -----------------------------
+  Widget _armBanner() {
+    final Color c;
+    final IconData icon;
+    final String head, sub;
+    if (!bee.reportsArmState) {
+      c = _muted;
+      icon = Icons.help_outline;
+      head = 'ARM STATE UNKNOWN';
+      sub = "This BEE's firmware doesn't report arm state. Orders still only fire once it's "
+          'armed locally.';
+    } else if (bee.deauthArmed || bee.badusbArmed) {
+      c = _red;
+      icon = Icons.bolt;
+      head = 'WEAPONS ARMED';
+      sub = 'Deauth ${bee.deauthArmed ? "HOT" : "safe"}  ·  BadUSB '
+          '${bee.badusbArmed ? "HOT" : "safe"}. Hold BOOT ~1.5s again to safe.';
+    } else {
+      c = _amber;
+      icon = Icons.lock_outline;
+      head = 'SAFE';
+      sub = "Hold the BEE's BOOT button ~1.5s to arm. Arming is physical only — it can't be "
+          'done from the phone by design.';
+    }
+    return Container(
+      decoration: BoxDecoration(
+        color: c.withValues(alpha: 0.08),
+        border: Border.all(color: c.withValues(alpha: 0.55)),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      child: Row(
+        children: [
+          Icon(icon, color: c, size: 22),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(head,
+                    style: TextStyle(
+                        color: c,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 1.5,
+                        fontSize: 13)),
+                const SizedBox(height: 3),
+                Text(sub,
+                    style: const TextStyle(
+                        color: _muted, fontSize: 11, height: 1.35)),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ---- Deauth ---------------------------------------------------------------
+  Widget _deauthCard(BuildContext context) {
+    final t = _target;
+    final canFire = t != null && (bee.deauthArmed || !bee.reportsArmState);
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _cardTitle('📡  DEAUTH', 'Disassociate a client from an AP (PoC)'),
+            const SizedBox(height: 12),
+            // target picker
+            InkWell(
+              onTap: () => _pickTarget(context),
+              borderRadius: BorderRadius.circular(8),
+              child: Container(
+                width: double.infinity,
+                decoration: BoxDecoration(
+                  border: Border.all(color: _border),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                child: Row(
+                  children: [
+                    const Icon(Icons.wifi_tethering, size: 18, color: _amber),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: t == null
+                          ? const Text('Choose target AP…',
+                              style: TextStyle(color: _muted, fontSize: 13))
+                          : Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                    (t.ssid?.isNotEmpty ?? false)
+                                        ? t.ssid!
+                                        : '‹hidden network›',
+                                    style: const TextStyle(
+                                        color: _text,
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w600)),
+                                Text('${t.macString} · ch${t.channel}',
+                                    style: const TextStyle(
+                                        color: _muted, fontSize: 10.5)),
+                              ],
+                            ),
+                    ),
+                    const Icon(Icons.expand_more, size: 18, color: _muted),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            // client (broadcast — MVP) + burst size
+            Row(
+              children: [
+                const Text('CLIENT',
+                    style: TextStyle(color: _dim, fontSize: 10, letterSpacing: 1)),
+                const SizedBox(width: 8),
+                const Text('broadcast (all)',
+                    style: TextStyle(color: _muted, fontSize: 11.5)),
+                const Spacer(),
+                const Text('BURST',
+                    style: TextStyle(color: _dim, fontSize: 10, letterSpacing: 1)),
+                const SizedBox(width: 4),
+                Text('$_count',
+                    style: const TextStyle(
+                        color: _text, fontSize: 13, fontWeight: FontWeight.w700)),
+              ],
+            ),
+            Slider(
+              value: _count.toDouble(),
+              min: 1,
+              max: 8,
+              divisions: 7,
+              activeColor: _red,
+              label: '$_count frames',
+              onChanged: (v) => setState(() => _count = v.round()),
+            ),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                style: FilledButton.styleFrom(
+                    backgroundColor: canFire ? _red : _panel,
+                    foregroundColor: canFire ? _ink : _muted),
+                onPressed: canFire ? () => _fire(context) : null,
+                icon: const Icon(Icons.bolt, size: 18),
+                label: Text(t == null
+                    ? 'Pick a target'
+                    : (canFire ? 'FIRE' : 'BEE is safe — arm to fire')),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _pickTarget(BuildContext context) async {
+    final aps = bee.observations
+        .where((o) => o.kind == ObsKind.wifiAp)
+        .toList()
+      ..sort((a, b) => b.rssi.compareTo(a.rssi));
+    if (aps.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('No APs discovered yet — run a scan on the NETWORK tab.')));
+      return;
+    }
+    final chosen = await showModalBottomSheet<Observation>(
+      context: context,
+      backgroundColor: _panel,
+      shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(16))),
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 14, 16, 6),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text('TARGET AP',
+                    style: TextStyle(
+                        color: _dim, fontSize: 11, letterSpacing: 1.5)),
+              ),
+            ),
+            Flexible(
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  for (final o in aps)
+                    ListTile(
+                      dense: true,
+                      leading: const Text('📶'),
+                      title: Text(
+                          (o.ssid?.isNotEmpty ?? false)
+                              ? o.ssid!
+                              : '‹hidden network›',
+                          style: const TextStyle(color: _text, fontSize: 13)),
+                      subtitle: Text('${o.macString} · ch${o.channel}',
+                          style: const TextStyle(color: _muted, fontSize: 10.5)),
+                      trailing: Text('${o.rssi}',
+                          style: const TextStyle(color: _muted)),
+                      onTap: () => Navigator.pop(ctx, o),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (chosen != null) setState(() => _target = chosen);
+  }
+
+  Future<void> _fire(BuildContext context) async {
+    final t = _target;
+    if (t == null) return;
+    final messenger = ScaffoldMessenger.of(context);
+    final ssid = (t.ssid?.isNotEmpty ?? false) ? t.ssid! : '‹hidden›';
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Fire deauth?'),
+        content: Text(
+            'Send $_count deauth frame(s) to all clients of "$ssid" '
+            '(${t.macString}) on channel ${t.channel}.\n\n'
+            'This is a real RF transmission. Only against networks you are authorised to test.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel')),
+          FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: _red, foregroundColor: _ink),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('FIRE')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await bee.sendDeauthFire(
+      bssid: t.mac,
+      client: _broadcastMac,
+      channel: t.channel,
+      count: _count,
+    );
+    messenger.showSnackBar(SnackBar(
+        content: Text('Deauth order sent → $ssid ch${t.channel} ×$_count')));
+  }
+
+  // ---- BadUSB ---------------------------------------------------------------
+  Widget _badusbCard() {
+    final canRun = bee.badusbArmed || !bee.reportsArmState;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _cardTitle('⌨️  BADUSB', 'Run the on-device DuckyScript payload'),
+            const SizedBox(height: 6),
+            const Text(
+                'Default build is an audited DRY-RUN (keystrokes logged, not typed). Real HID '
+                'injection needs the -DBEE_BADUSB_HID firmware and USB HID mode.',
+                style: TextStyle(color: _muted, fontSize: 11, height: 1.35)),
+            const SizedBox(height: 12),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                style: FilledButton.styleFrom(
+                    backgroundColor: _badusbRunning
+                        ? _red
+                        : (canRun ? _amber : _panel),
+                    foregroundColor: canRun || _badusbRunning ? _ink : _muted),
+                onPressed: (canRun || _badusbRunning)
+                    ? () {
+                        final run = !_badusbRunning;
+                        bee.sendCommand(
+                            run ? BeeCommand.badusbRun : BeeCommand.badusbStop);
+                        setState(() => _badusbRunning = run);
+                      }
+                    : null,
+                icon: Icon(_badusbRunning ? Icons.stop : Icons.play_arrow, size: 18),
+                label: Text(_badusbRunning
+                    ? 'Stop payload'
+                    : (canRun ? 'RUN payload' : 'BEE is safe — arm to run')),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _cardTitle(String title, String sub) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(title,
+              style: const TextStyle(
+                  color: _text,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 1,
+                  fontSize: 14)),
+          const SizedBox(height: 2),
+          Text(sub, style: const TextStyle(color: _muted, fontSize: 11)),
+        ],
+      );
+
+  Widget _footerNote() => const Padding(
+        padding: EdgeInsets.symmetric(horizontal: 4),
+        child: Text(
+            'Weapons ship DISABLED and require a physically-present operator to arm '
+            '(BOOT button). Orders ride BLE; the arm gate never does. Use only where you '
+            'have authorisation — DEFCON Goons monitor the venue.',
+            style: TextStyle(color: _dim, fontSize: 10.5, height: 1.4)),
+      );
 }
 
 class _ObsTile extends StatelessWidget {

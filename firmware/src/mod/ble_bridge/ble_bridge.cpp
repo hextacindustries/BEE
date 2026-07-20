@@ -196,8 +196,14 @@ static void notify_telemetry(void) {
   uint8_t batt = 100;                  // placeholder until the power module (step 5)
   s_battery->setValue(&batt, 1); s_battery->notify();
   radio_mode_t rm; uint8_t ch; radio_current(&rm, &ch);
-  uint8_t st[2] = { (uint8_t)rm, ch };
-  s_status->setValue(st, 2); s_status->notify();
+  // Byte 2 = weapon-arm flags so the phone's STINGER tab can render armed/safe honestly:
+  // bit0 = deauth gate open, bit1 = badusb gate open (both flipped together by mod/armgate's
+  // BOOT button). This is READ-ONLY state — the phone still can't SET these (CfgCb refuses them);
+  // it only learns whether the local operator has armed. Older apps read bytes 0-1 and ignore this.
+  uint8_t arm = (config_get_bool(CFG_DEAUTH_TEST_MODE, false) ? 0x01 : 0)
+              | (config_get_bool(CFG_BADUSB_ARMED, false)     ? 0x02 : 0);
+  uint8_t st[3] = { (uint8_t)rm, ch, arm };
+  s_status->setValue(st, 3); s_status->notify();
 }
 
 static void ble_task(void*) {

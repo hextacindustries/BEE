@@ -19,6 +19,7 @@ extern const bee_module_t mod_vpet;        // mod/vpet
 extern const bee_module_t mod_ble_bridge;  // mod/ble_bridge
 extern const bee_module_t mod_ble_scan;    // mod/ble_scan
 extern const bee_module_t mod_badusb;      // mod/badusb
+extern const bee_module_t mod_armgate;     // mod/armgate
 
 static const bee_module_t* const s_modules[] = {
   &mod_wifi_enum,    // producer: AP observations onto the bus
@@ -33,6 +34,8 @@ static const bee_module_t* const s_modules[] = {
                      // NimBLE host up; starting it before the server registers aborts ble_gatts_start)
   &mod_badusb,       // consumer: CMD_BADUSB_RUN → HID keystroke injection (hard ethics gate;
                      // real injection only in the -DBEE_BADUSB_HID build, else dry-run)
+  &mod_armgate,      // physical arm vector: BOOT-button long-press opens the deauth+badusb gates
+                     // (the gates are never settable over BLE — this is the local operator)
 };
 static const uint8_t s_count = sizeof(s_modules) / sizeof(s_modules[0]);
 

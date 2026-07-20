@@ -171,6 +171,15 @@ class BleService extends ChangeNotifier {
   ({int mode, int channel})? radioStatus;
   int chunkCrcErrors = 0;
 
+  /// Weapon-arm state, read (never set) from the Status characteristic byte 2 (see _onStatus).
+  /// The gates are physical-only — the phone shows whether the operator has armed the BEE with
+  /// its BOOT button, it cannot arm from here. Null until the first Status notify.
+  ({bool deauth, bool badusb})? weaponArm;
+  bool get deauthArmed => weaponArm?.deauth ?? false;
+  bool get badusbArmed => weaponArm?.badusb ?? false;
+  /// True once the connected firmware is new enough to report arm state (3-byte Status frame).
+  bool get reportsArmState => weaponArm != null;
+
   /// Latest netscan run state/outcome pushed by the BEE (null until the first run,
   /// or after [clearNetscanStatus]). Drives the scan-progress banner in the UI.
   NetscanStatus? netscanStatus;
@@ -275,6 +284,7 @@ class BleService extends ChangeNotifier {
     _alerts.clear();
     vpet = null;
     beaconPreset = null;
+    weaponArm = null;
     _setLink(LinkState.idle);
   }
 
@@ -378,6 +388,10 @@ class BleService extends ChangeNotifier {
   void _onStatus(Uint8List b) {
     if (b.length < 2) return;
     radioStatus = (mode: b[0], channel: b[1]);
+    // Byte 2 (newer firmware) carries the weapon-arm flags: bit0 deauth, bit1 badusb.
+    if (b.length >= 3) {
+      weaponArm = (deauth: (b[2] & 0x01) != 0, badusb: (b[2] & 0x02) != 0);
+    }
     notifyListeners();
   }
 

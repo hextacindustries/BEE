@@ -133,6 +133,7 @@ application logic.
 | `ble_bridge` | 1 | med | GATT server, chunking, backpressure |
 | `usb_pcap` | 1 | med | drains capture ring → USB CDC (CDC mode only) |
 | `badusb` | 1 | med | DuckyScript parse → USB HID reports (HID mode only) |
+| `armgate` | 1 | low | BOOT-button poll (~50 ms tick) → toggles the deauth/badusb arm gates |
 | feature modules | 1 | low–med | scan orchestration, CSI DSP, BLE-scan |
 
 **The hard rule for Core 0:** promiscuous/ESP-NOW RX callbacks run high-priority,
@@ -249,6 +250,19 @@ value event — it goes to a PSRAM ring and only a *handle* is published.
   on 1 (gating, command handling).
 - **Ethics/legal:** ships disabled; explicit enable each session; never auto-targets — a
   proof-of-concept control, not a weapon, per project intent (Goons monitor the venue).
+
+#### 2.4.1 Physical arm vector (`mod/armgate`)
+The weapon gates (`CFG_DEAUTH_TEST_MODE`, `CFG_BADUSB_ARMED`) are **never settable over BLE** —
+they require a physically-present operator (§7, `cfg_key_is_gated`). `mod/armgate` *is* that
+operator, without any added hardware: it owns the Xiao's onboard **BOOT button (GPIO0**, a free
+input after boot) and, on a deliberate ~1.5 s long-press (polled from the Core-1 `tick`, one
+toggle per press so a bump can't arm), flips **both** gates together SAFE⇄ARMED via
+`config_set_bool`. It is **per-session** — the gates already boot closed (deauth/badusb clear them
+in their own `init`) and `armgate` never persists an armed state, so a reboot is always a disarm.
+The onboard user LED mirrors the state (solid = armed) and every toggle self-logs a WARN line.
+`ble_bridge` publishes the resulting arm state (read-only) in the Status characteristic's `arm`
+byte so the phone's STINGER tab renders armed/safe honestly; the FIRE/RUN *orders* still ride BLE
+but bounce unless armed. Delete this module and the only way to arm reverts to a bench build.
 
 ### 2.5 BLE Scanning (`mod/ble_scan`)
 - **In:** scan enable/interval.

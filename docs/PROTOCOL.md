@@ -168,7 +168,7 @@ and the Flutter Queen must use them verbatim. Base 128-bit UUID is
 |---------|------|----------------|------|----|------|
 | Control | `BEE00001` | Command | `BEE00101` | write | `{op(u16), a(i32), b(i32)}` |
 | | | Config | `BEE00102` | r/w | `{key(u16), value(i32)}` |
-| | | Status | `BEE00103` | notify | `{mode(u8), channel(u8)}` |
+| | | Status | `BEE00103` | notify | `{mode(u8), channel(u8), arm(u8)}` — `arm` bit0=deauth gate open, bit1=badusb gate open (read-only; byte optional on old fw) |
 | | | NetscanTarget | `BEE00104` | write | `{ssid_len(u8), ssid, pass_len(u8), pass}` (empty = clear) |
 | | | NetscanStatus | `BEE00105` | notify | `{state(u8), reason(u8), hosts(u16), ports(u16), ip[4], ssid_len(u8), ssid}` |
 | Scan Data | `BEE00002` | ScanStream | `BEE00201` | notify | chunk frame (below) |
@@ -239,6 +239,12 @@ The phone writes a config key-value pair; the BEE persists it in NVS and publish
 **Gated keys** (`CFG_DEAUTH_TEST_MODE`, `CFG_USB_MODE`, `CFG_BADUSB_ARMED`) are refused over BLE
 by `ble_bridge`'s `cfg_key_is_gated()` — they require a physically-present operator. Every other
 key, including `CFG_BEACON_MS`, is BLE-settable.
+
+The physically-present operator is `mod/armgate`: a long-press (~1.5 s) of the Xiao's onboard
+**BOOT button (GPIO0)** toggles `CFG_DEAUTH_TEST_MODE` and `CFG_BADUSB_ARMED` together (SAFE⇄ARMED),
+per-session (a reboot always disarms). The phone never sets these — it only *reads* the resulting
+state from the Status characteristic's `arm` byte, so the STINGER tab can render armed/safe honestly.
+The FIRE/RUN *orders* still ride BLE (`CMD_DEAUTH_FIRE` / `CMD_BADUSB_RUN`) but bounce unless armed.
 
 ## Backpressure & Flow Control
 

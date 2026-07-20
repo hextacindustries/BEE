@@ -106,7 +106,7 @@ Progressively add during dev; ship what's ready by DEFCON:
 
 ## Wire Contract & Security Invariants (do not weaken)
 - **Firmware is authoritative** for every byte layout; the app mirrors it. TLV records: `type(1) len(1) value(len)`, little-endian. `TLV_ORIGIN` (0x20) carries a `u16 origin_id` marking which BEE saw the records that follow (local = origin 0, no marker needed).
-- **Ethics/weapon gates are hard flags, NEVER settable over BLE:** `CFG_DEAUTH_TEST_MODE`, `CFG_USB_MODE`, `CFG_BADUSB_ARMED` are refused by `ble_bridge` (`cfg_key_is_gated()`); arming requires a physically-present operator. `FIRE`/`RUN` *orders* still ride BLE by design, but only work once locally armed.
+- **Ethics/weapon gates are hard flags, NEVER settable over BLE:** `CFG_DEAUTH_TEST_MODE`, `CFG_USB_MODE`, `CFG_BADUSB_ARMED` are refused by `ble_bridge` (`cfg_key_is_gated()`); arming requires a physically-present operator. `FIRE`/`RUN` *orders* still ride BLE by design, but only work once locally armed. The physical arm vector is `mod/armgate`: a ~1.5 s long-press of the Xiao's onboard **BOOT button (GPIO0)** toggles the deauth+badusb gates together (per-session; a reboot disarms). The phone only *reads* the arm state (Status characteristic `arm` byte) to drive the STINGER tab — it never sets it.
 - **WiFi credentials are RAM-only**, never flashed to NVS. The assistant must never enter or commit the user's real WiFi password; bench-test creds live only in temporary uncommitted blocks, stripped before commit.
 - **Gossip:** dedup by `(origin, seq)`; timestamp + origin tracking to avoid loops; novelty-only sharing to reduce chatter; configurable relay hop bound (`CFG_MAX_RELAY_DEPTH`, default 3).
 
