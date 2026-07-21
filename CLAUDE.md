@@ -32,7 +32,7 @@ Must ship day one (all implemented in firmware; see Build Status):
 2. **Network connection + nmap-like scanning** — auto-connect to open networks (optional/toggleable, OPEN-only safety rail), full port enumeration + quick alive scans
 3. **Deauthentication frames** — proof-of-concept; order-only (explicit target, app-confirmed), bounded + rate-limited + audited
 4. **BLE scanning** — device discovery and advertisement sniffing
-5. **Packet capture (PCAP)** — real-time streaming via USB-C to phone (avoids 8MB flash limit)
+5. **Packet capture (PCAP)** — promiscuous capture written as binary libpcap to microSD (`/pcaps/*.pcap`, opens in Wireshark; keeps bulk captures off the 8MB flash)
 6. **CSI motion detection** — passive WiFi tripwire using AP beacon signals, real-time alerts, toggleable
 7. **Gossip mesh** (ESP-NOW) — distributed intelligence sharing:
    - Scan data (SSIDs, MACs, RSSI)

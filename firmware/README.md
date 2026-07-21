@@ -81,7 +81,7 @@ This allows:
 - [x] Network scanning (nmap-like)
 - [x] Deauth frame injection (PoC)
 - [x] BLE scanning
-- [x] PCAP real-time streaming (USB-C) — promiscuous capture → USB-C (step 5)
+- [x] PCAP capture → microSD — promiscuous capture → `/pcaps/*.pcap` (step 5)
 - [x] CSI motion detection (step 5)
 - [x] ESP-NOW gossip mesh — seen-cache dedup, TTL relay, batched TLV frames (step 3)
 - [x] Lightweight encryption — swarm-key AES-128-GCM sealed gossip (step 3)
@@ -144,23 +144,26 @@ Layout `{key: u16, value: i32}` (6 bytes). A write persists to NVS and publishes
 | `CFG_HOME_CHANNEL` | 1 | Mesh rendezvous channel (1/6/11) |
 | `CFG_POWER_MODE` | 2 | 0=active 1=patrol 2=dormant |
 | `CFG_SCAN_INTENSITY` | 3 | 0..3 |
-| `CFG_DEAUTH_TEST_MODE` | 4 | 🔒 deauth ethics gate — **rejected over BLE** |
-| `CFG_USB_MODE` | 5 | 🔒 0=cdc 1=hid — **rejected over BLE** |
+| `CFG_DEAUTH_TEST_MODE` | 4 | 🔒 refused over BLE (legacy key; gates nothing now — kept for wire-key stability) |
+| `CFG_USB_MODE` | 5 | 0=cdc 1=hid — modal **port selector**, settable over BLE (persists + reboots to re-enumerate) |
 | `CFG_MAX_RELAY_DEPTH` | 6 | Gossip hop bound (default 3) |
 | `CFG_VPET_STATS` | 7 | Packed `forage \| alert<<8 \| bond<<16 \| reson<<24` (byte order unchanged) |
 | `CFG_CSI_ENABLED` | 8 | CSI motion tripwire 0/1 (default off) |
-| `CFG_PCAP_ENABLED` | 9 | PCAP USB capture 0/1 (default off) |
+| `CFG_PCAP_ENABLED` | 9 | PCAP capture to SD `/pcaps` 0/1 (default off) |
 | `CFG_PCAP_CHANNEL` | 10 | Channel pcap dwells on (0 = home channel) |
 | `CFG_NETSCAN_ENABLED` | 11 | netscan connect+scan 0/1 (default off) |
 | `CFG_NETSCAN_OPEN_ONLY` | 12 | 1 = only auto-connect to OPEN APs (default 1, safety rail) |
-| `CFG_USBEE_ARMED` | 13 | 🔒 USBEE arm gate — **rejected over BLE** |
+| `CFG_USBEE_ARMED` | 13 | 🔒 refused over BLE (legacy key; gates nothing now — kept for wire-key stability) |
 | `CFG_BEACON_MS` | 14 | Stealth beacon cadence (ms): Lively 5000 / Normal 15000 / Stealth 60000 / Dark 0. Not gated |
 
-🔒 **Weapon/ethics gates cannot be set over BLE.** `CFG_DEAUTH_TEST_MODE`,
-`CFG_USB_MODE`, and `CFG_USBEE_ARMED` are refused by `ble_bridge` on principle —
-arming requires a physically-present operator (local/USB config). This prevents any
-device in BLE range from arming a PoC without consent. The `RUN`/`FIRE` *orders*
-still ride BLE by design (fire-from-pocket), but only work once locally armed.
+🔒 **Operator-armed model (the operator is the safety).** There is no separate arm
+flag anymore — `CFG_DEAUTH_TEST_MODE` and `CFG_USBEE_ARMED` remain in the config enum
+only for wire-key stability and gate nothing; `ble_bridge` still refuses them over BLE
+as a courtesy. The active modules fire only on an explicit, app-confirmed `FIRE`/`RUN`
+order; the honest engineering rails stay (deauth's ≤8-frame burst + rate-limit + audit;
+USBEE really types only in `hid` USB mode, else an audited dry-run). `CFG_USB_MODE` is a
+modal **port selector**, not a fire control, so it *is* settable over BLE (a write persists
+and reboots to re-enumerate); the bonded phone reconnects in the new mode.
 
 ### Other writable characteristics
 

@@ -188,7 +188,7 @@ and the Flutter Queen must use them verbatim. Base 128-bit UUID is
  byte 6..  TLV records  (vocabulary above)
 ```
 
-- *(PCAP streams over USB-C CDC, not BLE; directed messaging is v1.1)*
+- *(PCAP is written to the SD card at `/pcaps/beeNNNN.pcap`, not sent over BLE; directed messaging is v1.1)*
 
 **NetscanTarget** (`BEE00104`, write) lets the operator pick the network `netscan` joins,
 instead of it auto-resolving the strongest OPEN AP. The phone writes
@@ -226,11 +226,11 @@ The phone writes a config key-value pair; the BEE persists it in NVS and publish
 | 2 | `CFG_POWER_MODE` | 0=ACTIVE, 1=PATROL, 2=DORMANT | Radio/VPet power state |
 | 3 | `CFG_SCAN_INTENSITY` | 0–3 | WiFi/BLE scan dwell and rate |
 | 4 | `CFG_DEAUTH_TEST_MODE` | 0=off, 1=armed | **Vestigial** — deauth is now order-only (fires on `CMD_DEAUTH_FIRE`); kept for wire-key stability. Still refused over BLE. |
-| 5 | `CFG_USB_MODE` | 0=cdc, 1=hid | USB role selector (CDC-ACM for PCAP/console, HID for USBEE). **BLE-settable** — a write reboots the BEE to re-enumerate. |
+| 5 | `CFG_USB_MODE` | 0=cdc, 1=hid | USB role selector (cdc = CDC-ACM serial console; hid = USBEE HID keyboard). **BLE-settable** — a write reboots the BEE to re-enumerate. |
 | 6 | `CFG_MAX_RELAY_DEPTH` | 1–10 | Gossip relay hop limit (default 3) |
 | 7 | `CFG_VPET_STATS` | packed u32 | Persistence: `forage \| (alert<<8) \| (bond<<16) \| (reson<<24)` (internal; byte order unchanged from the pre-rework packing) |
 | 8 | `CFG_CSI_ENABLED` | 0=off, 1=on | WiFi motion tripwire armed/disarmed (default off, opt-in) |
-| 9 | `CFG_PCAP_ENABLED` | 0=off, 1=on | PCAP USB capture arm/disarm (exclusive WiFi consumer, default off) |
+| 9 | `CFG_PCAP_ENABLED` | 0=off, 1=on | PCAP-to-SD capture arm/disarm (exclusive WiFi consumer, writes `/pcaps/*.pcap`, default off) |
 | 10 | `CFG_PCAP_CHANNEL` | 0–13 | Channel PCAP dwells on while armed (0 = home channel) |
 | 11 | `CFG_NETSCAN_ENABLED` | 0=off, 1=on | STA connect + port scan enable/disable (default off, opt-in) |
 | 12 | `CFG_NETSCAN_OPEN_ONLY` | 0=allow all, 1=only OPEN | Auto-connect target filter (default 1; safety rail) |

@@ -131,7 +131,7 @@ application logic.
 | `gossip` | 1 | med | dedup, relay, TTL, mood merge |
 | `vpet` | 1 | low | stat integration, mood, stasis |
 | `ble_bridge` | 1 | med | GATT server, chunking, backpressure |
-| `usb_pcap` | 1 | med | drains capture ring → USB CDC (CDC mode only) |
+| `pcap` | 1 | med | drains capture ring → `/pcaps/*.pcap` on SD |
 | `usbee` | 1 | med | DuckyScript parse → USB HID reports (HID mode only) |
 | feature modules | 1 | low–med | scan orchestration, CSI DSP, BLE-scan |
 
@@ -289,19 +289,21 @@ is now BLE-settable** — it's a modal port selector, not a fire control (§2.13
 - **Note:** `ble_scan` (observer) and `ble_bridge` (GATT peripheral) share one BLE
   controller; both live behind one BLE subsystem lock that arbitrates scan vs advertise/connect.
 
-### 2.6 PCAP Capture → USB-C (`mod/pcap`)
+### 2.6 PCAP Capture → microSD (`mod/pcap`)
 - **In:** promiscuous frames (shares the `rx_pump` feed), snaplen + filter config.
-- **Out:** framed PCAP records over **USB CDC-ACM** (not the bus, not flash).
+- **Out:** a binary libpcap file per capture at `/pcaps/beeNNNN.pcap` on the SD card
+  (via `core/storage`) — not the bus, not internal flash. Opens directly in Wireshark.
 - **Contract:** requests `RADIO_WIFI` promiscuous **dwell** (exclusive WiFi consumer).
-  Frames land in a PSRAM ring; `usb_pcap` drains to USB. **Applies snaplen truncation +
-  prefilter** before enqueue to survive throughput limits. If USB absent or ring
-  overflows → drop with counter, never block RX.
+  Frames land in a PSRAM ring; the drain task writes records to the open `.pcap`. **Applies
+  snaplen truncation + prefilter** before enqueue to survive throughput limits. No card ⇒
+  silent no-op sink (status `"sd":false`); if the ring overflows → drop with counter, never
+  block RX.
 - **Core:** copy on 0, drain on 1.
-- **Shippable call:** truncated/filtered capture, not wire-speed. Full-rate capture over
-  CDC will overflow in a dense room (§8.5); we cap it and say so.
-- **USB is modal:** holds the port in **CDC-ACM** only and yields to `usbee` HID mode
-  (§2.13) when the app selects it — mutually-exclusive USB consumers, mirroring the
-  radio's modal exclusivity.
+- **Shippable call:** truncated/filtered capture, not wire-speed. Full-rate capture will
+  overflow the ring in a dense room (§8.5); we cap it and say so.
+- **USB-independent:** capture no longer touches USB — the legacy `PCAP:<b64>`-over-CDC
+  stream was retired 2026-07-21 once SD became the sink, so `pcap` runs unchanged in either
+  USB mode (console *or* `usbee` HID, §2.13). SD is the sink; USB is free for HID.
 
 ### 2.7 CSI Motion Detection (`mod/csi`)
 - **In:** CSI records from the driver (`esp_wifi_set_csi`), off overheard beacons in
@@ -384,12 +386,13 @@ is now BLE-settable** — it's a modal port selector, not a fire control (§2.13
   `CFG_USB_MODE` (hid = live injection, cdc = audited dry-run).
 - **Out:** USB HID keyboard/mouse reports to the host the BEE is plugged into (real HID
   build only); run status/progress events on the bus.
-- **Contract:** claims **USB in HID mode** — mutually exclusive with `pcap`'s CDC-ACM
-  (§2.6). Parses DuckyScript (`STRING`, `DELAY`, `GUI/CTRL/ALT/SHIFT` combos, `REM`, raw
+- **Contract:** claims **USB in HID mode** — mutually exclusive with the CDC serial
+  console (`pcap` no longer competes for USB; it writes to SD, §2.6). Parses DuckyScript
+  (`STRING`, `DELAY`, `GUI/CTRL/ALT/SHIFT` combos, `REM`, raw
   keycodes) on Core 1 and emits HID reports via TinyUSB (real build only). `caps = USES_USB`;
   no radio, no bus producers beyond status — fully removable, nothing else references USB HID.
 - **Core:** 1.
-- **USB is a modal resource — mirror the radio (§0).** CDC-ACM (PCAP + serial console)
+- **USB is a modal resource — mirror the radio (§0).** CDC-ACM (serial console / flashing)
   and HID (USBEE) are two mutually-exclusive *roles* of the one USB-C port; charging is
   electrical and works in either. The role is a boot-honored NVS flag (`CFG_USB_MODE`,
   default **cdc**), and it is **set from the app** — `CFG_USB_MODE` is BLE-settable (a modal
@@ -472,7 +475,7 @@ directly, so RX buffers are internal and *copied* to PSRAM for staging.
 **PSRAM (8 MB) — bulk, bursty, non-DMA.**
 | Consumer | Budget | Notes |
 |---|---|---|
-| PCAP ring | 512 KB–1 MB | streamed out fast; sized to bridge USB stalls |
+| PCAP ring | 512 KB–1 MB | drained to SD fast; sized to bridge card-write stalls |
 | CSI scratch + history | 256 KB | windowed matrices; never persisted |
 | AP/STA/BLE tables | 128–256 KB | dedup maps, LRU-evicted |
 | Gossip seen-cache | 64 KB | (origin,seq) LRU, thousands of entries |
@@ -493,9 +496,10 @@ image, which does not fit at 8 MB alongside LittleFS. MVP flashes over USB-C (no
 bottleneck per the brief), so the flash buys LittleFS instead of a second slot.
 
 **LittleFS holds only what must survive reboot:** identity keypair + paired-peer public
-keys, optional AP-fingerprint cache, DuckyScript payloads (`/ducky/*.txt`), small rolling
-event log. (The small vpet stats live in NVS — §2.10.) **Never PCAP** (streamed) and
-**never raw CSI** (ephemeral).
+keys, optional AP-fingerprint cache, small rolling event log. (The small vpet stats live in
+NVS — §2.10; DuckyScript payloads and PCAP files live on the removable SD card under
+`/scripts` and `/pcaps` — §2.6/§2.13, not internal flash.) **Never PCAP** (to SD) and
+**never raw CSI** (ephemeral) in internal flash.
 
 ### 3.3 Power model & how power-save meets active scanning
 Three modes, each a coherent (radio + vpet) posture, chosen by config/app or entered
@@ -768,8 +772,8 @@ BLE notifications are small (≈ MTU−3 bytes). Big tables use an app-layer fra
    MVP ships **one swarm key, AES-128-GCM, QR-provisioned** (§5.3). Defer all
    pairwise/routed private messaging to v1.1. Don't invent routing.
 
-5. **PCAP throughput over USB-C.** Full-rate promiscuous capture in DEFCON's RF soup
-   overruns the CDC pipe and the PSRAM ring, dropping frames or hanging the drain task.
+5. **PCAP throughput to SD.** Full-rate promiscuous capture in DEFCON's RF soup outruns
+   SD-card write bandwidth and the PSRAM ring, dropping frames or hanging the drain task.
    **Cheaper:** **snaplen truncation + prefilter + rate cap** on by default; market it as
    "targeted/filtered capture," not wire-speed tcpdump. A clean truncated capture beats a
    stuttering full one.
