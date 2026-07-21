@@ -2347,7 +2347,7 @@ class _ChatScreen extends StatelessWidget {
                     const SizedBox(height: 16),
                     _friendsHeader(),
                     const SizedBox(height: 6),
-                    ..._friendRows(),
+                    ..._friendRows(context),
                   ],
                 )
               : _unsupportedNotice(),
@@ -2425,7 +2425,7 @@ class _ChatScreen extends StatelessWidget {
         ],
       );
 
-  List<Widget> _friendRows() {
+  List<Widget> _friendRows(BuildContext context) {
     final friends = bee.friends;
     if (friends.isEmpty) {
       return [
@@ -2436,24 +2436,33 @@ class _ChatScreen extends StatelessWidget {
         ),
       ];
     }
-    return friends
-        .map((f) => Container(
-              margin: const EdgeInsets.only(bottom: 8),
-              decoration: BoxDecoration(
-                color: _panelDark,
-                border: Border.all(color: _border),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: ListTile(
-                leading: const Icon(Icons.hexagon_outlined, color: _amber, size: 22),
-                title: Text(f.label, style: const TextStyle(color: _text, fontSize: 13)),
-                subtitle: Text('BEE-${f.code} · paired',
-                    style: const TextStyle(color: _muted, fontSize: 11)),
-                trailing: const Icon(Icons.lock, color: _green, size: 14),
-                // Conversations (tap to open a thread) arrive in M5; pairing is complete here.
-              ),
-            ))
-        .toList();
+    return friends.map((f) {
+      final thread = bee.thread(f.nodeId);
+      final last = thread.isEmpty ? null : thread.last;
+      final preview = last == null
+          ? 'BEE-${f.code} · paired'
+          : '${last.mine ? "→ " : ""}${last.text}';
+      return Container(
+        margin: const EdgeInsets.only(bottom: 8),
+        decoration: BoxDecoration(
+          color: _panelDark,
+          border: Border.all(color: _border),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: ListTile(
+          leading: const Icon(Icons.hexagon_outlined, color: _amber, size: 22),
+          title: Text(f.label, style: const TextStyle(color: _text, fontSize: 13)),
+          subtitle: Text(preview,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: _muted, fontSize: 11)),
+          trailing: const Icon(Icons.chevron_right, color: _dim, size: 18),
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute(builder: (_) => _ConversationPage(nodeId: f.nodeId)),
+          ),
+        ),
+      );
+    }).toList();
   }
 
   Future<void> _showMyQr(BuildContext context, BeeIdentity id) async {
@@ -2588,6 +2597,153 @@ class _ScanPairPageState extends State<_ScanPairPage> {
               child: Text('Point at the other BEE’s pairing QR',
                   style: TextStyle(color: Colors.white70, fontSize: 12)),
             ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---- CHAT: a single conversation (MVP #8, M5) -------------------------------
+// A pushed route, so it lives OUTSIDE HomeScreen's top-level ListenableBuilder — it wraps its own
+// so inbound MsgStream messages (which land in bee._threads) repaint it live. Session-scoped: the
+// thread empties on disconnect (no on-phone history store yet).
+class _ConversationPage extends StatefulWidget {
+  final int nodeId;
+  const _ConversationPage({required this.nodeId});
+  @override
+  State<_ConversationPage> createState() => _ConversationPageState();
+}
+
+class _ConversationPageState extends State<_ConversationPage> {
+  final _input = TextEditingController();
+  final _scroll = ScrollController();
+  bool _sending = false;
+
+  @override
+  void dispose() {
+    _input.dispose();
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  void _scrollToEnd() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_scroll.hasClients) {
+        _scroll.jumpTo(_scroll.position.maxScrollExtent);
+      }
+    });
+  }
+
+  Future<void> _send() async {
+    final text = _input.text.trim();
+    if (text.isEmpty || _sending) return;
+    setState(() => _sending = true);
+    final ok = await bee.sendMessage(widget.nodeId, text);
+    if (!mounted) return;
+    setState(() => _sending = false);
+    if (ok) {
+      _input.clear();
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Not sent — message too long, BEE offline, or not paired.'),
+      ));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: bee,
+      builder: (context, _) {
+        final f = bee.friend(widget.nodeId);
+        final title = f?.label ?? 'BEE-${widget.nodeId.toRadixString(16).padLeft(4, '0').toUpperCase()}';
+        final msgs = bee.thread(widget.nodeId);
+        _scrollToEnd();
+        return Scaffold(
+          backgroundColor: _bg,
+          appBar: AppBar(
+            backgroundColor: _panelDark,
+            title: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(title, style: const TextStyle(color: _text, fontSize: 15)),
+                Text('E2E encrypted · directed',
+                    style: const TextStyle(color: _muted, fontSize: 10)),
+              ],
+            ),
+          ),
+          body: Column(
+            children: [
+              Expanded(
+                child: msgs.isEmpty
+                    ? Center(
+                        child: Text('No messages yet. Say hi 🐝',
+                            style: const TextStyle(color: _muted, fontSize: 12)),
+                      )
+                    : ListView.builder(
+                        controller: _scroll,
+                        padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
+                        itemCount: msgs.length,
+                        itemBuilder: (_, i) => _bubble(msgs[i]),
+                      ),
+              ),
+              _composer(),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _bubble(ChatMessage m) {
+    return Align(
+      alignment: m.mine ? Alignment.centerRight : Alignment.centerLeft,
+      child: Container(
+        margin: const EdgeInsets.symmetric(vertical: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.75),
+        decoration: BoxDecoration(
+          color: m.mine ? _amber.withValues(alpha: 0.16) : _panel,
+          border: Border.all(color: m.mine ? _amber.withValues(alpha: 0.5) : _border),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Text(m.text, style: const TextStyle(color: _text, fontSize: 13, height: 1.3)),
+      ),
+    );
+  }
+
+  Widget _composer() {
+    return Container(
+      decoration: const BoxDecoration(
+        color: _panelDark,
+        border: Border(top: BorderSide(color: _border)),
+      ),
+      padding: const EdgeInsets.fromLTRB(12, 8, 8, 12),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          Expanded(
+            child: TextField(
+              controller: _input,
+              style: const TextStyle(color: _text, fontSize: 13),
+              minLines: 1,
+              maxLines: 4,
+              maxLength: msgTextMax, // soft guard; buildSendMsg enforces the UTF-8 byte cap
+              textInputAction: TextInputAction.send,
+              onSubmitted: (_) => _send(),
+              decoration: const InputDecoration(
+                hintText: 'Message',
+                counterText: '',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          IconButton(
+            onPressed: _sending ? null : _send,
+            icon: Icon(Icons.send, color: _sending ? _muted : _amber),
           ),
         ],
       ),
