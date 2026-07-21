@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:bee_queen/protocol/tlv.dart';
 import 'package:bee_queen/protocol/chunk.dart';
 import 'package:bee_queen/protocol/wire.dart';
+import 'package:bee_queen/protocol/msg.dart';
 import 'package:bee_queen/models/observation.dart';
 
 void main() {
@@ -437,6 +438,58 @@ void main() {
 
     test('runt frame (<11 bytes) parses to null', () {
       expect(parseNetscanStatus(Uint8List.fromList([0x02, 0x00, 0x03])), isNull);
+    });
+  });
+
+  group('Messaging chars (mirrors ble_bridge Messaging service, §5.4 / proto/msg.h)', () {
+    final pubkey = Uint8List.fromList(List.generate(32, (i) => i)); // 0x00..0x1F
+
+    test('Identity read: {node_id:u16 LE, pubkey[32]}', () {
+      final frame = Uint8List.fromList([0xA5, 0x24, ...pubkey]); // node 0x24A5 LE
+      final id = BeeIdentity.parse(frame)!;
+      expect(id.nodeId, 0x24A5);
+      expect(id.pubkey, pubkey);
+    });
+
+    test('Identity runt frame (<34 bytes) parses to null', () {
+      expect(BeeIdentity.parse(Uint8List.fromList([0xA5, 0x24, ...pubkey.sublist(0, 10)])), isNull);
+    });
+
+    test('AddFriend build: {node_id:u16 LE, pubkey[32]} == Identity.toWire round-trip', () {
+      final b = buildAddFriend(nodeId: 0x24A5, pubkey: pubkey);
+      expect(b.length, 34);
+      expect(b.sublist(0, 2), [0xA5, 0x24]); // 0x24A5 LE
+      expect(b.sublist(2), pubkey);
+      // an identity read back out of these same bytes re-emits them verbatim (pairing loop).
+      expect(BeeIdentity.parse(b)!.toWire(), b);
+    });
+
+    test('SendMsg build: {dest_id:u16 LE, utf8 text}', () {
+      final b = buildSendMsg(destId: 0xBEEF, text: 'hi');
+      expect(b, [0xEF, 0xBE, 0x68, 0x69]); // dest LE + "hi"
+    });
+
+    test('SendMsg rejects empty and over-cap text (empty frame → nothing sent)', () {
+      expect(buildSendMsg(destId: 1, text: ''), isEmpty);
+      expect(buildSendMsg(destId: 1, text: 'a' * (msgTextMax + 1)), isEmpty);
+      expect(buildSendMsg(destId: 1, text: 'a' * msgTextMax).length, 2 + msgTextMax);
+    });
+
+    test('MsgStream inbound: {src_id:u16, msg_id:u16, len:u8, text}', () {
+      final frame = Uint8List.fromList([
+        0x34, 0x12, // src 0x1234 LE
+        0x07, 0x00, // msg_id 7
+        0x03, 0x62, 0x65, 0x65, // len 3 "bee"
+      ]);
+      final m = InboundMsg.parse(frame)!;
+      expect(m.srcId, 0x1234);
+      expect(m.msgId, 7);
+      expect(m.text, 'bee');
+    });
+
+    test('MsgStream rejects a length that overruns the frame', () {
+      final frame = Uint8List.fromList([0x34, 0x12, 0x07, 0x00, 0x09, 0x62]); // claims 9, has 1
+      expect(InboundMsg.parse(frame), isNull);
     });
   });
 }

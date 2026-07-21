@@ -337,12 +337,15 @@ is now BLE-settable** — it's a modal port selector, not a fire control (§2.13
   channel. Novelty-only. Removable — swarm just loses this relay.
 - **Core:** 1 (logic), 0 (`espnow_io`).
 
-### 2.9 Encrypted Messaging / Identity (`mod/crypto`)
+### 2.9 Encrypted Messaging / Identity (`proto/crypto`, `core/identity`, `mod/msg`)
 - **In:** QR-paired identity material; plaintext to protect; ciphertext in.
 - **Out:** AEAD-wrapped payloads; decrypted payloads inbound.
-- **Contract:** `crypto_seal(buf)` / `crypto_open(buf)` used by `gossip` before TX /
-  after RX. Holds swarm key + identity keypair (§5). If disabled, gossip falls back to
+- **Swarm seal:** `crypto_seal(buf)` / `crypto_open(buf)` (`proto/crypto`, AES-128-GCM) used by
+  `gossip` before TX / after RX. Holds the swarm key (§5). If disabled, gossip falls back to
   authenticated-plaintext or drops per config — core loop unaffected.
+- **Directed messaging (MVP #8):** `core/identity` owns the per-BEE X25519 keypair (NVS) +
+  friend store; `proto/crypto` `crypto_dm_*` does X25519→HMAC-SHA256→AES-256-GCM; `proto/msg`
+  is the `MT_MSG` frame; `mod/msg` (M2) routes it over `gossip`. See §5.4.
 - **Core:** 1; uses ESP32-S3 hardware AES.
 
 ### 2.10 VPet (`mod/vpet`)
@@ -616,9 +619,15 @@ routed private-messaging system — that's v1.1.
   negligible cost because the **ESP32-S3 has a hardware AES accelerator** driving the GCM
   core. Same 128-bit key family already chosen; 12-byte nonce (counter + origin salt,
   never reused per key), 16-byte tag, ~28 B overhead fits the 250-B budget.
-- **Key agreement (pairwise, for v1.1 directed messages):** X25519 ECDH → HKDF-SHA256 →
-  per-peer transport key. X25519/HKDF run in software (mbedTLS/monocypher) but only at
-  pairing, so no hot-path cost; SHA is hardware-accelerated.
+- **Key agreement (pairwise, directed messages — MVP #8):** X25519 ECDH → **HMAC-SHA256
+  KDF** (domain label `"PROJECT-BEE-DM-v1"`; HMAC over `mbedtls_hkdf` to avoid a
+  `CONFIG_MBEDTLS_HKDF_C` build dep) → per-peer **AES-256-GCM** directed-message key. The
+  static ECDH secret is derived once per peer and cached; X25519 runs in software (mbedTLS
+  curve25519) at pairing/first-use only, so no hot-path cost; SHA/AES are hardware-accelerated.
+  Implemented in [`proto/crypto`](../firmware/src/proto/crypto.h) (`crypto_dm_*`) +
+  [`core/identity`](../firmware/src/core/identity.h); the directed frame is
+  [`proto/msg.h`](../firmware/src/proto/msg.h) (`MT_MSG` 0x04). Best-effort: no forward
+  secrecy, no ACKs (both deferred to v1.1).
 - **Why not ChaCha20-Poly1305:** correct choice *without* AES hardware; here the S3's AES
   engine makes AES-GCM faster and lower-power. ChaCha20-Poly1305 is the documented
   fallback for board variants lacking the accelerator.
@@ -627,11 +636,22 @@ routed private-messaging system — that's v1.1.
 
 ### 5.3 Ships vs deferred
 - **MVP:** swarm-key AES-128-GCM sealed gossip + QR identity provisioning + replay
-  resistance via `(origin,seq)` + nonce discipline.
-- **v1.1:** pairwise X25519 sessions for private directed messages (`0x04`), key rotation,
-  forward secrecy. Deferred because pairwise routed messaging is the biggest crypto
-  time-sink and isn't needed for the launch demo. The `0x04` recipient-routed message in
-  `PROTOCOL.md` is v1.1; MVP messaging is swarm-broadcast only.
+  resistance via `(origin,seq)` + nonce discipline; **plus directed 1:1 messaging** (MVP #8)
+  — pairwise X25519 → AES-256-GCM, the `MT_MSG` (`0x04`) frame double-sealed inside the swarm
+  envelope (swarm relays blind, only the recipient decrypts). Phased M0–M5; see §5.4.
+- **v1.1:** key rotation, forward secrecy, and message ACKs/delivery receipts for directed
+  messaging. Deferred because they are the crypto time-sinks and aren't needed for the launch
+  demo; the MVP directed path is deliberately best-effort (static ECDH, fire-and-forget).
+
+### 5.4 Directed messaging build phases (MVP #8)
+- **M0** ✅ — crypto core (`crypto_dm_keygen/derive/seal/open`) + `core/identity` (per-BEE
+  X25519 keypair in NVS, `node_id == gossip origin_id`, ≤32-friend store). Hardware-validated.
+- **M1** — wire contract: `proto/msg.h` (`MT_MSG` frame) + the Messaging BLE service (§7.1) +
+  Dart mirror + parity tests.
+- **M2** — `mod/msg`: seal on send into an `MT_MSG` gossip broadcast; on RX dedup/relay blind,
+  decrypt when `dest_id == node_id`, publish an inbound-message bus event.
+- **M3** — wire the Messaging service into `ble_bridge` (Identity/AddFriend/SendMsg/MsgStream).
+- **M4/M5** — app QR pairing + chat UI (Flutter).
 
 ---
 
@@ -722,8 +742,13 @@ GATT peripheral. MTU negotiated up front (target 247–517) to shrink chunk coun
 - `Stats` (read/notify) — 4 stats + mood + stasis flag.
 - `Interact` (write) — user interaction events feeding stat gains.
 
-*(Messaging maps onto Control/ScanStream in MVP; a dedicated Messaging service is v1.1
-alongside pairwise crypto.)*
+**Messaging Service** (`BEE0-0005`) — directed 1:1 (MVP #8, §5.4). The BEE owns the X25519
+key and does all sealing/opening; the phone is a terminal that never touches ciphertext.
+- `Identity` (read) — `{node_id(u16), pubkey[32]}`, rendered as a QR for pairing.
+- `AddFriend` (write, `WRITE_ENC`) — `{node_id(u16), pubkey[32]}` scanned from a peer's QR.
+- `SendMsg` (write, `WRITE_ENC`) — `{dest_id(u16), text(utf8 ≤160)}`; the BEE seals + sends
+  over the mesh, plaintext never persists.
+- `MsgStream` (notify) — `{src_id(u16), msg_id(u16), len(u8), text}`, already decrypted.
 
 ### 7.2 Chunking large scan datasets
 BLE notifications are small (≈ MTU−3 bytes). Big tables use an app-layer frame:
@@ -796,7 +821,7 @@ flashing covers the 50 units, so it's a safe cut.
 
 ## 9. Explicitly deferred to v1.1 (and why)
 - SYN-stealth / OS-fingerprint scanning — raw-socket complexity; connect-scan ships.
-- Pairwise encrypted directed messaging (`0x04` routed), key rotation, forward secrecy — crypto time-sink.
+- Directed-messaging hardening: key rotation, forward secrecy, ACKs/delivery receipts — the crypto time-sinks. (Directed 1:1 messaging itself is **MVP #8**, §5.4; only these refinements defer.)
 - L2CAP CoC bulk BLE channel — notification-chunking suffices for MVP volumes.
 - OTA-over-BLE — flash budget on 8 MB; USB-C flashing covers launch.
 - Concurrent multi-consumer WiFi (CSI + enum together) — needs the full scheduler.

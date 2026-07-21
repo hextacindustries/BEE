@@ -66,15 +66,29 @@ propagate across the swarm via gossip; receiving a peer's mood nudges the local 
 (never down) — "mood contagion" weighted by Resonance (ARCHITECTURE §6). Mood is honest: its
 flavour follows the dominant recent driver, it is not `avg(stats)`.
 
-### 0x04 — Encrypted Message (v1.1 — not in MVP)
-*Directed chat needs pairwise X25519 sessions (ARCHITECTURE.md §5.3); MVP messaging is swarm-broadcast only. Reserved body layout:*
+### 0x04 — Directed Message (`MT_MSG`, MVP #8)
+Directed 1:1 chat between paired BEEs. Firmware source of truth is
+[`firmware/src/proto/msg.h`](../firmware/src/proto/msg.h). A message is **double-sealed**: an
+inner AES-256-GCM layer under the pairwise DM key (`X25519(my_priv, peer_pub)` → HMAC-SHA256 KDF,
+see [`proto/crypto`](../firmware/src/proto/crypto.h) `crypto_dm_*`) so **only the addressed
+recipient can read it**, wrapped in the normal gossip AES-128-GCM swarm seal so every swarm member
+relays it blind (dedup/TTL as usual). This is the inner, swarm-decrypted body carried in the
+gossip frame:
 ```
-Type: Person-to-person chat
-Body:
-  - Recipient ID (2 bytes) — target BEE MAC suffix
-  - Sender ID (2 bytes) — for replies
-  - Message (variable, max ~200 bytes)
+Body (msg_type 0x04) — all fields little-endian:
+  - dest_id (2 bytes) — recipient node_id (== gossip origin_id / STA-MAC low 16 bits)
+  - src_id  (2 bytes) — sender node_id (reply address + selects the KDF peer key)
+  - msg_id  (2 bytes) — per-sender counter (display/dedup; NOT the gossip seq)
+  - nonce   (12 bytes) — AES-256-GCM nonce for the inner seal
+  - ct_len  (1 byte)  — inner ciphertext length (== plaintext length, ≤ 160)
+  - ct      (ct_len)  — inner AES-256-GCM ciphertext of the UTF-8 message
+  - tag     (16 bytes) — inner AES-256-GCM auth tag
 ```
+Plaintext is capped at **160 bytes** (`MSG_TEXT_MAX`) so a sealed frame (35 B fixed overhead + ct)
+fits the 200-byte gossip payload budget. A valid inner tag authenticates the sender implicitly
+(both ends derive the same key); MVP has **no forward secrecy and no ACKs** (deferred to v1.1).
+Pairing (learning a peer's `node_id`+pubkey) is out-of-band via QR — see the Messaging BLE service
+below and ARCHITECTURE.md §5.4.
 
 ## Command Operations (phone → device over BLE)
 
@@ -178,6 +192,10 @@ and the Flutter Queen must use them verbatim. Base 128-bit UUID is
 | | | Metrics | `BEE00302` | notify | uptime/heap/drops |
 | VPet | `BEE00004` | Stats | `BEE00401` | notify/read | `{mood(u8), forage(u8), alert(u8), bond(u8), reson(u8), stasis(u8)}` (this BEE / origin 0) |
 | | | Interact | `BEE00402` | write | any write = interaction event (pet bump) |
+| Messaging | `BEE00005` | Identity | `BEE00501` | read | `{node_id(u16), pubkey[32]}` — this BEE's X25519 identity, rendered as a QR for pairing |
+| | | AddFriend | `BEE00502` | write | `{node_id(u16), pubkey[32]}` — teach this BEE a peer (scanned from the peer's QR) |
+| | | SendMsg | `BEE00503` | write | `{dest_id(u16), text(utf8, ≤160)}` — BEE seals + sends; plaintext never persists |
+| | | MsgStream | `BEE00504` | notify | `{src_id(u16), msg_id(u16), len(u8), text}` — inbound, already decrypted by the BEE |
 
 **ScanStream chunk frame** (§7.2), MTU target 247:
 ```
@@ -188,7 +206,7 @@ and the Flutter Queen must use them verbatim. Base 128-bit UUID is
  byte 6..  TLV records  (vocabulary above)
 ```
 
-- *(PCAP is written to the SD card at `/pcaps/beeNNNN.pcap`, not sent over BLE; directed messaging is v1.1)*
+- *(PCAP is written to the SD card at `/pcaps/beeNNNN.pcap`, not sent over BLE. Directed messaging rides the Messaging service + the mesh `MT_MSG` frame above — writes are `WRITE_ENC`; the BEE owns the X25519 key and does the sealing/opening, so the phone never handles ciphertext.)*
 
 **NetscanTarget** (`BEE00104`, write) lets the operator pick the network `netscan` joins,
 instead of it auto-resolving the strongest OPEN AP. The phone writes
