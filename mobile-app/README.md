@@ -16,7 +16,8 @@ giveaway). State is a `ChangeNotifier` service for now; migrates to Riverpod as 
 - [x] Home dashboard — scan list, live observations, telemetry, vpet card, control buttons
 - [ ] Network graph visualization (interactive)
 - [ ] RSSI heatmap
-- [ ] Encrypted swarm messaging + QR pairing
+- [x] Directed encrypted messaging + QR pairing — CHAT tab: show/scan pairing QRs, per-friend
+      1:1 chat (BEE seals under the pairwise DM key); on-hardware two-device round-trip pending
 - [ ] VPet sprite animation
 - [ ] Multi-BEE swarm aggregation (currently single-link)
 
