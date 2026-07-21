@@ -345,7 +345,8 @@ is now BLE-settable** — it's a modal port selector, not a fire control (§2.13
   authenticated-plaintext or drops per config — core loop unaffected.
 - **Directed messaging (MVP #8):** `core/identity` owns the per-BEE X25519 keypair (NVS) +
   friend store; `proto/crypto` `crypto_dm_*` does X25519→HMAC-SHA256→AES-256-GCM; `proto/msg`
-  is the `MT_MSG` frame; `mod/msg` (M2) routes it over `gossip`. See §5.4.
+  is the `MT_MSG` frame. Transport is `gossip` (relay-blind) bridged to the phone-link by
+  `core/msg_box`; seal/open lives in `ble_bridge`. See §5.4.
 - **Core:** 1; uses ESP32-S3 hardware AES.
 
 ### 2.10 VPet (`mod/vpet`)
@@ -643,15 +644,25 @@ routed private-messaging system — that's v1.1.
   messaging. Deferred because they are the crypto time-sinks and aren't needed for the launch
   demo; the MVP directed path is deliberately best-effort (static ECDH, fire-and-forget).
 
-### 5.4 Directed messaging build phases (MVP #8)
+### 5.4 Directed messaging build phases (MVP #8) — all implemented
 - **M0** ✅ — crypto core (`crypto_dm_keygen/derive/seal/open`) + `core/identity` (per-BEE
   X25519 keypair in NVS, `node_id == gossip origin_id`, ≤32-friend store). Hardware-validated.
-- **M1** — wire contract: `proto/msg.h` (`MT_MSG` frame) + the Messaging BLE service (§7.1) +
+- **M1** ✅ — wire contract: `proto/msg.h` (`MT_MSG` frame) + the Messaging BLE service (§7.1) +
   Dart mirror + parity tests.
-- **M2** — `mod/msg`: seal on send into an `MT_MSG` gossip broadcast; on RX dedup/relay blind,
-  decrypt when `dest_id == node_id`, publish an inbound-message bus event.
-- **M3** — wire the Messaging service into `ble_bridge` (Identity/AddFriend/SendMsg/MsgStream).
-- **M4/M5** — app QR pairing + chat UI (Flutter).
+- **M2** ✅ — transport (NOT a standalone `mod/msg` — that plan was dropped): a bounded shared
+  service `core/msg_box` (two best-effort rings) hands DM frames between the phone-link and the
+  mesh; `gossip` gained `emit_frame(msg_type,…)` and dispatches `MT_MSG` (peek `dest_id`, push to
+  `msg_box.rx` iff ours, relay blind by `(origin,seq)` exactly like `MT_SCAN`).
+- **M3** ✅ — the Messaging service in `ble_bridge` (Identity/AddFriend/SendMsg/MsgStream). Because
+  plaintext only exists with a phone attached, **DM seal/open lives here** (not a separate module):
+  SendMsg derives the key + AES-256-GCM-seals + packs → `msg_box.tx`; inbound drains `msg_box.rx`,
+  opens, and notifies MsgStream. Inner-seal AAD = the 6-byte cleartext `{dest,src,msg_id}` header.
+- **M4** ✅ — app QR pairing: `BeeIdentity.qrEncode/qrDecode` (`BEE1:` base64url), `qr_flutter` +
+  `mobile_scanner` (both BSD-3-Clause), a phone-local persisted friend cache, and the CHAT tab's
+  pairing surface (show-my-QR / scan-peer → AddFriend).
+- **M5** ✅ — app chat UI: per-friend conversation view (bubbles, composer → SendMsg, live inbox
+  from MsgStream). Threads are session-scoped (no on-phone history store yet).
+- **Remaining:** on-hardware validation of the full path (2 BEEs + 2 phones) — never run end to end.
 
 ---
 
