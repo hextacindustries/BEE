@@ -11,6 +11,12 @@
         android:maxSdkVersion="30" />
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
 
+    <!-- Camera: mobile_scanner reads a peer BEE's pairing QR (directed messaging, MVP #8).
+         Runtime-requested on first scan; not required so a device without a camera still installs. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+
     <application
         android:label="bee_queen"
         android:name="${applicationName}"

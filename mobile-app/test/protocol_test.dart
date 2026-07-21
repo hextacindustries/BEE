@@ -1,6 +1,7 @@
 // Protocol conformance tests — the app-side "bench". These hand-assemble the exact bytes
 // firmware/src/proto/tlv.cpp and ble_bridge.cpp emit and assert the Dart decoders read
 // them back correctly (offsets, endianness, signedness, CRC). No hardware/BLE needed.
+import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:bee_queen/protocol/tlv.dart';
@@ -490,6 +491,24 @@ void main() {
     test('MsgStream rejects a length that overruns the frame', () {
       final frame = Uint8List.fromList([0x34, 0x12, 0x07, 0x00, 0x09, 0x62]); // claims 9, has 1
       expect(InboundMsg.parse(frame), isNull);
+    });
+
+    test('QR pairing round-trips {node_id, pubkey} and carries the AddFriend bytes', () {
+      final id = BeeIdentity(nodeId: 0x24A5, pubkey: pubkey);
+      final qr = id.qrEncode();
+      expect(qr.startsWith('BEE1:'), isTrue);
+      expect(qr.contains('='), isFalse); // padding stripped
+      final back = BeeIdentity.qrDecode(qr)!;
+      expect(back.nodeId, 0x24A5);
+      expect(back.pubkey, pubkey);
+      // the decoded identity teaches a peer the exact same bytes an AddFriend write carries.
+      expect(back.toWire(), buildAddFriend(nodeId: 0x24A5, pubkey: pubkey));
+    });
+
+    test('QR decode rejects a wrong prefix, bad base64, and a wrong-length payload', () {
+      expect(BeeIdentity.qrDecode('http://evil'), isNull);           // not a BEE code
+      expect(BeeIdentity.qrDecode('BEE1:!!!!'), isNull);             // undecodable
+      expect(BeeIdentity.qrDecode('BEE1:${base64Url.encode([1, 2, 3])}'), isNull); // 3 bytes != 34
     });
   });
 }

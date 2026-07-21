@@ -11,15 +11,19 @@
 import 'dart:async';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'package:qr_flutter/qr_flutter.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
 
 import 'services/ble_service.dart';
 import 'protocol/wire.dart';
+import 'protocol/msg.dart';
 import 'models/observation.dart';
 
 void main() {
   runApp(const QueenApp());
   bee.loadNicknames(); // restore phone-local BEE names ({remoteId -> nickname})
   bee.loadSkipFireConfirm(); // restore the expert "skip fire confirmations" preference
+  bee.loadFriends(); // restore paired-peer cache (nicknames + keys) for directed messaging
 }
 
 final bee = BleService();
@@ -322,6 +326,7 @@ class _ConnectedShellState extends State<_ConnectedShell> {
       0 => _HiveScreen(onOpenTasks: () => setState(() => _tab = 2)),
       1 => _SwarmScreen(),
       3 => _StingerScreen(),
+      4 => _ChatScreen(),
       _ => _NetworkScreen(),
     };
     return Scaffold(
@@ -422,7 +427,7 @@ class _BottomNav extends StatelessWidget {
           item('SWARM', 1),
           item('NETWORK', 2),
           item('STINGER', 3),
-          item('CHAT', 4, live: false),
+          item('CHAT', 4),
           item('SETTINGS', 5, live: false),
         ],
       ),
@@ -2312,5 +2317,280 @@ class _ObsTile extends StatelessWidget {
       case ObsKind.anomaly:
         return '⚠️';
     }
+  }
+}
+
+// ---- CHAT: directed-message pairing (MVP #8, M4) ----------------------------
+// Pair two BEEs by QR: each BEE shows its Identity (node_id + X25519 pubkey) as a QR; scanning a
+// peer's QR writes AddFriend to the *connected* BEE so it can derive the pairwise key. The M5 phase
+// turns these friend rows into live conversations; here we establish + list the pairings.
+class _ChatScreen extends StatelessWidget {
+  _ChatScreen();
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 8, 0),
+          child: _screenHeader(context, title: 'CHAT', subtitle: 'DIRECTED // END-TO-END ENCRYPTED'),
+        ),
+        const SizedBox(height: 8),
+        Expanded(
+          child: bee.supportsMessaging
+              ? ListView(
+                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 20),
+                  children: [
+                    _myCodeCard(context),
+                    const SizedBox(height: 10),
+                    _pairButton(context),
+                    const SizedBox(height: 16),
+                    _friendsHeader(),
+                    const SizedBox(height: 6),
+                    ..._friendRows(),
+                  ],
+                )
+              : _unsupportedNotice(),
+        ),
+      ],
+    );
+  }
+
+  Widget _unsupportedNotice() => Center(
+        child: Padding(
+          padding: const EdgeInsets.all(28),
+          child: Text(
+            "This BEE's firmware has no messaging service.\nFlash a build with directed messaging to pair + chat.",
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: _muted, fontSize: 12, height: 1.5),
+          ),
+        ),
+      );
+
+  // The connected BEE's own pairing code — hand it to another operator to scan so their BEE learns
+  // this one. Reciprocal: this BEE only learns a peer once you scan the peer's QR (the Pair button).
+  Widget _myCodeCard(BuildContext context) {
+    final id = bee.myIdentity;
+    return Container(
+      decoration: BoxDecoration(
+        color: _panel,
+        border: Border.all(color: _border),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+      child: Row(
+        children: [
+          const Icon(Icons.qr_code_2, color: _amber, size: 26),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('THIS BEE',
+                    style: TextStyle(color: _dim, fontSize: 10, letterSpacing: 1.2)),
+                const SizedBox(height: 3),
+                Text(id == null ? 'identity unavailable' : 'BEE-${id.nodeId.toRadixString(16).padLeft(4, '0').toUpperCase()}',
+                    style: const TextStyle(color: _text, fontSize: 14, fontWeight: FontWeight.w700)),
+              ],
+            ),
+          ),
+          TextButton.icon(
+            onPressed: id == null ? null : () => _showMyQr(context, id),
+            icon: const Icon(Icons.visibility, size: 18),
+            label: const Text('Show QR'),
+            style: TextButton.styleFrom(foregroundColor: _amber),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _pairButton(BuildContext context) => SizedBox(
+        width: double.infinity,
+        child: FilledButton.icon(
+          style: FilledButton.styleFrom(backgroundColor: _amber, foregroundColor: _ink),
+          onPressed: () => _scanAndPair(context),
+          icon: const Icon(Icons.qr_code_scanner),
+          label: const Text('Pair a BEE (scan its QR)'),
+        ),
+      );
+
+  Widget _friendsHeader() => Row(
+        children: [
+          const Text('PAIRED BEES',
+              style: TextStyle(color: _dim, fontSize: 10, letterSpacing: 1.4)),
+          const SizedBox(width: 8),
+          Text('${bee.friends.length}',
+              style: const TextStyle(color: _muted, fontSize: 10)),
+        ],
+      );
+
+  List<Widget> _friendRows() {
+    final friends = bee.friends;
+    if (friends.isEmpty) {
+      return [
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 18),
+          child: Text('No paired BEEs yet. Scan a BEE’s QR to pair.',
+              style: const TextStyle(color: _muted, fontSize: 12)),
+        ),
+      ];
+    }
+    return friends
+        .map((f) => Container(
+              margin: const EdgeInsets.only(bottom: 8),
+              decoration: BoxDecoration(
+                color: _panelDark,
+                border: Border.all(color: _border),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: ListTile(
+                leading: const Icon(Icons.hexagon_outlined, color: _amber, size: 22),
+                title: Text(f.label, style: const TextStyle(color: _text, fontSize: 13)),
+                subtitle: Text('BEE-${f.code} · paired',
+                    style: const TextStyle(color: _muted, fontSize: 11)),
+                trailing: const Icon(Icons.lock, color: _green, size: 14),
+                // Conversations (tap to open a thread) arrive in M5; pairing is complete here.
+              ),
+            ))
+        .toList();
+  }
+
+  Future<void> _showMyQr(BuildContext context, BeeIdentity id) async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: _panel,
+        title: Text('BEE-${id.nodeId.toRadixString(16).padLeft(4, '0').toUpperCase()}',
+            style: const TextStyle(color: _text, fontSize: 16)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            // QR needs a light quiet-zone to scan reliably against the dark theme.
+            Container(
+              padding: const EdgeInsets.all(12),
+              color: Colors.white,
+              child: QrImageView(
+                data: id.qrEncode(),
+                version: QrVersions.auto,
+                size: 232,
+                backgroundColor: Colors.white,
+              ),
+            ),
+            const SizedBox(height: 12),
+            const Text('Have another operator scan this to pair their BEE with this one.',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: _muted, fontSize: 11, height: 1.4)),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _scanAndPair(BuildContext context) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final peer = await Navigator.of(context).push<BeeIdentity>(
+      MaterialPageRoute(builder: (_) => const _ScanPairPage()),
+    );
+    if (peer == null) return; // cancelled / nothing scanned
+    if (!context.mounted) return;
+
+    final nickCtl = TextEditingController();
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: _panel,
+        title: Text('Pair BEE-${peer.nodeId.toRadixString(16).padLeft(4, '0').toUpperCase()}?',
+            style: const TextStyle(color: _text, fontSize: 16)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('This teaches the connected BEE this peer’s key so it can send/receive '
+                'encrypted messages with it.',
+                style: TextStyle(color: _muted, fontSize: 12, height: 1.4)),
+            const SizedBox(height: 12),
+            TextField(
+              controller: nickCtl,
+              style: const TextStyle(color: _text),
+              decoration: const InputDecoration(labelText: 'Nickname (optional)', hintText: 'e.g. Hive Beta'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: _amber, foregroundColor: _ink),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Pair'),
+          ),
+        ],
+      ),
+    );
+    if (confirm != true) return;
+
+    final ok = await bee.pairFriend(peer, nick: nickCtl.text);
+    messenger.showSnackBar(SnackBar(
+      content: Text(ok
+          ? 'Paired BEE-${peer.nodeId.toRadixString(16).padLeft(4, '0').toUpperCase()}'
+          : 'Pairing failed (messaging unsupported or write error).'),
+    ));
+  }
+}
+
+// Full-screen camera scanner that returns the first valid BEE pairing identity (or null on back).
+class _ScanPairPage extends StatefulWidget {
+  const _ScanPairPage();
+  @override
+  State<_ScanPairPage> createState() => _ScanPairPageState();
+}
+
+class _ScanPairPageState extends State<_ScanPairPage> {
+  final _controller = MobileScannerController();
+  bool _handled = false; // guard: onDetect fires repeatedly; act on the first valid code only
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _onDetect(BarcodeCapture capture) {
+    if (_handled) return;
+    for (final bc in capture.barcodes) {
+      final id = BeeIdentity.qrDecode(bc.rawValue ?? '');
+      if (id != null) {
+        _handled = true;
+        Navigator.of(context).pop(id);
+        return;
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(
+        title: const Text('Scan a BEE QR'),
+        backgroundColor: Colors.transparent,
+      ),
+      body: Stack(
+        children: [
+          MobileScanner(controller: _controller, onDetect: _onDetect),
+          const Align(
+            alignment: Alignment.bottomCenter,
+            child: Padding(
+              padding: EdgeInsets.only(bottom: 40),
+              child: Text('Point at the other BEE’s pairing QR',
+                  style: TextStyle(color: Colors.white70, fontSize: 12)),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 }

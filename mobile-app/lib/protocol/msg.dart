@@ -32,6 +32,37 @@ class BeeIdentity {
   /// The bytes an AddFriend write carries to teach a *peer* BEE about this identity — same
   /// `node_id(u16) pubkey[32]` layout the Identity read produces.
   Uint8List toWire() => buildAddFriend(nodeId: nodeId, pubkey: pubkey);
+
+  /// Versioned, URL-safe string for the pairing QR: `BEE1:<base64url(node_id(u16) pubkey[32])>`
+  /// (34 payload bytes → 46 base64url chars, padding stripped). The prefix versions the scheme
+  /// and lets the scanner reject non-BEE codes. This is a phone-side transport of [toWire] — the
+  /// bytes are identical to what an AddFriend write carries.
+  static const _qrPrefix = 'BEE1:';
+
+  String qrEncode() {
+    final b = Uint8List(2 + _pubkeyLen);
+    b[0] = nodeId & 0xFF;
+    b[1] = (nodeId >> 8) & 0xFF;
+    b.setRange(2, 2 + _pubkeyLen, pubkey);
+    return _qrPrefix + base64Url.encode(b).replaceAll('=', '');
+  }
+
+  /// Parse a scanned pairing QR. Returns null on a wrong/missing prefix, bad base64, or a payload
+  /// that isn't exactly `node_id(u16) pubkey[32]` — so a stray QR from the wild is rejected cleanly.
+  static BeeIdentity? qrDecode(String s) {
+    final t = s.trim();
+    if (!t.startsWith(_qrPrefix)) return null;
+    var b64 = t.substring(_qrPrefix.length);
+    b64 += '=' * ((4 - b64.length % 4) % 4); // re-pad for the strict decoder
+    Uint8List bytes;
+    try {
+      bytes = base64Url.decode(b64);
+    } catch (_) {
+      return null;
+    }
+    if (bytes.length != 2 + _pubkeyLen) return null;
+    return parse(bytes);
+  }
 }
 
 /// A decrypted inbound message pushed on `chrMsgStream`.

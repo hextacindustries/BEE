@@ -42,6 +42,10 @@ dependencies:
   # Phone-local BEE nicknames ({remoteId -> name}). Names live on this phone only;
   # device-stored/bonded identity is a later feature (needs BLE auth — see memory).
   shared_preferences: ^2.3.2
+  # Directed-messaging QR pairing (MVP #8, M4). Both BSD-3-Clause — permissive, fits the
+  # open-source giveaway's license posture (same reason flutter_blue_plus is pinned to 1.x).
+  qr_flutter: ^4.1.0        # render this BEE's Identity as a pairing QR
+  mobile_scanner: ^7.4.0    # scan a peer BEE's Identity QR (camera; needs the perms below)
 
 dev_dependencies:
   flutter_test:

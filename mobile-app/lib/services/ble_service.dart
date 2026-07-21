@@ -5,6 +5,7 @@
 // A ChangeNotifier for now (ListenableBuilder in the UI); migrates cleanly to Riverpod
 // when the app grows. All BLE plumbing lives here — screens never touch flutter_blue_plus.
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -12,6 +13,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../protocol/gatt.dart';
 import '../protocol/chunk.dart';
 import '../protocol/wire.dart';
+import '../protocol/msg.dart';
 import '../models/observation.dart';
 
 enum LinkState { idle, scanning, connecting, connected, disconnected }
@@ -60,6 +62,33 @@ class ScannedBee {
   String get id => device.remoteId.str;
   /// Stable 6-hex hardware code (from the advertised name, else the MAC).
   String get code => BeeId.code(advName: advName, id: id);
+}
+
+/// A paired peer BEE (directed messaging, MVP #8). Phone-local mirror of a friend the connected
+/// BEE was taught via AddFriend — kept so the UI can list pairings and attach a nickname. The
+/// authoritative store is the BEE's NVS friend table; this is a convenience cache + name map.
+class Friend {
+  final int nodeId; // == the peer's gossip origin_id
+  final Uint8List pubkey; // 32-byte X25519 public key (scanned from the peer's QR)
+  String nick;
+  Friend({required this.nodeId, required this.pubkey, this.nick = ''});
+
+  String get code => nodeId.toRadixString(16).padLeft(4, '0').toUpperCase();
+  String get label => nick.isNotEmpty ? nick : 'BEE-$code';
+
+  Map<String, dynamic> toJson() => {'id': nodeId, 'k': base64Url.encode(pubkey), 'n': nick};
+  static Friend fromJson(Map<String, dynamic> j) =>
+      Friend(nodeId: j['id'] as int, pubkey: base64Url.decode(j['k'] as String), nick: (j['n'] as String?) ?? '');
+}
+
+/// One line in a directed-message conversation. Session-scoped (cleared on disconnect) — MVP has
+/// no on-phone message history store. `mine` = sent from here; else received on MsgStream.
+class ChatMessage {
+  final String text;
+  final bool mine;
+  final int msgId;
+  final DateTime at;
+  ChatMessage({required this.text, required this.mine, this.msgId = 0}) : at = DateTime.now();
 }
 
 class BleService extends ChangeNotifier {
@@ -292,6 +321,9 @@ class BleService extends ChangeNotifier {
     _obs.clear();
     _peers.clear();
     _alerts.clear();
+    _threads.clear(); // conversations are session-scoped (no on-phone history store yet)
+    myIdentity = null;
+    _identity = _addFriend = _sendMsg = null;
     vpet = null;
     beaconPreset = null;
     caps = null;
@@ -303,6 +335,24 @@ class BleService extends ChangeNotifier {
   BluetoothCharacteristic? _config;
   BluetoothCharacteristic? _netscanTarget;
   BluetoothCharacteristic? _vpetInteract;
+  BluetoothCharacteristic? _identity;   // read: connected BEE's Identity (→ QR)
+  BluetoothCharacteristic? _addFriend;  // write: teach the BEE a peer's key
+  BluetoothCharacteristic? _sendMsg;    // write: seal + send a directed message
+
+  // ---- directed messaging (MVP #8) ------------------------------------------
+  /// The connected BEE's own identity, read on connect — rendered as a pairing QR so *another*
+  /// operator can scan it and teach their BEE about this one. Null until read (or on old firmware).
+  BeeIdentity? myIdentity;
+  bool get supportsMessaging => _sendMsg != null;
+
+  // Phone-local friend cache (persisted) + per-peer session conversations.
+  final Map<int, Friend> _friends = {};
+  List<Friend> get friends =>
+      _friends.values.toList()..sort((a, b) => a.label.toLowerCase().compareTo(b.label.toLowerCase()));
+  Friend? friend(int nodeId) => _friends[nodeId];
+
+  final Map<int, List<ChatMessage>> _threads = {};
+  List<ChatMessage> thread(int nodeId) => List.unmodifiable(_threads[nodeId] ?? const []);
 
   Future<void> _wireNotifications(List<BluetoothService> services) async {
     for (final svc in services) {
@@ -312,6 +362,9 @@ class BleService extends ChangeNotifier {
         if (u == BeeGatt.chrConfig.toLowerCase()) _config = c;
         if (u == BeeGatt.chrNetscanTarget.toLowerCase()) _netscanTarget = c;
         if (u == BeeGatt.chrVpetInteract.toLowerCase()) _vpetInteract = c;
+        if (u == BeeGatt.chrIdentity.toLowerCase()) _identity = c;
+        if (u == BeeGatt.chrAddFriend.toLowerCase()) _addFriend = c;
+        if (u == BeeGatt.chrSendMsg.toLowerCase()) _sendMsg = c;
 
         if (u == BeeGatt.chrScanStream.toLowerCase()) {
           await _subscribe(c, _onScanStream);
@@ -325,9 +378,12 @@ class BleService extends ChangeNotifier {
           await _subscribe(c, _onNetscanStatus);
         } else if (u == BeeGatt.chrBattery.toLowerCase()) {
           await _subscribe(c, _onBattery);
+        } else if (u == BeeGatt.chrMsgStream.toLowerCase()) {
+          await _subscribe(c, _onMsgStream);
         }
       }
     }
+    await _readMyIdentity(); // best-effort: makes this BEE's pairing QR available
   }
 
   Future<void> _subscribe(
@@ -418,6 +474,15 @@ class BleService extends ChangeNotifier {
   void _onBattery(Uint8List b) {
     if (b.isEmpty) return;
     batteryPct = b[0];
+    notifyListeners();
+  }
+
+  /// A decrypted inbound directed message (the BEE already opened the seal). Append it to the
+  /// sender's thread; an unknown sender still shows up as a bare "BEE-XXXX" conversation.
+  void _onMsgStream(Uint8List b) {
+    final m = InboundMsg.parse(b);
+    if (m == null) return;
+    (_threads[m.srcId] ??= []).add(ChatMessage(text: m.text, mine: false, msgId: m.msgId));
     notifyListeners();
   }
 
@@ -559,6 +624,93 @@ class BleService extends ChangeNotifier {
       notifyListeners();
     }
     return ok;
+  }
+
+  // ---- directed messaging: identity, pairing, send (MVP #8) -----------------
+  static const _friendsKey = 'friends_v1';
+
+  /// Load the phone-local friend cache (nicknames + keys) from prefs. Call once at startup.
+  Future<void> loadFriends() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_friendsKey);
+    if (raw != null) {
+      try {
+        for (final j in (jsonDecode(raw) as List).cast<Map<String, dynamic>>()) {
+          final f = Friend.fromJson(j);
+          _friends[f.nodeId] = f;
+        }
+      } catch (e) {
+        debugPrint('friends load: $e'); // corrupt/legacy blob — start empty rather than crash
+      }
+    }
+    notifyListeners();
+  }
+
+  Future<void> _saveFriends() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_friendsKey, jsonEncode(_friends.values.map((f) => f.toJson()).toList()));
+  }
+
+  /// Read the connected BEE's Identity characteristic → [myIdentity] (rendered as a pairing QR).
+  Future<void> _readMyIdentity() async {
+    final c = _identity;
+    if (c == null) return;
+    try {
+      final v = await c.read();
+      myIdentity = BeeIdentity.parse(Uint8List.fromList(v));
+    } catch (e) {
+      debugPrint('identity read: $e');
+    }
+    notifyListeners();
+  }
+
+  /// Pair a peer scanned from its QR: teach the connected BEE the peer's key (AddFriend, WRITE_ENC)
+  /// and cache it locally. Returns false if messaging is unsupported or the write fails. Idempotent —
+  /// re-pairing updates the key and preserves any nickname.
+  Future<bool> pairFriend(BeeIdentity peer, {String? nick}) async {
+    final c = _addFriend;
+    if (c == null) return false;
+    try {
+      await c.write(buildAddFriend(nodeId: peer.nodeId, pubkey: peer.pubkey), withoutResponse: false);
+    } catch (e) {
+      debugPrint('addFriend write: $e');
+      return false;
+    }
+    final existing = _friends[peer.nodeId];
+    _friends[peer.nodeId] = Friend(
+      nodeId: peer.nodeId,
+      pubkey: peer.pubkey,
+      nick: nick?.trim().isNotEmpty == true ? nick!.trim() : (existing?.nick ?? ''),
+    );
+    await _saveFriends();
+    notifyListeners();
+    return true;
+  }
+
+  Future<void> renameFriend(int nodeId, String nick) async {
+    final f = _friends[nodeId];
+    if (f == null) return;
+    f.nick = nick.trim();
+    await _saveFriends();
+    notifyListeners();
+  }
+
+  /// Send a directed message to a paired peer. The BEE seals + routes it over the mesh; we echo it
+  /// into the local thread. Returns false if unsupported, empty/over-cap, or the write fails.
+  Future<bool> sendMessage(int destId, String text) async {
+    final c = _sendMsg;
+    if (c == null) return false;
+    final frame = buildSendMsg(destId: destId, text: text);
+    if (frame.isEmpty) return false; // empty or > msgTextMax UTF-8 bytes
+    try {
+      await c.write(frame, withoutResponse: false);
+    } catch (e) {
+      debugPrint('sendMsg write: $e');
+      return false;
+    }
+    (_threads[destId] ??= []).add(ChatMessage(text: text, mine: true));
+    notifyListeners();
+    return true;
   }
 
   Future<void> petBee() async {
