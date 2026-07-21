@@ -274,6 +274,20 @@ class BleService extends ChangeNotifier {
   // ---- connect / discover ---------------------------------------------------
   Future<void> connect(BluetoothDevice device, {String advName = ''}) async {
     await stopScan();
+
+    // Tear down any prior connection's notification listeners BEFORE re-wiring. flutter_blue_plus'
+    // `onValueReceived` is a filter over a GLOBAL event stream keyed by remoteId+UUID, so a stale
+    // subscription from an earlier connect() keeps firing after reconnect — leaving two live
+    // listeners per characteristic and duplicating every notification (messages, obs, vpet). A
+    // reconnect that doesn't pass through disconnect() (re-tap, auto-reconnect) would otherwise
+    // accumulate these. Idempotent: safe on a first connect too.
+    for (final s in _subs) {
+      s.cancel();
+    }
+    _subs.clear();
+    _command = _config = _netscanTarget = _vpetInteract = null;
+    _identity = _addFriend = _sendMsg = null;
+
     _device = device;
     _connectedAdvName = advName;
     _setLink(LinkState.connecting);
