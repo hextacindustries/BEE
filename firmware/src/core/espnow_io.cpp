@@ -20,10 +20,10 @@ static const uint8_t     BCAST[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 // RX callback (WiFi task context, Core 0 — not a true HW ISR, so a 0-timeout send is
 // legal). COPY ONLY into the ring; gossip parses/decrypts on Core 1. IDF 4.4 signature.
 static void recv_cb(const uint8_t* mac, const uint8_t* data, int len) {
-  (void)mac;
   if (len <= 0 || len > ESPNOW_FRAME_MAX) return;
   espnow_frame_t f;
   f.len = (uint8_t)len;
+  if (mac) memcpy(f.src, mac, 6); else memset(f.src, 0, 6);   // sender's WiFi MAC (swarm_roster)
   memcpy(f.buf, data, len);
   if (xQueueSend(s_rx, &f, 0) != pdTRUE) s_rx_drop++;
 }

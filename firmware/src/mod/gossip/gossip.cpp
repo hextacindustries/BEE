@@ -15,6 +15,7 @@
 #include "core/bus.h"
 #include "core/config.h"
 #include "core/espnow_io.h"
+#include "core/swarm_roster.h"
 #include "proto/tlv.h"
 #include "proto/crypto.h"
 #include <string.h>
@@ -146,6 +147,10 @@ static void handle_rx(const espnow_frame_t* f) {
     memcpy(pl, f->buf + HDR_LEN, pl_len);
   }
 
+  // Frame is authenticated (or plaintext-build) and novel: its ESP-NOW source is a swarm
+  // sibling we can hear directly. Note it so sensing modules never report it as a discovery.
+  swarm_roster_learn(f->src);
+
   // Re-publish each record locally, stamped with the peer's provenance so it doesn't
   // loop back out (local originators only stamp origin 0) and so ble_bridge/vpet see it.
   // Dispatch on the record type: MOOD → EVT_VPET (mood contagion), else → observation.
@@ -226,6 +231,7 @@ static bool gossip_init(void) {
   uint8_t mac[6] = {0};
   esp_wifi_get_mac(WIFI_IF_STA, mac);
   s_my_id = (mac[4] << 8) | mac[5];
+  swarm_roster_learn(mac);   // ensure self is in the roster before ble_scan starts publishing
   s_max_relay_depth = (uint8_t)config_get_u32(CFG_MAX_RELAY_DEPTH, 3);
   s_beacon_ms = config_get_u32(CFG_BEACON_MS, BEACON_MS_NORMAL);
 

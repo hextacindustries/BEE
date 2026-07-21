@@ -10,7 +10,9 @@
 #include "freertos/queue.h"
 
 #define ESPNOW_FRAME_MAX 250                 // ESP-NOW payload ceiling
-typedef struct { uint8_t len; uint8_t buf[ESPNOW_FRAME_MAX]; } espnow_frame_t;
+// src = the sender's WiFi MAC (the ESP-NOW source of a received frame). RX-only: it lets
+// gossip learn swarm siblings (core/swarm_roster) with no wire-format change. Unused on TX.
+typedef struct { uint8_t len; uint8_t src[6]; uint8_t buf[ESPNOW_FRAME_MAX]; } espnow_frame_t;
 
 bool          espnow_io_init(void);          // esp_now_init + broadcast peer + RX cb; idempotent
 void          espnow_io_start(void);         // request the RADIO_MESH lease (TX window)

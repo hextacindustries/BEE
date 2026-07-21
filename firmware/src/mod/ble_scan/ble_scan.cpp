@@ -12,6 +12,7 @@
 #include "esp_log.h"
 #include "core/module.h"
 #include "core/bus.h"
+#include "core/swarm_roster.h"
 
 static const char* TAG = "ble_scan";
 
@@ -154,6 +155,7 @@ class ScanCb : public NimBLEAdvertisedDeviceCallbacks {
     const uint8_t* raw = addr.getNative();
     uint8_t mac[6];
     for (int i = 0; i < 6; i++) mac[i] = raw[5 - i];
+    if (swarm_roster_contains(mac)) return;            // our own swarm — never observe/warn on siblings
     classify_ble(d, mac);                              // tracker/rogue sniffers (own dedup)
     if (!table_upsert(mac, millis())) return;
 
