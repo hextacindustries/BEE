@@ -10,6 +10,7 @@
 #include "core/bus.h"
 #include "core/config.h"
 #include "core/identity.h"
+#include "core/msg_box.h"
 #include "core/netscan_target.h"
 #include "core/radio.h"
 #include "core/registry.h"
@@ -26,6 +27,7 @@ extern "C" void app_main(void) {
   bus_init();
   config_init();
   identity_init();         // load-or-generate the X25519 messaging keypair (NVS); after config_init
+  msg_box_init();          // directed-message hand-off rings (ble_bridge <-> gossip); MVP #8 M2
   netscan_target_init();   // RAM-only STA target store (netscan picker); no NVS
   radio_init(config_home_channel());
   swarm_roster_init();     // seed our own MAC so sensing modules never report ourselves

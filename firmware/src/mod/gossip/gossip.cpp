@@ -15,9 +15,11 @@
 #include "core/bus.h"
 #include "core/config.h"
 #include "core/espnow_io.h"
+#include "core/msg_box.h"
 #include "core/swarm_roster.h"
 #include "proto/tlv.h"
 #include "proto/crypto.h"
+#include "proto/msg.h"
 #include <string.h>
 
 static const char* TAG = "gossip";
@@ -69,23 +71,26 @@ static uint16_t s_pl_len;
 static uint32_t s_last_flush;
 
 // counters (status())
-static uint32_t s_tx, s_rx_obs, s_rx_mood, s_dup, s_relay, s_authfail;
+static uint32_t s_tx, s_rx_obs, s_rx_mood, s_rx_msg, s_dup, s_relay, s_authfail;
 
-static void flush_tx(void) {
-  if (s_pl_len == 0) return;
+// Build one gossip frame of `msg_type` around `payload` (≤ TX_PAYLOAD_MAX), swarm-seal it if
+// crypto is up, and enqueue for TX. Shared by scan batches (MT_SCAN) and directed messages
+// (MT_MSG) so both get identical header/seq/seal handling — only the type byte + body differ.
+static void emit_frame(uint8_t msg_type, const uint8_t* payload, uint16_t plen) {
+  if (plen == 0 || plen > TX_PAYLOAD_MAX) return;
   uint8_t  frame[HDR_LEN + TX_PAYLOAD_MAX + CRYPTO_OVERHEAD];
   uint16_t seq = s_tx_seq++;
   bool     enc = crypto_available();
 
   frame[0] = GOSSIP_MAGIC;
   frame[1] = (GOSSIP_VER << 4) | (enc ? GF_ENCRYPTED : 0);
-  frame[2] = MT_SCAN;
+  frame[2] = msg_type;
   frame[3] = s_my_id & 0xFF; frame[4] = s_my_id >> 8;
   frame[5] = seq & 0xFF;     frame[6] = seq >> 8;
   frame[7] = DEFAULT_TTL;
   frame[8] = 0;
-  memcpy(frame + HDR_LEN, s_pl, s_pl_len);
-  uint16_t flen = HDR_LEN + s_pl_len;
+  memcpy(frame + HDR_LEN, payload, plen);
+  uint16_t flen = HDR_LEN + plen;
 
   if (enc) {
     // nonce = origin_id(2) | seq(2) | 0(8): unique per (origin,seq) under the swarm key.
@@ -93,9 +98,7 @@ static void flush_tx(void) {
     nonce[0] = s_my_id & 0xFF; nonce[1] = s_my_id >> 8;
     nonce[2] = seq & 0xFF;     nonce[3] = seq >> 8;
     uint8_t tag[CRYPTO_TAG_LEN];
-    if (!crypto_seal(frame, AAD_LEN, frame + HDR_LEN, s_pl_len, nonce, tag)) {
-      s_pl_len = 0; return;
-    }
+    if (!crypto_seal(frame, AAD_LEN, frame + HDR_LEN, plen, nonce, tag)) return;
     memcpy(frame + flen, nonce, CRYPTO_NONCE_LEN);
     memcpy(frame + flen + CRYPTO_NONCE_LEN, tag, CRYPTO_TAG_LEN);
     flen += CRYPTO_OVERHEAD;
@@ -103,9 +106,18 @@ static void flush_tx(void) {
 
   espnow_io_enqueue_tx(frame, flen);
   seen_insert(s_my_id, seq);        // pre-seed so a relayed echo of ours is dropped
-  s_pl_len = 0;
   s_tx++;
 }
+
+static void flush_tx(void) {
+  if (s_pl_len == 0) return;
+  emit_frame(MT_SCAN, s_pl, s_pl_len);
+  s_pl_len = 0;
+}
+
+// Broadcast one already-DM-sealed directed message (the inner MT_MSG frame from ble_bridge).
+// gossip only wraps it in the swarm envelope — it never sees the plaintext.
+static void flush_msg(const uint8_t* frame, uint16_t len) { emit_frame(MT_MSG, frame, len); }
 
 static void queue_bytes(const uint8_t* rec, uint16_t n) {
   if (n == 0) return;
@@ -150,6 +162,25 @@ static void handle_rx(const espnow_frame_t* f) {
   // Frame is authenticated (or plaintext-build) and novel: its ESP-NOW source is a swarm
   // sibling we can hear directly. Note it so sensing modules never report it as a discovery.
   swarm_roster_learn(f->src);
+
+  // Directed message (MT_MSG): the swarm-decrypted `pl` is the inner DM frame. It stays opaque
+  // to gossip — if it's addressed to us, hand it to ble_bridge (which holds the DM key) to open;
+  // otherwise we still relay it blind below. dest_id is the first 2 bytes (proto/msg.h).
+  if (h[2] == MT_MSG) {
+    if (pl_len >= 2) {
+      uint16_t dest = pl[0] | (pl[1] << 8);
+      if (dest == s_my_id) msg_box_rx_push(pl, pl_len);   // for us → decrypt on the ble side
+    }
+    s_rx_msg++;
+    if (ttl > 0 && hop < s_max_relay_depth) {              // relay (blind) exactly like MT_SCAN
+      espnow_frame_t r = *f;
+      r.buf[7] = ttl - 1;
+      r.buf[8] = hop + 1;
+      espnow_io_enqueue_tx(r.buf, r.len);
+      s_relay++;
+    }
+    return;
+  }
 
   // Re-publish each record locally, stamped with the peer's provenance so it doesn't
   // loop back out (local originators only stamp origin 0) and so ble_bridge/vpet see it.
@@ -215,6 +246,13 @@ static void gossip_task(void*) {
       else if (e.topic == TOPIC_VPET)   queue_local_vpet(&e.u.vpet);
     }
 
+    // Directed messages (ble_bridge sealed them): emit each promptly as its own MT_MSG frame,
+    // not batched with scan records. Beacon-cadence/Stealth gating does NOT apply — a message is
+    // an explicit operator action, not periodic presence chatter.
+    uint8_t  mf[MSG_FRAME_MAX];
+    uint16_t mflen;
+    while (msg_box_tx_pop(mf, sizeof(mf), &mflen)) flush_msg(mf, mflen);
+
     uint32_t now = millis();
     if (s_pl_len && now - s_last_flush > FLUSH_MS) { flush_tx(); s_last_flush = now; }
   }
@@ -249,6 +287,7 @@ static cJSON* gossip_status(void) {
   cJSON_AddNumberToObject(j, "txf", s_tx);          // frames sent
   cJSON_AddNumberToObject(j, "rxo", s_rx_obs);      // peer observations republished
   cJSON_AddNumberToObject(j, "rxm", s_rx_mood);     // peer moods republished (contagion)
+  cJSON_AddNumberToObject(j, "rxg", s_rx_msg);      // directed messages seen (MT_MSG, any dest)
   cJSON_AddNumberToObject(j, "dup", s_dup);
   cJSON_AddNumberToObject(j, "relay", s_relay);
   cJSON_AddNumberToObject(j, "authf", s_authfail);
