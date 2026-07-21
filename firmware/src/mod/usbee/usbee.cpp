@@ -1,20 +1,18 @@
-// mod/badusb — DuckyScript HID keystroke injection (ARCHITECTURE §2.13, CLAUDE.md v1.0).
-// The second WEAPON-SHAPED feature (after deauth), shipped DISABLED behind the same hard
-// ethics gate. Keystroke injection into arbitrary venue machines is exactly what the Goons
-// shut down — this is a proof-of-concept control, never an auto-firing tool.
+// mod/usbee — DuckyScript HID keystroke automation (ARCHITECTURE §2.13, CLAUDE.md v1.0).
+// An established pentest technique (after deauth): types a DuckyScript payload into a host you
+// own or are engaged to test, driven from the operator's phone. Never an auto-firing tool — the
+// operator is the safety.
 //
-//   * HARD ARM GATE: refuses to inject unless CFG_BADUSB_ARMED == true. Per-session, defaults
-//     false, same ethics model as deauth.test_mode — NEVER weaken it. Not flippable over BLE
-//     (ble_bridge denylist): arming is out-of-band, only the RUN order rides BLE ("fire from
-//     your pocket" while plugged into a target you own/consent to test).
-//   * USB IS MODAL (§2.13): HID and the CDC console are mutually-exclusive USB roles. HID needs
-//     a TinyUSB/OTG build — the default firmware is hardware-CDC (console + PCAP). Real
-//     injection lives behind BEE_BADUSB_HID (activates only when CFG_USB_MODE==hid), but that
-//     env is DEFERRED to v1.1: enabling TinyUSB under this dual arduino+espidf / IDF 4.4 build
-//     needs sdkconfig work, not just Arduino flags (see platformio.ini). Until then EVERY build
-//     ships this module as the audited DRY-RUN engine — it parses DuckyScript and logs the
-//     keystrokes it WOULD send, so the engine is testable everywhere and no CDC unit can inject.
-//   * AUDITED: every run self-logs (payload name, line count, armed/dry-run) as a WARN line.
+//   * OPERATOR-ARMED (§2.4.1): there is NO separate arm flag and no BOOT-button gate (mod/armgate
+//     was retired). The module never auto-fires — it types only on an explicit CMD_USBEE_RUN
+//     order, which the Queen app warns + confirms before sending, targeted at an in-scope host.
+//   * USB IS MODAL (§2.13) — this is what decides whether keystrokes actually reach the host:
+//     HID and the CDC console are mutually-exclusive USB roles. HID needs a TinyUSB/OTG build —
+//     this dual arduino+espidf build is hardware-CDC (console + PCAP), so it is ALWAYS the
+//     audited DRY-RUN engine: it parses DuckyScript and logs the keystrokes it WOULD send, and
+//     no CDC unit can inject. Real HID keystroke delivery is the pure-IDF fork's job (mod_idf/
+//     usbee_idf via esp_tinyusb); the legacy BEE_USBEE_HID env under IDF 4.4 was superseded by it.
+//   * AUDITED: every run self-logs (payload name, line count, delivery mode) as a WARN line.
 //
 // Payload source: a compiled-in benign default (types a banner — opens/destroys nothing) plus
 // an optional bench payload. NOTE (drift vs §2.13): scripts were speced to live in LittleFS,
@@ -31,7 +29,7 @@
 #include "core/bus.h"
 #include "core/config.h"
 
-#if defined(BEE_BADUSB_HID)
+#if defined(BEE_USBEE_HID)
 #include "USB.h"
 #include "USBHIDKeyboard.h"
 static USBHIDKeyboard s_kbd;
@@ -39,43 +37,41 @@ static USBHIDKeyboard s_kbd;
 
 // ---- BENCH ONLY: auto-run the default payload a few seconds after boot (dry-run unless this
 // is a HID build with usb.mode=hid) to prove the parser without a phone. Leave commented out
-// in shipped builds. Forces the arm gate for the harness, exactly like deauth's bench.
-// #define BEE_BADUSB_BENCH 1
+// in shipped builds — it self-fires without the app confirm, so dev desks only.
+// #define BEE_USBEE_BENCH 1
 
-static const char* TAG = "badusb";
+static const char* TAG = "usbee";
 
 // ---- tunables ---------------------------------------------------------------
-#define BADUSB_MAX_SCRIPT   2048    // RAM payload buffer (BLE-push or compiled default)
-#define BADUSB_DEFAULT_GAP  5       // ms between keystrokes (host HID debounce headroom)
-#define BADUSB_MAX_LINES    256     // refuse absurd scripts (bounded run)
+#define USBEE_MAX_SCRIPT   2048    // RAM payload buffer (BLE-push or compiled default)
+#define USBEE_DEFAULT_GAP  5       // ms between keystrokes (host HID debounce headroom)
+#define USBEE_MAX_LINES    256     // refuse absurd scripts (bounded run)
 
 // Benign default payload: types a banner into whatever has focus. Opens no shell, runs no
 // command — a keystroke-path proof only. Real payloads are pushed over BLE onto a target
 // you own. (\n separates DuckyScript lines.)
 static const char* DEFAULT_PAYLOAD =
-  "REM PROJECT BEE badusb proof-of-concept\n"
+  "REM PROJECT BEE usbee proof-of-concept\n"
   "DEFAULT_DELAY 40\n"
   "DELAY 500\n"
-  "STRING BEE badusb PoC :: keystrokes injected\n"
+  "STRING BEE usbee PoC :: keystrokes injected\n"
   "ENTER\n";
 
 // ---- state ------------------------------------------------------------------
 static QueueHandle_t s_sub;
 static TaskHandle_t  s_task;      // bus loop (keeps draining so STOP is seen mid-run)
 static TaskHandle_t  s_worker;    // one-shot: runs a single payload
-static char          s_script[BADUSB_MAX_SCRIPT];
+static char          s_script[USBEE_MAX_SCRIPT];
 static const char*   s_payload_name = "default";
 static volatile bool s_running;
 static volatile bool s_abort;
 
 // counters (status())
-static uint32_t s_runs, s_refused, s_lines_run, s_keys;
-
-static bool armed(void) { return config_get_bool(CFG_BADUSB_ARMED, false); }  // hard ethics gate
+static uint32_t s_runs, s_lines_run, s_keys;
 
 // True only when this build + role can actually drive HID lines onto the wire.
 static bool hid_live(void) {
-#if defined(BEE_BADUSB_HID)
+#if defined(BEE_USBEE_HID)
   return config_get_u32(CFG_USB_MODE, 0) == 1;   // usb.mode == hid
 #else
   return false;                                  // CDC build: dry-run only
@@ -84,7 +80,7 @@ static bool hid_live(void) {
 
 // ---- HID backend (compiled only in the OTG build; no-ops as dry-run logging otherwise) ----
 // A DuckyScript key name → HID usage. Returns 0 for unknown (caller logs/skips).
-#if defined(BEE_BADUSB_HID)
+#if defined(BEE_USBEE_HID)
 static uint8_t key_for(const char* name) {
   if (!strcasecmp(name, "ENTER") || !strcasecmp(name, "RETURN")) return KEY_RETURN;
   if (!strcasecmp(name, "TAB"))                                  return KEY_TAB;
@@ -113,8 +109,8 @@ static uint8_t mod_for(const char* name) {
 
 static void hid_string(const char* s) {
   s_keys += strlen(s);
-#if defined(BEE_BADUSB_HID)
-  if (hid_live()) { for (const char* p = s; *p && !s_abort; p++) { s_kbd.write((uint8_t)*p); delay(BADUSB_DEFAULT_GAP); } return; }
+#if defined(BEE_USBEE_HID)
+  if (hid_live()) { for (const char* p = s; *p && !s_abort; p++) { s_kbd.write((uint8_t)*p); delay(USBEE_DEFAULT_GAP); } return; }
 #endif
   ESP_LOGW(TAG, "[dry-run] STRING \"%s\"", s);
 }
@@ -123,7 +119,7 @@ static void hid_string(const char* s) {
 // "GUI r"). tokens[0..n). Pure dry-run logging when HID isn't live.
 static void hid_combo(char tokens[][16], int n) {
   s_keys++;
-#if defined(BEE_BADUSB_HID)
+#if defined(BEE_USBEE_HID)
   if (hid_live()) {
     uint8_t held[8]; int nh = 0; uint8_t final_key = 0;
     for (int i = 0; i < n; i++) {
@@ -132,7 +128,7 @@ static void hid_combo(char tokens[][16], int n) {
       else final_key = key_for(tokens[i]);   // last non-modifier wins
     }
     if (final_key) s_kbd.press(final_key);
-    delay(BADUSB_DEFAULT_GAP * 2);
+    delay(USBEE_DEFAULT_GAP * 2);
     s_kbd.releaseAll();
     return;
   }
@@ -147,11 +143,11 @@ static void hid_combo(char tokens[][16], int n) {
 // modifier combos (GUI/CTRL/ALT/SHIFT [+ key]) plus bare named keys (TAB, ESC, arrows...).
 static void run_script(const char* script) {
   s_running = true; s_abort = false; s_runs++; s_lines_run = 0;
-  uint32_t default_delay = BADUSB_DEFAULT_GAP;
+  uint32_t default_delay = USBEE_DEFAULT_GAP;
 
   const char* p = script;
   int lines = 0;
-  while (*p && !s_abort && lines < BADUSB_MAX_LINES) {
+  while (*p && !s_abort && lines < USBEE_MAX_LINES) {
     // pull one line
     char line[256]; int li = 0;
     while (*p && *p != '\n' && li < (int)sizeof(line) - 1) line[li++] = *p++;
@@ -196,7 +192,7 @@ static void run_script(const char* script) {
     s_lines_run++;
     if (default_delay && !s_abort) delay(default_delay);
   }
-#if defined(BEE_BADUSB_HID)
+#if defined(BEE_USBEE_HID)
   if (hid_live()) s_kbd.releaseAll();   // never leave a modifier latched on the host (abort mid-combo)
 #endif
   s_running = false;
@@ -205,20 +201,15 @@ static void run_script(const char* script) {
 // ---- gate + drive one run ---------------------------------------------------
 static void do_run(void) {
   if (s_running) { ESP_LOGW(TAG, "busy — a payload is already running"); return; }
-  if (!armed()) {
-    s_refused++;
-    ESP_LOGW(TAG, "REFUSED: badusb_arm is OFF (ethics gate)");
-    return;
-  }
   // AUDIT LINE — every run is logged, with the actual delivery mode.
-  ESP_LOGW(TAG, "RUN payload='%s' mode=%s armed=1", s_payload_name,
+  ESP_LOGW(TAG, "RUN payload='%s' mode=%s", s_payload_name,
            hid_live() ? "HID(live)" : "dry-run");
   run_script(s_script);
   ESP_LOGW(TAG, "RUN done: %u line(s), %u keystroke(s)", s_lines_run, s_keys);
 }
 
 // A payload runs on its own short-lived task, NOT inline on the bus loop — otherwise the bus
-// task blocks in do_run for the whole payload and a queued CMD_BADUSB_STOP is never seen until
+// task blocks in do_run for the whole payload and a queued CMD_USBEE_STOP is never seen until
 // it already finished. With the worker, s_task keeps draining and STOP flips s_abort mid-run.
 static void run_worker(void*) {
   do_run();
@@ -231,44 +222,39 @@ static void start_run(void) {
 }
 
 // ---- bus task ---------------------------------------------------------------
-static void badusb_task(void*) {
-#ifdef BEE_BADUSB_BENCH
+static void usbee_task(void*) {
+#ifdef BEE_USBEE_BENCH
   vTaskDelay(pdMS_TO_TICKS(7000));
-  config_set_bool(CFG_BADUSB_ARMED, true);              // bench forces the arm gate (dev only)
-  start_run();
+  start_run();                                         // dev-desk auto-fire (no app confirm)
 #endif
   for (;;) {
     evt_t e;
     if (xQueueReceive(s_sub, &e, portMAX_DELAY) != pdTRUE) continue;
     if (!(e.topic & TOPIC_COMMAND)) continue;
-    if (e.u.command.op == CMD_BADUSB_RUN)  start_run();
-    else if (e.u.command.op == CMD_BADUSB_STOP) s_abort = true;
+    if (e.u.command.op == CMD_USBEE_RUN)  start_run();
+    else if (e.u.command.op == CMD_USBEE_STOP) s_abort = true;
   }
 }
 
 // ---- module vtable ----------------------------------------------------------
-static bool badusb_init(void) {
+static bool usbee_init(void) {
   s_sub = bus_subscribe(TOPIC_COMMAND, 8);
   if (!s_sub) { ESP_LOGE(TAG, "bus_subscribe failed"); return false; }
-  // PER-SESSION arm gate: a weapon must NEVER survive a power-cycle. Clear any armed flag
-  // left in NVS (bench build, a unit armed on the desk then handed out) so every boot starts
-  // disarmed. Only write when actually set, to spare flash.
-  if (config_get_bool(CFG_BADUSB_ARMED, false)) config_set_bool(CFG_BADUSB_ARMED, false);
   strncpy(s_script, DEFAULT_PAYLOAD, sizeof(s_script) - 1);
   s_script[sizeof(s_script) - 1] = 0;
   return true;
 }
 
-static void badusb_start(void) {
-#if defined(BEE_BADUSB_HID)
+static void usbee_start(void) {
+#if defined(BEE_USBEE_HID)
   if (config_get_u32(CFG_USB_MODE, 0) == 1) { s_kbd.begin(); USB.begin(); }  // claim USB as HID
 #endif
-  xTaskCreatePinnedToCore(badusb_task, "badusb", 4096, NULL, 4, &s_task, 1);
-  ESP_LOGI(TAG, "ready (disabled; gate=badusb_arm, backend=%s)",
+  xTaskCreatePinnedToCore(usbee_task, "usbee", 4096, NULL, 4, &s_task, 1);
+  ESP_LOGI(TAG, "ready (order-only; app confirms RUN; backend=%s)",
            hid_live() ? "HID" : "dry-run");
 }
 
-static void badusb_stop(void) {
+static void usbee_stop(void) {
   s_abort = true;
   // Let an in-flight run unwind (release any held keys, exit the loop) before tearing the
   // worker down — deleting mid-combo in a HID build would strand modifiers on the target.
@@ -277,20 +263,18 @@ static void badusb_stop(void) {
   if (s_task)   { vTaskDelete(s_task);   s_task = nullptr; }
 }
 
-static cJSON* badusb_status(void) {
+static cJSON* usbee_status(void) {
   cJSON* j = cJSON_CreateObject();
-  cJSON_AddBoolToObject(j,   "armed", armed());
   cJSON_AddBoolToObject(j,   "hid",   hid_live());       // false = dry-run build/role
   cJSON_AddBoolToObject(j,   "run",   s_running);
   cJSON_AddNumberToObject(j, "runs",  s_runs);
-  cJSON_AddNumberToObject(j, "refus", s_refused);        // blocked by ethics gate
   cJSON_AddNumberToObject(j, "keys",  s_keys);           // keystrokes emitted/logged
   return j;
 }
 
-extern const bee_module_t mod_badusb;
-const bee_module_t mod_badusb = {
-  "badusb",
+extern const bee_module_t mod_usbee;
+const bee_module_t mod_usbee = {
+  "usbee",
   CAP_USES_USB,
-  badusb_init, badusb_start, badusb_stop, nullptr, badusb_status,
+  usbee_init, usbee_start, usbee_stop, nullptr, usbee_status,
 };

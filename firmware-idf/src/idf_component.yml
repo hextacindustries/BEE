@@ -2,7 +2,7 @@
 ##
 ## The whole reason this fork exists: ONE TinyUSB stack. The dual arduino+espidf build pulled
 ## TinyUSB twice (arduino-esp32's copy AND esp_tinyusb) and they collided at link, so real USB
-## HID was impossible and badusb shipped dry-run only. Pure-IDF pulls esp_tinyusb ALONE, so the
+## HID was impossible and usbee shipped dry-run only. Pure-IDF pulls esp_tinyusb ALONE, so the
 ## same image can do esp_wifi injection + ESP-NOW + NimBLE *and* enumerate as a USB HID keyboard.
 ##
 ## esp_tinyusb is Espressif's thin wrapper over TinyUSB (descriptors, driver install, the USB

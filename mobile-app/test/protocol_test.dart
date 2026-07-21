@@ -355,10 +355,11 @@ void main() {
       expect(b, [0x01, 0x00, 0x0B, 0x00, 0x00, 0x00]);
     });
 
-    test('gated keys are flagged so the UI never offers them over BLE', () {
+    test('firing gates are flagged so the UI never offers them over BLE', () {
       expect(BeeConfigKey.deauthTestMode.isGatedOverBle, true);
-      expect(BeeConfigKey.usbMode.isGatedOverBle, true);
-      expect(BeeConfigKey.badusbArmed.isGatedOverBle, true);
+      expect(BeeConfigKey.usbeeArmed.isGatedOverBle, true);
+      // usbMode is a modal port selector (PCAP vs Ducky), not a trigger — app drives it directly.
+      expect(BeeConfigKey.usbMode.isGatedOverBle, false);
       expect(BeeConfigKey.homeChannel.isGatedOverBle, false);
     });
   });

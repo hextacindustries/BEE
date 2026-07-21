@@ -30,7 +30,7 @@ CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
 CONFIG_ESP_WIFI_CSI_ENABLED=y
 
 # Console + logs on the S3's USB-Serial-JTAG controller (native USB-C), leaving the
-# USB-OTG PHY free for the modal TinyUSB (BadUSB HID) added in task #6. The console and
+# USB-OTG PHY free for the modal TinyUSB (USBEE HID) added in task #6. The console and
 # TinyUSB share the DP/DM pads: TinyUSB is installed only at runtime (usb.mode==hid), at
 # which point it claims the PHY and the JTAG console goes quiet — USB is modal (§2.13).
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
@@ -38,3 +38,8 @@ CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 # esp_tinyusb: one HID interface (our boot keyboard). CFG_TUD_HID is derived from this;
 # leave it 0 and tud_hid_* compiles to nothing. CDC/MSC stay off — HID-only device.
 CONFIG_TINYUSB_HID_COUNT=1
+
+# FATFS long filenames (core/storage microSD). Default IDF FATFS is 8.3-only, which rejects
+# 4-char extensions like ".pcap" (/pcaps/beeNNNN.pcap) and long DuckyScript names in /scripts.
+# HEAP working buffer (not STACK) so the LFN scratch never overflows a small module task stack.
+CONFIG_FATFS_LFN_HEAP=y

@@ -90,8 +90,8 @@ structures like `deauth_cmd_t`).
 | `0x0020` | `CMD_DEAUTH_FIRE` | `deauth_cmd_t` (below) | explicit deauth TX order (requires `CFG_DEAUTH_TEST_MODE`) |
 | `0x0030` | `CMD_NETSCAN_START` | generic `command_evt_t`; `a` = scan profile (`0`=full, `-1`=ping/host-discovery, `-2`=ARP/L2 discovery, `>0`=single TCP port to sweep) | start STA connect + scan (requires `CFG_NETSCAN_ENABLED`) |
 | `0x0031` | `CMD_NETSCAN_STOP` | generic `command_evt_t` | abort in-progress scan, disconnect, resume mesh |
-| `0x0040` | `CMD_BADUSB_RUN` | generic `command_evt_t` | run loaded DuckyScript payload (requires `CFG_BADUSB_ARMED`) |
-| `0x0041` | `CMD_BADUSB_STOP` | generic `command_evt_t` | abort in-progress payload injection |
+| `0x0040` | `CMD_USBEE_RUN` | generic `command_evt_t` | run loaded DuckyScript payload (requires `CFG_USBEE_ARMED`) |
+| `0x0041` | `CMD_USBEE_STOP` | generic `command_evt_t` | abort in-progress payload injection |
 
 **deauth_cmd_t** (op=`0x0020`, 14 bytes total):
 ```c
@@ -103,8 +103,9 @@ typedef struct {
   uint8_t  count;        // frames to send (clamped to 8; 0 = default burst)
 } deauth_cmd_t;
 ```
-Gated by `CFG_DEAUTH_TEST_MODE` (must be armed before each fire). Every burst is audit-logged
-(target, count, TX result). Rate-limited (500 ms min between orders). See ARCHITECTURE.md §2.4.
+Order-only: fires on this explicit, targeted command (the Queen app confirms first); there is no
+arm flag. Every burst is audit-logged (target, count, TX result). Rate-limited (500 ms min between
+orders), bounded (≤8 frames/order), never auto-targets. See ARCHITECTURE.md §2.4.
 
 ## TLV Record Vocabulary (shared serializer)
 
@@ -168,7 +169,7 @@ and the Flutter Queen must use them verbatim. Base 128-bit UUID is
 |---------|------|----------------|------|----|------|
 | Control | `BEE00001` | Command | `BEE00101` | write | `{op(u16), a(i32), b(i32)}` |
 | | | Config | `BEE00102` | r/w | `{key(u16), value(i32)}` |
-| | | Status | `BEE00103` | notify | `{mode(u8), channel(u8), arm(u8)}` — `arm` bit0=deauth gate open, bit1=badusb gate open (read-only; byte optional on old fw) |
+| | | Status | `BEE00103` | notify | `{mode(u8), channel(u8), caps(u8)}` — `caps` bit0=deauth present, bit1=Ducky-(hid)-mode-live i.e. a USBEE RUN will really type (read-only; byte optional on old fw) |
 | | | NetscanTarget | `BEE00104` | write | `{ssid_len(u8), ssid, pass_len(u8), pass}` (empty = clear) |
 | | | NetscanStatus | `BEE00105` | notify | `{state(u8), reason(u8), hosts(u16), ports(u16), ip[4], ssid_len(u8), ssid}` |
 | Scan Data | `BEE00002` | ScanStream | `BEE00201` | notify | chunk frame (below) |
@@ -224,8 +225,8 @@ The phone writes a config key-value pair; the BEE persists it in NVS and publish
 | 1 | `CFG_HOME_CHANNEL` | 1, 6, or 11 | ESP-NOW mesh rendezvous channel; default 6 |
 | 2 | `CFG_POWER_MODE` | 0=ACTIVE, 1=PATROL, 2=DORMANT | Radio/VPet power state |
 | 3 | `CFG_SCAN_INTENSITY` | 0–3 | WiFi/BLE scan dwell and rate |
-| 4 | `CFG_DEAUTH_TEST_MODE` | 0=off, 1=armed | Ethics gate for deauth TX (requires explicit arm each session) |
-| 5 | `CFG_USB_MODE` | 0=cdc, 1=hid | USB role selection (CDC-ACM for PCAP/console, HID for BadUSB) |
+| 4 | `CFG_DEAUTH_TEST_MODE` | 0=off, 1=armed | **Vestigial** — deauth is now order-only (fires on `CMD_DEAUTH_FIRE`); kept for wire-key stability. Still refused over BLE. |
+| 5 | `CFG_USB_MODE` | 0=cdc, 1=hid | USB role selector (CDC-ACM for PCAP/console, HID for USBEE). **BLE-settable** — a write reboots the BEE to re-enumerate. |
 | 6 | `CFG_MAX_RELAY_DEPTH` | 1–10 | Gossip relay hop limit (default 3) |
 | 7 | `CFG_VPET_STATS` | packed u32 | Persistence: `forage \| (alert<<8) \| (bond<<16) \| (reson<<24)` (internal; byte order unchanged from the pre-rework packing) |
 | 8 | `CFG_CSI_ENABLED` | 0=off, 1=on | WiFi motion tripwire armed/disarmed (default off, opt-in) |
@@ -233,18 +234,22 @@ The phone writes a config key-value pair; the BEE persists it in NVS and publish
 | 10 | `CFG_PCAP_CHANNEL` | 0–13 | Channel PCAP dwells on while armed (0 = home channel) |
 | 11 | `CFG_NETSCAN_ENABLED` | 0=off, 1=on | STA connect + port scan enable/disable (default off, opt-in) |
 | 12 | `CFG_NETSCAN_OPEN_ONLY` | 0=allow all, 1=only OPEN | Auto-connect target filter (default 1; safety rail) |
-| 13 | `CFG_BADUSB_ARMED` | 0=off, 1=armed | Ethics gate for BadUSB HID injection (requires explicit arm each session; local-only) |
+| 13 | `CFG_USBEE_ARMED` | 0=off, 1=armed | **Vestigial** — USBEE is now order-only (fires on `CMD_USBEE_RUN`; really types only when `CFG_USB_MODE`=hid); kept for wire-key stability. Still refused over BLE. |
 | 14 | `CFG_BEACON_MS` | ms (0=Dark) | Stealth Mode beacon cadence: Lively 5000 / Normal 15000 / Stealth 60000 / Dark 0 (mesh-silent). **Not gated** — benign, BLE-settable |
 
-**Gated keys** (`CFG_DEAUTH_TEST_MODE`, `CFG_USB_MODE`, `CFG_BADUSB_ARMED`) are refused over BLE
-by `ble_bridge`'s `cfg_key_is_gated()` — they require a physically-present operator. Every other
+**Refused keys** (`CFG_DEAUTH_TEST_MODE`, `CFG_USBEE_ARMED`) are rejected over BLE by
+`ble_bridge`'s `cfg_key_is_gated()`. These are now **vestigial** — nothing reads them — but they
+stay off the BLE path as a courtesy. **`CFG_USB_MODE` is BLE-settable** (it's a modal port
+selector, not a weapon); a write persists it and reboots the BEE to re-enumerate USB. Every other
 key, including `CFG_BEACON_MS`, is BLE-settable.
 
-The physically-present operator is `mod/armgate`: a long-press (~1.5 s) of the Xiao's onboard
-**BOOT button (GPIO0)** toggles `CFG_DEAUTH_TEST_MODE` and `CFG_BADUSB_ARMED` together (SAFE⇄ARMED),
-per-session (a reboot always disarms). The phone never sets these — it only *reads* the resulting
-state from the Status characteristic's `arm` byte, so the STINGER tab can render armed/safe honestly.
-The FIRE/RUN *orders* still ride BLE (`CMD_DEAUTH_FIRE` / `CMD_BADUSB_RUN`) but bounce unless armed.
+**Operator-armed offensive model.** There is no arm flag and no physical arm vector — `mod/armgate`
+was retired. `deauth`/`usbee` fire on explicit orders (`CMD_DEAUTH_FIRE` / `CMD_USBEE_RUN`); the
+Queen app **warns + confirms** before sending each (suppressible via a phone-local "skip fire
+confirmations" toggle). Honest rails stay in firmware: deauth is bounded/rate-limited/audited and
+never auto-targets; USBEE really types only when `CFG_USB_MODE`=hid, else it's an audited dry-run.
+The Status characteristic **byte 2** now carries capability/mode flags (bit0 deauth present, bit1
+Ducky-mode-live), read-only, so the STINGER tab shows what a RUN will actually do.
 
 ## Backpressure & Flow Control
 

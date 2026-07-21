@@ -18,6 +18,8 @@
 // Delete this file + its registry line and capture stops; nothing else references it.
 #include <Arduino.h>
 #include <string.h>
+#include <stdio.h>
+#include <dirent.h>
 #include "esp_wifi.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
@@ -28,6 +30,7 @@
 #include "core/config.h"
 #include "core/radio.h"
 #include "core/rx.h"
+#include "core/storage.h"
 
 static const char* TAG = "pcap";
 
@@ -59,6 +62,16 @@ static volatile bool s_hdr_pending;     // emit the libpcap global header before
 static volatile uint32_t s_dropped;     // ring overflow (near-ISR)
 static uint32_t s_emitted, s_encerr;
 static uint64_t s_bytes;
+
+// SD sink: when a card is mounted we ALSO write a real binary .pcap into /pcaps (no PC needed).
+// Binary here — the base64 framing is only for coexisting with log text on the USB console.
+static FILE*    s_sd;                    // open capture file, or nullptr (no card / not capturing)
+static char     s_sd_path[64];
+static uint32_t s_sd_bytes;
+static uint32_t s_sd_since_sync;         // records since last fflush (persist periodically)
+static void sd_open(void);               // defined below arm/disarm; emit_record() calls sd_write()
+static void sd_write(const uint8_t* rec, size_t len);
+static void sd_close(void);
 
 static uint8_t pcap_channel(void) {
   uint8_t c = (uint8_t)config_get_u32(CFG_PCAP_CHANNEL, 0);
@@ -111,8 +124,58 @@ static void emit_record(const pcap_rec_t* r) {
   memcpy(rec + 8,  &incl, 4);
   memcpy(rec + 12, &orig, 4);
   memcpy(rec + 16, r->buf, r->incl_len);
-  emit_b64(rec, 16 + r->incl_len);
+  emit_b64(rec, 16 + r->incl_len);       // USB console (base64, coexists with logs)
+  sd_write(rec, 16 + r->incl_len);       // SD card (raw binary .pcap) — no-op if no card
   s_emitted++; s_bytes += r->incl_len;
+}
+
+// ---- SD .pcap sink ----------------------------------------------------------
+// Pick the next free /pcaps/beeNNNN.pcap so captures never overwrite across reboots.
+static void sd_pick_path(char* out, size_t cap) {
+  uint32_t next = 0;
+  DIR* d = opendir(STORAGE_PCAP_DIR);
+  if (d) {
+    struct dirent* e;
+    while ((e = readdir(d)) != nullptr) {
+      unsigned n;
+      if (sscanf(e->d_name, "bee%u.pcap", &n) == 1 && n + 1 > next) next = n + 1;
+    }
+    closedir(d);
+  }
+  snprintf(out, cap, STORAGE_PCAP_DIR "/bee%04u.pcap", (unsigned)next);
+}
+
+// Open a fresh capture file and write the 24-byte libpcap global header (once, binary).
+static void sd_open(void) {
+  if (!storage_ready()) return;
+  sd_pick_path(s_sd_path, sizeof(s_sd_path));
+  s_sd = fopen(s_sd_path, "wb");
+  if (!s_sd) { ESP_LOGW(TAG, "SD open %s failed", s_sd_path); return; }
+  uint8_t h[24];
+  const uint32_t magic = 0xa1b2c3d4;
+  memcpy(h, &magic, 4);
+  h[4] = 2; h[5] = 0; h[6] = 4; h[7] = 0;              // version 2.4
+  memset(h + 8, 0, 8);                                  // thiszone + sigfigs
+  uint32_t snap = PCAP_SNAP, net = PCAP_LINKTYPE;
+  memcpy(h + 16, &snap, 4);
+  memcpy(h + 20, &net, 4);
+  fwrite(h, 1, sizeof(h), s_sd);
+  s_sd_bytes = sizeof(h); s_sd_since_sync = 0;
+  ESP_LOGI(TAG, "SD capture -> %s", s_sd_path);
+}
+
+// Append one binary libpcap record; fflush every 32 records so a yanked card loses little.
+static void sd_write(const uint8_t* rec, size_t len) {
+  if (!s_sd) return;
+  fwrite(rec, 1, len, s_sd);
+  s_sd_bytes += len;
+  if (++s_sd_since_sync >= 32) { fflush(s_sd); s_sd_since_sync = 0; }
+}
+
+static void sd_close(void) {
+  if (!s_sd) return;
+  fflush(s_sd); fclose(s_sd); s_sd = nullptr;
+  ESP_LOGI(TAG, "SD capture closed %s (%u B)", s_sd_path, (unsigned)s_sd_bytes);
 }
 
 // ---- arm / disarm -----------------------------------------------------------
@@ -126,6 +189,7 @@ static void arm(void) {
   esp_wifi_set_promiscuous_rx_cb(&pcap_cb);
   xQueueReset(s_ring);
   s_hdr_pending = true;
+  sd_open();                             // start a fresh /pcaps file if a card is present
   s_lease = radio_request(RADIO_WIFI_PROMISC, pcap_channel(), PCAP_DWELL_MS, PCAP_PRIO,
                           nullptr, nullptr);
   ESP_LOGI(TAG, "armed ch=%u (lease %d)", pcap_channel(), s_lease);
@@ -134,6 +198,7 @@ static void arm(void) {
 static void disarm(void) {
   if (s_lease != RADIO_LEASE_INVALID) { radio_release(s_lease); s_lease = RADIO_LEASE_INVALID; }
   rx_install_default();                                // hand mgmt data-plane back to wifi_enum
+  sd_close();                                          // flush + close the /pcaps file
   ESP_LOGI(TAG, "disarmed");
 }
 
@@ -193,6 +258,8 @@ static cJSON* pcap_status(void) {
   cJSON_AddNumberToObject(j, "kb",    (double)(s_bytes / 1024));
   cJSON_AddNumberToObject(j, "drop",  s_dropped);      // ring overflow
   cJSON_AddNumberToObject(j, "encer", s_encerr);       // base64 encode failures
+  cJSON_AddBoolToObject(j,   "sd",    s_sd != nullptr); // writing to a card right now
+  if (s_sd) cJSON_AddNumberToObject(j, "sdkb", (double)(s_sd_bytes / 1024));
   return j;
 }
 

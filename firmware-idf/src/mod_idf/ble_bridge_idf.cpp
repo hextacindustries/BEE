@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_system.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -175,10 +176,13 @@ static void notify_telemetry(void) {
   s_battery_buf[0] = 100;
   notify_raw(h_battery, s_battery_buf, 1);
   radio_mode_t rm; uint8_t ch; radio_current(&rm, &ch);
-  // Byte 2 = weapon-arm flags (READ-ONLY): bit0 deauth gate, bit1 badusb gate. Phone cannot SET.
-  uint8_t arm = (config_get_bool(CFG_DEAUTH_TEST_MODE, false) ? 0x01 : 0)
-              | (config_get_bool(CFG_BADUSB_ARMED, false)     ? 0x02 : 0);
-  uint8_t st[3] = { (uint8_t)rm, ch, arm };
+  // Byte 2 = capability/mode flags (READ-ONLY): bit0 deauth present (order-only, always fireable),
+  // bit1 Ducky (hid) mode live — set means a USBEE RUN will really type, clear means dry-run.
+  // The app reads these to drive the STINGER tab; firing is authorized by the app's confirm, not
+  // by a flag the phone sets here.
+  uint8_t caps = 0x01
+               | (config_get_u32(CFG_USB_MODE, 0) == 1 ? 0x02 : 0);
+  uint8_t st[3] = { (uint8_t)rm, ch, caps };
   memcpy(s_status_buf, st, 3); s_status_len = 3;
   notify_raw(h_status, st, 3);
 }
@@ -195,9 +199,23 @@ static int write_flat(struct ble_gatt_access_ctxt* ctxt, uint8_t* dst, uint16_t 
   return rc == 0 ? 0 : BLE_ATT_ERR_UNLIKELY;
 }
 
-// Config keys that are ethics/weapon gates: NEVER settable over BLE (open-air arming vector).
+// Config keys that are firing gates: NEVER settable over BLE (open-air arming vector).
+// CFG_USB_MODE is NOT here — it's a modal *port selector* (cdc console/PCAP <-> hid Ducky),
+// not a trigger. Selecting hid mode injects nothing; RUN + CFG_USBEE_ARMED still gate that.
+// The phone owns the selector so a sealed case needs no BOOT-button gymnastics to pick a mode.
 static bool cfg_key_is_gated(uint16_t key) {
-  return key == CFG_DEAUTH_TEST_MODE || key == CFG_USB_MODE || key == CFG_BADUSB_ARMED;
+  return key == CFG_DEAUTH_TEST_MODE || key == CFG_USBEE_ARMED;
+}
+
+// usb.mode is modal: cdc<->hid swaps which controller owns the shared USB PHY (GPIO19/20),
+// which only re-binds at boot. So a mode change persists to NVS then reboots to re-enumerate.
+// Deferred ~400 ms so the ATT write response flushes first; the phone reconnects (bonded).
+static void usbmode_reboot_cb(void*) { esp_restart(); }
+static void schedule_usbmode_reboot(void) {
+  static esp_timer_handle_t t = nullptr;
+  if (t) return;                                    // one-shot; ignore repeat writes mid-reboot
+  const esp_timer_create_args_t a = { .callback = &usbmode_reboot_cb, .name = "usbmode" };
+  if (esp_timer_create(&a, &t) == 0) esp_timer_start_once(t, 400 * 1000);
 }
 
 // ---- access callbacks (one per characteristic; dispatched via .arg id) -------
@@ -258,7 +276,16 @@ static int gatt_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt
         return 0;
       }
       int32_t val; memcpy(&val, v + 2, 4);
-      config_set_u32((config_key_t)key, (uint32_t)val);
+      if (key == CFG_USB_MODE) {
+        uint32_t prev = config_get_u32(CFG_USB_MODE, 0);
+        config_set_u32(CFG_USB_MODE, (uint32_t)val);
+        if ((uint32_t)val != prev) {
+          ESP_LOGW(TAG, "usb.mode %u->%u; rebooting to re-enumerate USB", (unsigned)prev, (unsigned)val);
+          schedule_usbmode_reboot();
+        }
+      } else {
+        config_set_u32((config_key_t)key, (uint32_t)val);
+      }
       return 0;
     }
     case A_NETSCAN_TGT: {
@@ -369,21 +396,28 @@ static void fill_uuids(void) {
 static int gap_event(struct ble_gap_event* event, void* arg);
 
 static void start_advertising(void) {
+  // The 31-byte adv budget can't hold the name AND a 128-bit service UUID (18 B each), so
+  // NimBLE-Arduino auto-overflowed into the scan response; raw NimBLE does not. Split it by
+  // hand: NAME in the adv packet, the Control service UUID in the SCAN RESPONSE. The Queen
+  // app matches on either the "BEE" name prefix OR the Control UUID, so both land.
+  const char* name = ble_svc_gap_device_name();
+
   struct ble_hs_adv_fields fields = {};
   fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-  const char* name = ble_svc_gap_device_name();
   fields.name = (uint8_t*)name;
   fields.name_len = strlen(name);
   fields.name_is_complete = 1;
-  // Advertise the two primary service UUIDs the phone scans for (Control + ScanData).
-  static ble_uuid128_t adv_uuids[2];
-  adv_uuids[0] = u_svc_control;
-  adv_uuids[1] = u_svc_scandata;
-  fields.uuids128 = adv_uuids;
-  fields.num_uuids128 = 2;
-  fields.uuids128_is_complete = 1;
   int rc = ble_gap_adv_set_fields(&fields);
-  if (rc != 0) { ESP_LOGW(TAG, "adv_set_fields rc=%d (name/uuids too big?)", rc); }
+  if (rc != 0) { ESP_LOGE(TAG, "adv_set_fields rc=%d", rc); return; }
+
+  struct ble_hs_adv_fields rsp = {};
+  static ble_uuid128_t rsp_uuids[1];
+  rsp_uuids[0] = u_svc_control;
+  rsp.uuids128 = rsp_uuids;
+  rsp.num_uuids128 = 1;
+  rsp.uuids128_is_complete = 1;
+  rc = ble_gap_adv_rsp_set_fields(&rsp);
+  if (rc != 0) ESP_LOGW(TAG, "adv_rsp_set_fields rc=%d", rc);   // non-fatal: name alone still matches
 
   struct ble_gap_adv_params adv = {};
   adv.conn_mode = BLE_GAP_CONN_MODE_UND;

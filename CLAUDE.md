@@ -8,8 +8,8 @@ All MVP firmware modules are implemented and registered; the Queen app has a wor
 
 **Firmware (`firmware/src/`)** — all 10 modules registered in `core/registry.cpp`:
 - Core runtime: Event Bus, modal Radio Manager, promiscuous RX pump, NVS config store, module registry
-- `wifi_enum` (AP/STA discovery) · `ble_scan` (BLE discovery) · `csi` (motion tripwire) · `pcap` (promiscuous → USB-C) · `netscan` (STA-connect + nmap-like port scan) · `deauth` (PoC, ethics-gated) · `badusb` (DuckyScript HID; dry-run in CDC build, real HID behind `-DBEE_BADUSB_HID`) · `gossip` (ESP-NOW mesh, AES-128-GCM sealed) · `vpet` (personality/mood) · `ble_bridge` (NimBLE GATT peripheral, Queen link)
-- BLE link is **encrypted + bonded** (LE Secure Connections, Just Works); control writes require an encrypted link; weapon-gate config keys are refused over BLE.
+- `wifi_enum` (AP/STA discovery) · `ble_scan` (BLE discovery) · `csi` (motion tripwire) · `pcap` (promiscuous → USB-C) · `netscan` (STA-connect + nmap-like port scan) · `deauth` (PoC, order-only + app-confirmed) · `usbee` (DuckyScript HID; real HID in the IDF fork when `usb.mode`=hid, else audited dry-run) · `gossip` (ESP-NOW mesh, AES-128-GCM sealed) · `vpet` (personality/mood) · `ble_bridge` (NimBLE GATT peripheral, Queen link)
+- BLE link is **encrypted + bonded** (LE Secure Connections, Just Works); control writes require an encrypted link; restricted config keys are refused over BLE.
 - Per-unit identity: each BEE self-names `BEE-XXXXXX`; the phone can rename its view locally.
 
 **Mobile app (`mobile-app/`, Flutter)** — scaffold + protocol layer + BLE client done:
@@ -30,7 +30,7 @@ All MVP firmware modules are implemented and registered; the Queen app has a wor
 Must ship day one (all implemented in firmware; see Build Status):
 1. **WiFi enumeration** — SSID discovery, MAC collection, RSSI mapping, channel analysis
 2. **Network connection + nmap-like scanning** — auto-connect to open networks (optional/toggleable, OPEN-only safety rail), full port enumeration + quick alive scans
-3. **Deauthentication frames** — proof-of-concept, ethical controls (hard arm gate)
+3. **Deauthentication frames** — proof-of-concept; order-only (explicit target, app-confirmed), bounded + rate-limited + audited
 4. **BLE scanning** — device discovery and advertisement sniffing
 5. **Packet capture (PCAP)** — real-time streaming via USB-C to phone (avoids 8MB flash limit)
 6. **CSI motion detection** — passive WiFi tripwire using AP beacon signals, real-time alerts, toggleable
@@ -44,7 +44,7 @@ Must ship day one (all implemented in firmware; see Build Status):
 10. **Mobile app (BLE)** — Queen Bee aggregator, real-time scan display, network graph viz, RSSI heatmaps, swarm status, control panel (start/stop scans, channel hopping, intensity), battery indicator, vpet interaction
 
 ## Optional v1.0 (ship if ready; not launch-blocking)
-- **BadUSB / HID injection** — DuckyScript keystroke injection via the Xiao's native USB-OTG (no external ATmega, unlike Marauder 7). USB is a modal resource: CDC-ACM (PCAP) ↔ HID (BadUSB) are mutually exclusive, selected by an `usb.mode` NVS flag. Ships disabled with a per-session arm gate (same ethics model as deauth); DuckyScript payloads stored in LittleFS; can be armed/triggered over BLE from the phone while plugged into a target. Implemented as an audited dry-run engine in the default CDC build; real HID behind the `-DBEE_BADUSB_HID` build. See ARCHITECTURE.md §2.13.
+- **USBEE / HID keystroke automation** — DuckyScript keystroke injection via the Xiao's native USB-OTG (no external ATmega, unlike Marauder 7), an established pentest technique for automating a host you own or are engaged to test. USB is a modal resource: CDC-ACM (PCAP/console) ↔ HID (USBEE) are mutually exclusive, selected by the `usb.mode` NVS flag — **switchable from the app** (a write reboots the BEE to re-enumerate). RUN is an explicit, app-confirmed order that runs only operator-loaded scripts against the host it's plugged into; it really types only in Ducky (hid) mode, else it's an audited dry-run. DuckyScript payloads stored in LittleFS. In the **pure-IDF fork (`firmware-idf/`, now the primary build)** real HID and full recon coexist in one image; the legacy dual `arduino,espidf` `firmware/` build could only dry-run HID (two-TinyUSB collision) and is being retired. See ARCHITECTURE.md §2.13.
 
 ## Post-Launch Features (v1.1+)
 Progressively add during dev; ship what's ready by DEFCON:
@@ -78,7 +78,7 @@ Progressively add during dev; ship what's ready by DEFCON:
 - **8MB flash constraint:** Use LittleFS for logs, stream PCAPs to phone.
 - **BLE MTU limits:** Scan results ship in chunked TLV batches; pagination/compression as needed.
 - **Dense RF environment:** DEFCON has high WiFi traffic; adaptive channel selection helps.
-- **Ethical/legal:** Passive or user-consented active scanning; deauth/BadUSB behind hard arm gates requiring a physically-present operator; Goons monitoring the venue.
+- **Ethical/legal:** Passive or user-consented active scanning; deauth/USBEE fire only on explicit, app-confirmed operator orders (the operator is the safety) and stay bounded/audited; Goons monitoring the venue.
 
 ## Firmware Build (Windows)
 - Dual `arduino, espidf` PlatformIO framework; env `xiao_esp32s3`.
@@ -106,7 +106,8 @@ Progressively add during dev; ship what's ready by DEFCON:
 
 ## Wire Contract & Security Invariants (do not weaken)
 - **Firmware is authoritative** for every byte layout; the app mirrors it. TLV records: `type(1) len(1) value(len)`, little-endian. `TLV_ORIGIN` (0x20) carries a `u16 origin_id` marking which BEE saw the records that follow (local = origin 0, no marker needed).
-- **Ethics/weapon gates are hard flags, NEVER settable over BLE:** `CFG_DEAUTH_TEST_MODE`, `CFG_USB_MODE`, `CFG_BADUSB_ARMED` are refused by `ble_bridge` (`cfg_key_is_gated()`); arming requires a physically-present operator. `FIRE`/`RUN` *orders* still ride BLE by design, but only work once locally armed. The physical arm vector is `mod/armgate`: a ~1.5 s long-press of the Xiao's onboard **BOOT button (GPIO0)** toggles the deauth+badusb gates together (per-session; a reboot disarms). The phone only *reads* the arm state (Status characteristic `arm` byte) to drive the STINGER tab — it never sets it.
+- **Operator-armed active-test model (the operator is the safety):** the active/transmitting modules (`deauth`, `usbee`) — the ones that emit RF or keystrokes rather than just listen — fire only on an **explicit, targeted `FIRE`/`RUN` order** against in-scope infrastructure the operator owns or is engaged to test; they never auto-fire and never pick a target themselves. The Queen app **warns and confirms** before sending each order; an experienced operator can disable that nag with the phone-local *"skip fire confirmations"* toggle (STINGER screen). Firmware keeps the honest engineering rails that are NOT ethics-theater — **do not remove them:** deauth's bounded burst (≤8 frames) + rate-limit + audit WARN per burst; usbee only *really types* when the BEE is in Ducky (hid) USB mode (else it's an audited dry-run). There is **no separate arm flag and no physical BOOT-button gate** — `mod/armgate` was retired, and `CFG_DEAUTH_TEST_MODE`/`CFG_USBEE_ARMED` remain in the config enum only for wire-key stability (unused by logic).
+- **`CFG_USB_MODE` is a modal PORT SELECTOR, not a fire control — it IS settable over BLE:** it picks the USB personality (`0`=cdc console/PCAP, `1`=hid Ducky). `cfg_key_is_gated()` refuses only `CFG_DEAUTH_TEST_MODE` and `CFG_USBEE_ARMED` (kept off BLE as a courtesy; they gate nothing now). Because USB is modal and latches at boot, a `usb.mode` write persists to NVS and **reboots** to re-enumerate; the bonded phone reconnects in the new mode. Status characteristic **byte 2** is now capability/mode flags (READ-ONLY): bit0 deauth present, bit1 Ducky-mode-live (a RUN will really type). *Rationale: the 3D case is a sealed hex keychain with no accessible BOOT button; the operator (a certified pentester) drives mode + firing from the app, with the confirm dialog as the trigger-finger safety.*
 - **WiFi credentials are RAM-only**, never flashed to NVS. The assistant must never enter or commit the user's real WiFi password; bench-test creds live only in temporary uncommitted blocks, stripped before commit.
 - **Gossip:** dedup by `(origin, seq)`; timestamp + origin tracking to avoid loops; novelty-only sharing to reduce chatter; configurable relay hop bound (`CFG_MAX_RELAY_DEPTH`, default 3).
 

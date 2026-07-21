@@ -19,6 +19,7 @@ import 'models/observation.dart';
 void main() {
   runApp(const QueenApp());
   bee.loadNicknames(); // restore phone-local BEE names ({remoteId -> nickname})
+  bee.loadSkipFireConfirm(); // restore the expert "skip fire confirmations" preference
 }
 
 final bee = BleService();
@@ -1672,28 +1673,62 @@ class _ControlCard extends StatefulWidget {
 
 class _ControlCardState extends State<_ControlCard> {
   // Netscan run-state is authoritative from the BEE (netscanStatus notifications). The
-  // offensive controls (Deauth / BadUSB) moved to their own STINGER tab, behind the arm gate.
+  // offensive controls (Deauth / USBEE) moved to their own STINGER tab, behind the arm gate.
   @override
   Widget build(BuildContext context) {
     final scanning = bee.netscanStatus?.inProgress ?? false;
+    final capturing = bee.pcapOn;
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(12),
-        child: Wrap(
-          spacing: 8,
-          runSpacing: 8,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _toggle(
-              running: scanning,
-              idleLabel: 'Netscan',
-              runningLabel: 'Stop scan',
-              idleIcon: Icons.travel_explore,
-              onTap: () => bee.sendCommand(
-                  scanning ? BeeCommand.netscanStop : BeeCommand.netscanStart),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                _toggle(
+                  running: scanning,
+                  idleLabel: 'Netscan',
+                  runningLabel: 'Stop scan',
+                  idleIcon: Icons.travel_explore,
+                  onTap: () => bee.sendCommand(
+                      scanning ? BeeCommand.netscanStop : BeeCommand.netscanStart),
+                ),
+                _toggle(
+                  running: capturing,
+                  idleLabel: 'Capture',
+                  runningLabel: 'Stop capture',
+                  idleIcon: Icons.fiber_manual_record,
+                  onTap: () => bee.setPcapCapture(!capturing),
+                ),
+                _channelPicker(),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'PCAP streams over USB-C to a tethered host (Wireshark), not to the phone. '
+              'Requires the BEE in PCAP/console USB mode.',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(color: _dim),
             ),
           ],
         ),
       ),
+    );
+  }
+
+  // Channel to tap. 0 = follow the radio's home channel; 1-13 pin a specific channel.
+  Widget _channelPicker() {
+    return DropdownButton<int>(
+      value: bee.pcapChannel,
+      onChanged: (v) => v == null ? null : bee.setPcapChannel(v),
+      items: [
+        const DropdownMenuItem(value: 0, child: Text('Ch: home')),
+        for (var c = 1; c <= 13; c++)
+          DropdownMenuItem(value: c, child: Text('Ch $c')),
+      ],
     );
   }
 
@@ -1717,11 +1752,11 @@ class _ControlCardState extends State<_ControlCard> {
 }
 
 // ---- STINGER screen ---------------------------------------------------------
-// The offensive surface: Deauth (real 802.11 TX) + BadUSB (HID injection). Both ride BLE as
-// FIRE/RUN *orders*, but only take effect once the BEE is ARMED by its onboard BOOT button — a
-// physically-present operator. The arm gate itself is NEVER settable over BLE (firmware refuses
-// it); this screen only *reads* the arm state (Status characteristic byte 2) and won't send an
-// order it already knows the BEE will bounce.
+// The offensive surface: Deauth (real 802.11 TX) + USBEE (HID injection). Both ride BLE as
+// explicit FIRE/RUN orders; the operator is the safety. Before an order goes out the app warns
+// and confirms (unless the operator turned confirmations off on this screen). USBEE only really
+// types when the BEE is in Ducky (hid) USB mode — a deliberate mode switch from this screen that
+// reboots the BEE; in PCAP mode a RUN is an audited dry-run.
 const _broadcastMac = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
 
 class _StingerScreen extends StatefulWidget {
@@ -1733,7 +1768,7 @@ class _StingerScreen extends StatefulWidget {
 class _StingerScreenState extends State<_StingerScreen> {
   Observation? _target; // chosen deauth target AP (from the scan tables)
   int _count = 8; // frames per burst; the firmware hard-caps at 8
-  bool _badusbRunning = false; // optimistic local toggle (badusb has no status char)
+  bool _usbeeRunning = false; // optimistic local toggle (usbee has no status char)
 
   @override
   Widget build(BuildContext context) {
@@ -1742,18 +1777,20 @@ class _StingerScreenState extends State<_StingerScreen> {
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 12, 8, 0),
           child: _screenHeader(context,
-              title: 'STINGER', subtitle: 'OFFENSIVE // ARM ON DEVICE'),
+              title: 'STINGER', subtitle: 'OFFENSIVE // OPERATOR-ARMED'),
         ),
         const SizedBox(height: 8),
         Expanded(
           child: ListView(
             padding: const EdgeInsets.fromLTRB(12, 0, 12, 20),
             children: [
-              _armBanner(),
+              _usbModeBanner(context),
               const SizedBox(height: 10),
               _deauthCard(context),
               const SizedBox(height: 10),
-              _badusbCard(),
+              _usbeeCard(context),
+              const SizedBox(height: 12),
+              _confirmToggle(),
               const SizedBox(height: 12),
               _footerNote(),
             ],
@@ -1763,67 +1800,107 @@ class _StingerScreenState extends State<_StingerScreen> {
     );
   }
 
-  // ---- arm-state banner (honest: physical-only) -----------------------------
-  Widget _armBanner() {
-    final Color c;
-    final IconData icon;
-    final String head, sub;
-    if (!bee.reportsArmState) {
-      c = _muted;
-      icon = Icons.help_outline;
-      head = 'ARM STATE UNKNOWN';
-      sub = "This BEE's firmware doesn't report arm state. Orders still only fire once it's "
-          'armed locally.';
-    } else if (bee.deauthArmed || bee.badusbArmed) {
-      c = _red;
-      icon = Icons.bolt;
-      head = 'WEAPONS ARMED';
-      sub = 'Deauth ${bee.deauthArmed ? "HOT" : "safe"}  ·  BadUSB '
-          '${bee.badusbArmed ? "HOT" : "safe"}. Hold BOOT ~1.5s again to safe.';
-    } else {
-      c = _amber;
-      icon = Icons.lock_outline;
-      head = 'SAFE';
-      sub = "Hold the BEE's BOOT button ~1.5s to arm. Arming is physical only — it can't be "
-          'done from the phone by design.';
-    }
+  // ---- USB-mode banner: pick the port personality (PCAP/console vs Ducky/hid) --------
+  // usb.mode is modal and latches at boot, so switching reboots the BEE (link drops, the bonded
+  // BEE reconnects a few seconds later in the new mode). Ducky mode is what makes a RUN type.
+  Widget _usbModeBanner(BuildContext context) {
+    final known = bee.reportsCaps;
+    final ducky = bee.duckyLive;
+    final c = !known ? _muted : (ducky ? _red : _amber);
+    final head = !known
+        ? 'USB MODE UNKNOWN'
+        : (ducky ? 'DUCKY MODE — HID LIVE' : 'PCAP MODE — CAPTURE/CONSOLE');
+    final sub = !known
+        ? "This BEE's firmware doesn't report USB mode."
+        : (ducky
+            ? 'The BEE is a USB keyboard. A RUN below injects real keystrokes into the host it’s plugged into.'
+            : 'USB is capture/console. A RUN below is an audited dry-run (logged, not typed). Switch to Ducky to inject.');
     return Container(
       decoration: BoxDecoration(
         color: c.withValues(alpha: 0.08),
         border: Border.all(color: c.withValues(alpha: 0.55)),
         borderRadius: BorderRadius.circular(10),
       ),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-      child: Row(
+      padding: const EdgeInsets.fromLTRB(14, 12, 10, 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(icon, color: c, size: 22),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(head,
-                    style: TextStyle(
-                        color: c,
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: 1.5,
-                        fontSize: 13)),
-                const SizedBox(height: 3),
-                Text(sub,
-                    style: const TextStyle(
-                        color: _muted, fontSize: 11, height: 1.35)),
-              ],
-            ),
+          Row(
+            children: [
+              Icon(ducky ? Icons.keyboard : Icons.cable, color: c, size: 22),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(head,
+                        style: TextStyle(
+                            color: c,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 1.2,
+                            fontSize: 12.5)),
+                    const SizedBox(height: 3),
+                    Text(sub,
+                        style: const TextStyle(
+                            color: _muted, fontSize: 11, height: 1.35)),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              Text(ducky ? 'Ducky (HID)' : 'PCAP (CDC)',
+                  style: const TextStyle(color: _dim, fontSize: 11, letterSpacing: 0.5)),
+              Switch(
+                value: ducky,
+                activeColor: _red,
+                onChanged: known ? (v) => _switchUsbMode(context, v) : null,
+              ),
+            ],
           ),
         ],
       ),
     );
   }
 
+  Future<void> _switchUsbMode(BuildContext context, bool ducky) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(ducky ? 'Switch to Ducky (HID) mode?' : 'Switch to PCAP mode?'),
+        content: Text(ducky
+            ? 'The BEE will reboot and re-enumerate as a USB keyboard. The BLE link drops and '
+                'reconnects in a few seconds. While plugged into a host, a RUN then injects real '
+                'keystrokes.'
+            : 'The BEE will reboot back to USB capture/console. The BLE link drops and reconnects '
+                'in a few seconds. USBEE RUNs become audited dry-runs again.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(
+              style: FilledButton.styleFrom(
+                  backgroundColor: ducky ? _red : _amber, foregroundColor: _ink),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(ducky ? 'Switch + reboot' : 'Switch')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await bee.setUsbMode(ducky: ducky);
+    messenger.showSnackBar(SnackBar(
+        content: Text(ducky
+            ? 'Ducky mode set — BEE rebooting, will reconnect…'
+            : 'PCAP mode set — BEE rebooting, will reconnect…')));
+  }
+
   // ---- Deauth ---------------------------------------------------------------
   Widget _deauthCard(BuildContext context) {
     final t = _target;
-    final canFire = t != null && (bee.deauthArmed || !bee.reportsArmState);
+    final canFire = t != null;
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(14),
@@ -1908,9 +1985,7 @@ class _StingerScreenState extends State<_StingerScreen> {
                     foregroundColor: canFire ? _ink : _muted),
                 onPressed: canFire ? () => _fire(context) : null,
                 icon: const Icon(Icons.bolt, size: 18),
-                label: Text(t == null
-                    ? 'Pick a target'
-                    : (canFire ? 'FIRE' : 'BEE is safe — arm to fire')),
+                label: Text(canFire ? 'FIRE' : 'Pick a target'),
               ),
             ),
           ],
@@ -1981,26 +2056,28 @@ class _StingerScreenState extends State<_StingerScreen> {
     if (t == null) return;
     final messenger = ScaffoldMessenger.of(context);
     final ssid = (t.ssid?.isNotEmpty ?? false) ? t.ssid! : '‹hidden›';
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Fire deauth?'),
-        content: Text(
-            'Send $_count deauth frame(s) to all clients of "$ssid" '
-            '(${t.macString}) on channel ${t.channel}.\n\n'
-            'This is a real RF transmission. Only against networks you are authorised to test.'),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('Cancel')),
-          FilledButton(
-              style: FilledButton.styleFrom(backgroundColor: _red, foregroundColor: _ink),
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('FIRE')),
-        ],
-      ),
-    );
-    if (ok != true) return;
+    if (!bee.skipFireConfirm) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Fire deauth?'),
+          content: Text(
+              'Send $_count deauth frame(s) to all clients of "$ssid" '
+              '(${t.macString}) on channel ${t.channel}.\n\n'
+              'This is a real RF transmission. Only against networks you are authorised to test.'),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Cancel')),
+            FilledButton(
+                style: FilledButton.styleFrom(backgroundColor: _red, foregroundColor: _ink),
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('FIRE')),
+          ],
+        ),
+      );
+      if (ok != true) return;
+    }
     await bee.sendDeauthFire(
       bssid: t.mac,
       client: _broadcastMac,
@@ -2011,48 +2088,80 @@ class _StingerScreenState extends State<_StingerScreen> {
         content: Text('Deauth order sent → $ssid ch${t.channel} ×$_count')));
   }
 
-  // ---- BadUSB ---------------------------------------------------------------
-  Widget _badusbCard() {
-    final canRun = bee.badusbArmed || !bee.reportsArmState;
+  // ---- USBEE ---------------------------------------------------------------
+  Widget _usbeeCard(BuildContext context) {
+    final live = bee.duckyLive; // Ducky/hid mode → keystrokes really type
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _cardTitle('⌨️  BADUSB', 'Run the on-device DuckyScript payload'),
+            _cardTitle('⌨️  USBEE', 'Run the on-device DuckyScript payload'),
             const SizedBox(height: 6),
-            const Text(
-                'Default build is an audited DRY-RUN (keystrokes logged, not typed). Real HID '
-                'injection needs the -DBEE_BADUSB_HID firmware and USB HID mode.',
-                style: TextStyle(color: _muted, fontSize: 11, height: 1.35)),
+            Text(
+                live
+                    ? 'Ducky mode is LIVE — a RUN injects real keystrokes into the plugged-in host.'
+                    : 'PCAP mode — a RUN is an audited dry-run (keystrokes logged, not typed). '
+                        'Flip the switch above to Ducky to inject for real.',
+                style: const TextStyle(color: _muted, fontSize: 11, height: 1.35)),
             const SizedBox(height: 12),
             SizedBox(
               width: double.infinity,
               child: FilledButton.icon(
                 style: FilledButton.styleFrom(
-                    backgroundColor: _badusbRunning
-                        ? _red
-                        : (canRun ? _amber : _panel),
-                    foregroundColor: canRun || _badusbRunning ? _ink : _muted),
-                onPressed: (canRun || _badusbRunning)
-                    ? () {
-                        final run = !_badusbRunning;
-                        bee.sendCommand(
-                            run ? BeeCommand.badusbRun : BeeCommand.badusbStop);
-                        setState(() => _badusbRunning = run);
-                      }
-                    : null,
-                icon: Icon(_badusbRunning ? Icons.stop : Icons.play_arrow, size: 18),
-                label: Text(_badusbRunning
+                    backgroundColor: _usbeeRunning ? _red : (live ? _red : _amber),
+                    foregroundColor: _ink),
+                onPressed: () {
+                  if (_usbeeRunning) {
+                    bee.sendCommand(BeeCommand.usbeeStop);
+                    setState(() => _usbeeRunning = false);
+                  } else {
+                    _runUsbee(context);
+                  }
+                },
+                icon: Icon(_usbeeRunning ? Icons.stop : Icons.play_arrow, size: 18),
+                label: Text(_usbeeRunning
                     ? 'Stop payload'
-                    : (canRun ? 'RUN payload' : 'BEE is safe — arm to run')),
+                    : (live ? 'RUN payload (live)' : 'RUN payload (dry-run)')),
               ),
             ),
           ],
         ),
       ),
     );
+  }
+
+  Future<void> _runUsbee(BuildContext context) async {
+    final live = bee.duckyLive;
+    final messenger = ScaffoldMessenger.of(context);
+    if (!bee.skipFireConfirm) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(live ? 'Run payload (LIVE)?' : 'Run payload (dry-run)?'),
+          content: Text(live
+              ? 'The BEE is in Ducky mode. This injects the on-device DuckyScript as real '
+                  'keystrokes into the host it’s plugged into. Only on machines you are authorised to test.'
+              : 'The BEE is in PCAP mode, so this is an audited dry-run — keystrokes are logged, '
+                  'not typed. Switch to Ducky mode to inject for real.'),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+            FilledButton(
+                style: FilledButton.styleFrom(
+                    backgroundColor: live ? _red : _amber, foregroundColor: _ink),
+                onPressed: () => Navigator.pop(ctx, true),
+                child: Text(live ? 'RUN (live)' : 'RUN (dry-run)')),
+          ],
+        ),
+      );
+      if (ok != true) return;
+    }
+    bee.sendCommand(BeeCommand.usbeeRun);
+    setState(() => _usbeeRunning = true);
+    messenger.showSnackBar(SnackBar(
+        content: Text(live ? 'Payload running (live injection)…' : 'Payload running (dry-run)…')));
   }
 
   Widget _cardTitle(String title, String sub) => Column(
@@ -2069,12 +2178,41 @@ class _StingerScreenState extends State<_StingerScreen> {
         ],
       );
 
+  // Expert setting: skip the pre-fire confirmation dialogs. Off by default (we warn once).
+  Widget _confirmToggle() => Container(
+        decoration: BoxDecoration(
+          border: Border.all(color: _border),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        padding: const EdgeInsets.fromLTRB(14, 2, 8, 2),
+        child: Row(
+          children: [
+            const Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Skip fire confirmations',
+                      style: TextStyle(color: _text, fontSize: 12.5, fontWeight: FontWeight.w600)),
+                  Text('Expert: fire deauth / run payloads without the confirm dialog.',
+                      style: TextStyle(color: _muted, fontSize: 10.5, height: 1.3)),
+                ],
+              ),
+            ),
+            Switch(
+              value: bee.skipFireConfirm,
+              activeColor: _red,
+              onChanged: (v) => bee.setSkipFireConfirm(v),
+            ),
+          ],
+        ),
+      );
+
   Widget _footerNote() => const Padding(
         padding: EdgeInsets.symmetric(horizontal: 4),
         child: Text(
-            'Weapons ship DISABLED and require a physically-present operator to arm '
-            '(BOOT button). Orders ride BLE; the arm gate never does. Use only where you '
-            'have authorisation — DEFCON Goons monitor the venue.',
+            'You are the safety. Every FIRE/RUN is a deliberate, confirmed order (turn '
+            'confirmations off above once you know the drill). Use only where you have '
+            'authorisation — DEFCON Goons monitor the venue.',
             style: TextStyle(color: _dim, fontSize: 10.5, height: 1.4)),
       );
 }

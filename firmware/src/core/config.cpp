@@ -22,7 +22,7 @@ static const char* nvs_key(config_key_t k) {
     case CFG_PCAP_CHANNEL:     return "pcap_ch";
     case CFG_NETSCAN_ENABLED:  return "netscan_en";
     case CFG_NETSCAN_OPEN_ONLY:return "netscan_oo";
-    case CFG_BADUSB_ARMED:     return "badusb_arm";
+    case CFG_USBEE_ARMED:     return "usbee_arm";
     default:                   return "unknown";
   }
 }

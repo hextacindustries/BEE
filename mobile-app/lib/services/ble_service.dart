@@ -171,14 +171,16 @@ class BleService extends ChangeNotifier {
   ({int mode, int channel})? radioStatus;
   int chunkCrcErrors = 0;
 
-  /// Weapon-arm state, read (never set) from the Status characteristic byte 2 (see _onStatus).
-  /// The gates are physical-only — the phone shows whether the operator has armed the BEE with
-  /// its BOOT button, it cannot arm from here. Null until the first Status notify.
-  ({bool deauth, bool badusb})? weaponArm;
-  bool get deauthArmed => weaponArm?.deauth ?? false;
-  bool get badusbArmed => weaponArm?.badusb ?? false;
-  /// True once the connected firmware is new enough to report arm state (3-byte Status frame).
-  bool get reportsArmState => weaponArm != null;
+  /// Capability/mode flags, read (never set) from the Status characteristic byte 2 (see
+  /// _onStatus): whether deauth is present, and whether the BEE is in Ducky (hid) USB mode so a
+  /// USBEE RUN will really type (else it's an audited dry-run). Firing is authorized by the
+  /// app's confirm dialog, not a flag set here. Null until the first Status notify.
+  ({bool deauthAvail, bool duckyLive})? caps;
+  bool get deauthAvail => caps?.deauthAvail ?? false;
+  /// True when the connected BEE is in Ducky (hid) USB mode — a RUN will inject real keystrokes.
+  bool get duckyLive => caps?.duckyLive ?? false;
+  /// True once the connected firmware reports the 3-byte Status frame (mode flags present).
+  bool get reportsCaps => caps != null;
 
   /// Latest netscan run state/outcome pushed by the BEE (null until the first run,
   /// or after [clearNetscanStatus]). Drives the scan-progress banner in the UI.
@@ -284,7 +286,8 @@ class BleService extends ChangeNotifier {
     _alerts.clear();
     vpet = null;
     beaconPreset = null;
-    weaponArm = null;
+    caps = null;
+    _pcapOn = false;
     _setLink(LinkState.idle);
   }
 
@@ -388,9 +391,10 @@ class BleService extends ChangeNotifier {
   void _onStatus(Uint8List b) {
     if (b.length < 2) return;
     radioStatus = (mode: b[0], channel: b[1]);
-    // Byte 2 (newer firmware) carries the weapon-arm flags: bit0 deauth, bit1 badusb.
+    // Byte 2 (newer firmware) carries capability/mode flags: bit0 deauth present, bit1 Ducky
+    // (hid) mode live — a USBEE RUN will really type when set, else it's a dry-run.
     if (b.length >= 3) {
-      weaponArm = (deauth: (b[2] & 0x01) != 0, badusb: (b[2] & 0x02) != 0);
+      caps = (deauthAvail: (b[2] & 0x01) != 0, duckyLive: (b[2] & 0x02) != 0);
     }
     notifyListeners();
   }
@@ -425,12 +429,62 @@ class BleService extends ChangeNotifier {
     );
   }
 
-  /// Write a config key. Rejects the weapon gates locally too — ble_bridge would refuse
-  /// them anyway, so we fail fast and keep the intent (arm on the device) honest.
+  /// Write a config key. Rejects the firing gates locally too — ble_bridge would refuse
+  /// them anyway, so we fail fast. usb.mode is NOT a firing gate: it's the modal port selector.
   Future<bool> sendConfig(BeeConfigKey key, int value) async {
     if (key.isGatedOverBle) return false;
     await _config?.write(buildConfig(key, value), withoutResponse: false);
     return true;
+  }
+
+  /// Switch the BEE's USB personality: PCAP/console (cdc) <-> Ducky (hid). This is a modal
+  /// port selector, not a weapon — but it's latched at boot, so the firmware persists it and
+  /// REBOOTS to re-enumerate USB. Expect the link to drop and the bonded BEE to reconnect a few
+  /// seconds later in the new mode. Being in Ducky mode is what makes a USBEE RUN really type.
+  Future<bool> setUsbMode({required bool ducky}) =>
+      sendConfig(BeeConfigKey.usbMode, ducky ? 1 : 0);
+
+  // ---- PCAP capture control (streams over USB-C, not BLE) --------------------
+  // The BEE emits the capture on the USB-C console; the phone can't see the frames, only arm the
+  // tap. There's no pcap bit in the BLE Status characteristic, so `_pcapOn` tracks the app's
+  // last intent (persisted in NVS on the BEE) rather than a read-back — it resets on disconnect.
+  bool _pcapOn = false;
+  int _pcapChannel = 0; // 0 = follow the radio home channel
+  bool get pcapOn => _pcapOn;
+  int get pcapChannel => _pcapChannel;
+
+  Future<void> setPcapCapture(bool on) async {
+    if (await sendConfig(BeeConfigKey.pcapEnabled, on ? 1 : 0)) {
+      _pcapOn = on;
+      notifyListeners();
+    }
+  }
+
+  Future<void> setPcapChannel(int ch) async {
+    if (await sendConfig(BeeConfigKey.pcapChannel, ch)) {
+      _pcapChannel = ch;
+      notifyListeners();
+    }
+  }
+
+  // ---- expert setting: suppress the pre-fire confirmation dialog --------------
+  // Off by default: the app warns/confirms before every deauth FIRE and USBEE RUN (the ethical
+  // duty to warn). An experienced operator can turn it off to skip the nag on repeated use.
+  static const _skipConfirmKey = 'skipFireConfirm';
+  bool _skipFireConfirm = false;
+  bool get skipFireConfirm => _skipFireConfirm;
+
+  Future<void> loadSkipFireConfirm() async {
+    final prefs = await SharedPreferences.getInstance();
+    _skipFireConfirm = prefs.getBool(_skipConfirmKey) ?? false;
+    notifyListeners();
+  }
+
+  Future<void> setSkipFireConfirm(bool v) async {
+    _skipFireConfirm = v;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_skipConfirmKey, v);
+    notifyListeners();
   }
 
   /// Whether the connected BEE exposes the netscan-target characteristic (newer firmware).

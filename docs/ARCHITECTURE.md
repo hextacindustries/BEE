@@ -132,8 +132,7 @@ application logic.
 | `vpet` | 1 | low | stat integration, mood, stasis |
 | `ble_bridge` | 1 | med | GATT server, chunking, backpressure |
 | `usb_pcap` | 1 | med | drains capture ring → USB CDC (CDC mode only) |
-| `badusb` | 1 | med | DuckyScript parse → USB HID reports (HID mode only) |
-| `armgate` | 1 | low | BOOT-button poll (~50 ms tick) → toggles the deauth/badusb arm gates |
+| `usbee` | 1 | med | DuckyScript parse → USB HID reports (HID mode only) |
 | feature modules | 1 | low–med | scan orchestration, CSI DSP, BLE-scan |
 
 **The hard rule for Core 0:** promiscuous/ESP-NOW RX callbacks run high-priority,
@@ -237,10 +236,11 @@ value event — it goes to a PSRAM ring and only a *handle* is published.
   **test-mode gate** (hard flag + per-session confirm via `CFG_DEAUTH_TEST_MODE`).
 - **Out:** TX status counters; `EVT_OBSERVATION{OBS_ANOMALY}` when observing others' deauth.
 - **Contract:** requests a short high-priority `RADIO_WIFI_RAWTX` slice (priority 13). Never
-  auto-targets; target must arrive explicitly as a command. **Refuses to arm/fire unless
-  `CFG_DEAUTH_TEST_MODE == true`.** Rate-limited (500 ms between orders), bounded burst
-  (max 8 frames/order), self-logs every fire (WARN audit line: target, count, TX result).
-  Absent module = feature gone.
+  auto-targets; target must arrive explicitly as a `CMD_DEAUTH_FIRE` order. **Order-only:**
+  fires on the explicit, targeted command (the Queen app warns + confirms before sending it);
+  there is no separate arm flag. Honest rails remain: rate-limited (500 ms between orders),
+  bounded burst (max 8 frames/order), self-logs every fire (WARN audit line: target, count, TX
+  result). Absent module = feature gone.
 - **Technical:** The ESP-IDF WiFi stack's `ieee80211_raw_frame_sanity_check` blocks spoofed
   source MACs by default; the module overrides it to allow frame injection, paired with the
   linker flag `-Wl,--allow-multiple-definition` in `platformio.ini` (entry order places the
@@ -248,21 +248,23 @@ value event — it goes to a PSRAM ring and only a *handle* is published.
   by `radio.cpp::apply()` to support raw-frame emission.
 - **Core:** 0 for TX timing (burst transmitted in slice callback, ISR-like), orchestration
   on 1 (gating, command handling).
-- **Ethics/legal:** ships disabled; explicit enable each session; never auto-targets — a
-  proof-of-concept control, not a weapon, per project intent (Goons monitor the venue).
+- **Ethics/legal:** never auto-targets; fires only on an explicit, app-confirmed operator
+  order against in-scope infrastructure — a bounded diagnostic/PoC control, not a broadcast
+  disruptor, per project intent (Goons monitor the venue).
 
-#### 2.4.1 Physical arm vector (`mod/armgate`)
-The weapon gates (`CFG_DEAUTH_TEST_MODE`, `CFG_BADUSB_ARMED`) are **never settable over BLE** —
-they require a physically-present operator (§7, `cfg_key_is_gated`). `mod/armgate` *is* that
-operator, without any added hardware: it owns the Xiao's onboard **BOOT button (GPIO0**, a free
-input after boot) and, on a deliberate ~1.5 s long-press (polled from the Core-1 `tick`, one
-toggle per press so a bump can't arm), flips **both** gates together SAFE⇄ARMED via
-`config_set_bool`. It is **per-session** — the gates already boot closed (deauth/badusb clear them
-in their own `init`) and `armgate` never persists an armed state, so a reboot is always a disarm.
-The onboard user LED mirrors the state (solid = armed) and every toggle self-logs a WARN line.
-`ble_bridge` publishes the resulting arm state (read-only) in the Status characteristic's `arm`
-byte so the phone's STINGER tab renders armed/safe honestly; the FIRE/RUN *orders* still ride BLE
-but bounce unless armed. Delete this module and the only way to arm reverts to a bench build.
+#### 2.4.1 Arm model (operator-armed; `mod/armgate` **retired**)
+The active/transmitting modules are **operator-armed: the operator is the safety.** `deauth`/`usbee`
+fire only on an explicit, targeted `FIRE`/`RUN` order against infrastructure the operator owns or is
+engaged to test, and the Queen app **warns + confirms** before sending each one (an experienced operator can disable the confirm via a phone-local *"skip fire
+confirmations"* toggle on the STINGER screen). There is no separate arm flag and **no physical
+BOOT-button gate** — `mod/armgate` was removed. `CFG_DEAUTH_TEST_MODE`/`CFG_USBEE_ARMED` remain
+in the `config_key_t` enum only for wire-key stability (nothing reads them). *Rationale:* the 3D
+case is a sealed hex keychain with no accessible BOOT button; a certified-pentester operator
+drives mode + firing from the app, with the confirm dialog as the trigger-finger safety.
+`ble_bridge` Status characteristic **byte 2** is now capability/mode flags (READ-ONLY): bit0
+deauth present, bit1 Ducky-(hid)-mode-live (a usbee RUN will really type). `cfg_key_is_gated()`
+still refuses `CFG_DEAUTH_TEST_MODE`/`CFG_USBEE_ARMED` over BLE as a courtesy, but **`CFG_USB_MODE`
+is now BLE-settable** — it's a modal port selector, not a fire control (§2.13).
 
 ### 2.5 BLE Scanning (`mod/ble_scan`)
 - **In:** scan enable/interval.
@@ -297,7 +299,7 @@ but bounce unless armed. Delete this module and the only way to arm reverts to a
 - **Core:** copy on 0, drain on 1.
 - **Shippable call:** truncated/filtered capture, not wire-speed. Full-rate capture over
   CDC will overflow in a dense room (§8.5); we cap it and say so.
-- **USB is modal:** holds the port in **CDC-ACM** only and yields to `badusb` HID mode
+- **USB is modal:** holds the port in **CDC-ACM** only and yields to `usbee` HID mode
   (§2.13) when the app selects it — mutually-exclusive USB consumers, mirroring the
   radio's modal exclusivity.
 
@@ -375,11 +377,11 @@ but bounce unless armed. Delete this module and the only way to arm reverts to a
   SX1262 wiring guide**, verified against the actual GPIO numbers (board silkscreen
   labels do not always match ESP32-S3 GPIOs), not from the default-SPI assumption.
 
-### 2.13 BadUSB / HID Injection (`mod/badusb`, optional)
-- **In:** DuckyScript payloads. **[DRIFT: see "as-built" note below.]** An **arm gate** (hard
-  flag + UX confirm, like `deauth`; `CFG_BADUSB_ARMED`, local-only via USB/serial config,
-  never over BLE — see `ble_bridge` cfg_key_is_gated() denylist, line 152) and a run/stop
-  command from the app.
+### 2.13 USBEE / HID Keystroke Automation (`mod/usbee`, optional)
+- **In:** DuckyScript payloads and a run/stop command from the app. **Order-only** (like
+  `deauth`, §2.4.1): a `CMD_USBEE_RUN` fires the on-device payload; the app warns + confirms
+  first. No separate arm flag — whether keystrokes actually reach the host is decided by
+  `CFG_USB_MODE` (hid = live injection, cdc = audited dry-run).
 - **Out:** USB HID keyboard/mouse reports to the host the BEE is plugged into (real HID
   build only); run status/progress events on the bus.
 - **Contract:** claims **USB in HID mode** — mutually exclusive with `pcap`'s CDC-ACM
@@ -388,27 +390,28 @@ but bounce unless armed. Delete this module and the only way to arm reverts to a
   no radio, no bus producers beyond status — fully removable, nothing else references USB HID.
 - **Core:** 1.
 - **USB is a modal resource — mirror the radio (§0).** CDC-ACM (PCAP + serial console)
-  and HID (BadUSB) are two mutually-exclusive *roles* of the one USB-C port; charging is
+  and HID (USBEE) are two mutually-exclusive *roles* of the one USB-C port; charging is
   electrical and works in either. The role is a boot-honored NVS flag (`CFG_USB_MODE`,
-  default **cdc**). Switching re-enumerates the device; **MVP switches via the flag + a
-  controlled re-enumeration** (a quick reboot into the target role is the robust path)
-  because runtime composite CDC↔HID swapping under TinyUSB is fiddly and eats debugging
-  days. Payload finishes → revert to `cdc`. Seamless no-reboot switching is v1.1 (§9). This
-  preserves a clean "one active USB consumer" rule, the exact analogue of the radio's "one
-  active WiFi consumer."
-- **Fire it from your pocket.** Radio/BLE is independent of the USB role, so the Queen
-  phone can arm and trigger a payload over BLE *while the BEE is plugged into the target*
-  — same `EVT_COMMAND` plumbing as every other control, no new mechanism.
-- **Ethics/legal:** ships **disabled**, requires explicit per-session arm (local config
-  only, not over BLE), runs only user-loaded scripts against a machine you own or have
-  consent to test. Keystroke injection into arbitrary venue machines is exactly what the
-  Goons shut down — a proof-of-concept control like `deauth` (§2.4), never auto-fire.
+  default **cdc**), and it is **set from the app** — `CFG_USB_MODE` is BLE-settable (a modal
+  port selector, not a fire control). A write persists the flag and **reboots** to re-enumerate into
+  the target role (runtime composite CDC↔HID swapping under TinyUSB is fiddly and eats debugging
+  days); the bonded phone reconnects a few seconds later in the new mode. Seamless no-reboot
+  switching is v1.1 (§9). This preserves a clean "one active USB consumer" rule, the exact
+  analogue of the radio's "one active WiFi consumer."
+- **Trigger it from your pocket.** Radio/BLE is independent of the USB role, so the Queen phone
+  switches the BEE into Ducky mode and triggers a payload over BLE *while the BEE is plugged
+  into the host under test* — same `EVT_COMMAND` plumbing as every other control, no new mechanism.
+- **Ethics/legal:** order-only (never auto-fire), app-confirmed, runs only operator-loaded scripts
+  against a host you own or have consent to test, and really types only in Ducky mode (else
+  audited dry-run). This is a standard pentest automation technique — it is for in-scope hosts,
+  never arbitrary venue machines, which is exactly what the Goons watch for. A bounded
+  proof-of-concept control like `deauth` (§2.4).
   Self-logs every run. An optional physical-button trigger, if fitted, must use a safe
   GPIO from §3.4.
 - **⚠ As-built (v1.0 interim state):** The current build is **hardware-CDC** (Serial console
-  + PCAP streaming). `mod/badusb` ships here too, but as an **audited dry-run engine**: it
+  + PCAP streaming). `mod/usbee` ships here too, but as an **audited dry-run engine**: it
   parses DuckyScript and logs (WARN level) the keystrokes it would send; **no CDC unit can
-  inject actual HID reports.** Real HID keystroke injection requires the `-DBEE_BADUSB_HID`
+  inject actual HID reports.** Real HID keystroke injection requires the `-DBEE_USBEE_HID`
   compile-time flag and a full **TinyUSB bring-up at the sdkconfig level**
   (`CONFIG_TINYUSB_ENABLED`, per-env sdkconfig, IDF 4.4 dual arduino+espidf build) — this
   work is **deferred to v1.1** (§9) because flipping `-DARDUINO_USB_MODE` alone leaves
@@ -645,7 +648,7 @@ There is no second network.
   - **BOND** ← operator care (petting), **anti-farmed**: pet gains use diminishing returns keyed
     on time-since-last-care and are capped per rolling window, so mashing yields ~0; a slower
     decay means it rewards consistent attention, not a spam session. (Replaces the incoherent
-    "Courage" — offensive readiness is a per-session armed flag, not a grind stat.)
+    "Courage" — active-test readiness is a per-session armed flag, not a grind stat.)
   - **RESONANCE** ← swarm proximity + mood contagion (receiving peer records/moods = swarm near).
 
   Earning stats generates **no** network traffic — it's a side effect of events already flowing.
@@ -687,10 +690,11 @@ GATT peripheral. MTU negotiated up front (target 247–517) to shrink chunk coun
 ### 7.1 Services & characteristics
 **Control Service** (`BEE0-0001`)
 - `Command` (write w/resp) — `{op, args}`: start/stop scan, set mode
-  (ACTIVE/PATROL/DORMANT), channel hop/lock, scan intensity, arm deauth test-mode,
-  select USB mode (cdc/hid), arm + run/stop BadUSB payload, trigger pairing. Publishes
-  `EVT_COMMAND`.
-- `Config` (read/write) — toggles, home channel, thresholds.
+  (ACTIVE/PATROL/DORMANT), channel hop/lock, scan intensity, deauth FIRE (explicit target),
+  run/stop USBEE payload, trigger pairing. Publishes `EVT_COMMAND`.
+- `Config` (read/write) — toggles, home channel, thresholds, and **`CFG_USB_MODE`** (the modal
+  USB port selector, cdc/hid; a write reboots the BEE to re-enumerate). `cfg_key_is_gated()`
+  refuses only `CFG_DEAUTH_TEST_MODE`/`CFG_USBEE_ARMED` (vestigial; see §2.4.1).
 - `NetscanTarget` (write) — `{ssid_len, ssid, pass_len, pass}`: the operator's picked
   network for `netscan` to join, instead of auto-resolving the strongest OPEN AP. Landed
   in a **RAM-only** store (`core/netscan_target`, never flashed); `netscan` prefers it
@@ -701,7 +705,9 @@ GATT peripheral. MTU negotiated up front (target 247–517) to shrink chunk coun
 - `NetscanStatus` (notify) — `{state, reason, hosts, ports, ip[4], ssid}`: a netscan run's
   live progress/outcome (connecting → scanning → done/failed), so the phone can show
   whether a scan joined and what it found. Fed by `netscan`'s `TOPIC_STATUS` events.
-- `Status` (notify) — mode, active modules, current channel, health/error flags.
+- `Status` (notify) — 3 bytes `{radio_mode, channel, caps}`. Byte 2 `caps` is READ-ONLY
+  capability/mode flags: bit0 deauth present, bit1 Ducky-(hid)-mode-live (a USBEE RUN will
+  really type). The phone reads these to drive the STINGER tab; it cannot set them.
 
 **Scan Data Service** (`BEE0-0002`) — bulk path
 - `ScanStream` (notify) — chunked record frames (§7.2).
@@ -794,8 +800,8 @@ flashing covers the 50 units, so it's a safe cut.
 - L2CAP CoC bulk BLE channel — notification-chunking suffices for MVP volumes.
 - OTA-over-BLE — flash budget on 8 MB; USB-C flashing covers launch.
 - Concurrent multi-consumer WiFi (CSI + enum together) — needs the full scheduler.
-- **BadUSB HID/TinyUSB build** (real keystroke injection) — sdkconfig-level bring-up for
-  TinyUSB/HID under IDF 4.4 dual arduino+espidf; v1.0 ships `mod/badusb` as audited dry-run
+- **USBEE HID/TinyUSB build** (real keystroke injection) — sdkconfig-level bring-up for
+  TinyUSB/HID under IDF 4.4 dual arduino+espidf; v1.0 ships `mod/usbee` as audited dry-run
   engine only (parses, logs, no injection). Seamless no-reboot USB CDC↔HID mode switching is
   also v1.1 (see §2.13).
 - DNS sniffing, rogue-AP heuristics, geolocation, raid boss, leaderboard — post-launch per
@@ -808,7 +814,7 @@ Front-loads the risky shared plumbing; features land incrementally on top.
 2. `wifi_enum` + `ble_bridge` end-to-end — prove the pipeline (air → phone).
 3. `gossip` + `espnow_io` + swarm-key crypto — prove the swarm.
 4. `vpet` (pure consumer — cheap, high demo value).
-5. `csi`, `pcap`, `deauth`, `netscan`, `badusb` as independent modules (any that slip are
+5. `csi`, `pcap`, `deauth`, `netscan`, `usbee` as independent modules (any that slip are
    cut without breaking 1–4).
 6. `lora` last (optional by construction).
 

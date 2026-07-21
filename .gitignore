@@ -69,3 +69,7 @@ env/
 docs/_build/
 site/
 .claude/
+
+# Capture artifacts (raw RF/packet dumps — may contain local network data; keep out of the repo)
+*.pcap
+*.pcapng

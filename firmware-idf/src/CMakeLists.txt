@@ -14,7 +14,7 @@ list(REMOVE_ITEM shared_srcs
   ${SHARED}/main.cpp
   ${SHARED}/mod/ble_bridge/ble_bridge.cpp
   ${SHARED}/mod/ble_scan/ble_scan.cpp
-  ${SHARED}/mod/badusb/badusb.cpp)   # forked for real esp_tinyusb HID (the payoff)
+  ${SHARED}/mod/usbee/usbee.cpp)   # forked for real esp_tinyusb HID (the payoff)
 
 # Forked/local sources listed EXPLICITLY (not globbed) so the hand-ported files can never be
 # silently dropped: main's app_main, the Arduino-shim definitions, the shared NimBLE host
@@ -26,7 +26,7 @@ set(local_srcs
   ${CMAKE_CURRENT_SOURCE_DIR}/mod_idf/ble_bridge_idf.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/mod_idf/ble_scan_idf.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/mod_idf/hid_usb.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/mod_idf/badusb_idf.cpp)
+  ${CMAKE_CURRENT_SOURCE_DIR}/mod_idf/usbee_idf.cpp)
 
 idf_component_register(
   SRCS ${shared_srcs} ${local_srcs}
@@ -35,6 +35,7 @@ idf_component_register(
   INCLUDE_DIRS "." "compat" "${SHARED}"
   REQUIRES nvs_flash esp_wifi esp_event esp_netif esp_timer driver
            esp_hw_support json mbedtls bt esp_tinyusb
+           fatfs sdmmc esp_driver_sdspi   # core/storage: microSD (SPI/FAT)
 )
 
 # The shared sources are vetted clean on GCC 8.4 (the dual-stack build). GCC 14.2

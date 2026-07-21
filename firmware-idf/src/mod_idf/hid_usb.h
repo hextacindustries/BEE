@@ -1,7 +1,7 @@
 // mod_idf/hid_usb — the pure-IDF fork's real USB HID keyboard backend (the fork's payoff).
 //
 // esp_tinyusb owns the USB-OTG PHY; we drive the raw tud_hid_* device API to enumerate as a
-// boot-protocol keyboard and inject keystrokes. badusb_idf.cpp's DuckyScript engine calls into
+// boot-protocol keyboard and inject keystrokes. usbee_idf.cpp's DuckyScript engine calls into
 // this instead of the dual-stack build's Arduino USBHIDKeyboard. Bringing this up claims the
 // USB port (GPIO19/20) away from the USB-Serial-JTAG console — USB is modal (ARCHITECTURE
 // §2.13), so we only init it when the operator has locally selected usb.mode=hid.

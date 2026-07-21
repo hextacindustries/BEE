@@ -11,6 +11,8 @@
 #include <stdio.h>
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_timer.h"
+#include "esp_system.h"
 #include "esp_heap_caps.h"
 #include "core/module.h"
 #include "core/bus.h"
@@ -197,11 +199,11 @@ static void notify_telemetry(void) {
   s_battery->setValue(&batt, 1); s_battery->notify();
   radio_mode_t rm; uint8_t ch; radio_current(&rm, &ch);
   // Byte 2 = weapon-arm flags so the phone's STINGER tab can render armed/safe honestly:
-  // bit0 = deauth gate open, bit1 = badusb gate open (both flipped together by mod/armgate's
+  // bit0 = deauth gate open, bit1 = usbee gate open (both flipped together by mod/armgate's
   // BOOT button). This is READ-ONLY state — the phone still can't SET these (CfgCb refuses them);
   // it only learns whether the local operator has armed. Older apps read bytes 0-1 and ignore this.
   uint8_t arm = (config_get_bool(CFG_DEAUTH_TEST_MODE, false) ? 0x01 : 0)
-              | (config_get_bool(CFG_BADUSB_ARMED, false)     ? 0x02 : 0);
+              | (config_get_bool(CFG_USBEE_ARMED, false)     ? 0x02 : 0);
   uint8_t st[3] = { (uint8_t)rm, ch, arm };
   s_status->setValue(st, 3); s_status->notify();
 }
@@ -315,15 +317,26 @@ class CmdCb : public NimBLECharacteristicCallbacks {
   }
 };
 
-// Config keys that are ethics/weapon gates: NEVER settable over this plaintext,
-// unauthenticated CONFIG characteristic — otherwise any device in BLE range could write
-// CFG_DEAUTH_TEST_MODE=1 and arm the deauth PoC with no consent (an open-air arming
-// vector). These require a physically-present operator (USB/serial config or a future
-// bonded+encrypted link). Same hard-gate model as deauth/badusb — do not relax.
+// Config keys that are FIRING gates: NEVER settable over this encrypted CONFIG
+// characteristic — otherwise a bonded phone could arm a weapon with no physically-present
+// operator. CFG_USB_MODE is deliberately NOT gated: it's a modal *port selector*
+// (cdc console/PCAP <-> hid Ducky), not a trigger. Selecting hid mode injects nothing —
+// RUN + CFG_USBEE_ARMED still gate actual keystrokes. The phone owns the selector so a
+// sealed hex case doesn't need a BOOT-button press to pick PCAP vs Ducky.
 static bool cfg_key_is_gated(uint16_t key) {
-  return key == CFG_DEAUTH_TEST_MODE   // deauth ethics gate
-      || key == CFG_USB_MODE           // CDC↔HID switch = BadUSB modal enabler
-      || key == CFG_BADUSB_ARMED;      // BadUSB arm gate (RUN order still rides BLE; arm doesn't)
+  return key == CFG_DEAUTH_TEST_MODE   // deauth firing gate
+      || key == CFG_USBEE_ARMED;      // USBEE arm gate (RUN order still rides BLE; arm doesn't)
+}
+
+// usb.mode is modal: cdc<->hid swaps which controller owns the shared USB PHY (GPIO19/20),
+// which only re-binds at boot. A mode change persists to NVS then reboots to re-enumerate.
+// Deferred ~400 ms so the ATT write response flushes first; the bonded phone reconnects.
+static void usbmode_reboot_cb(void*) { esp_restart(); }
+static void schedule_usbmode_reboot() {
+  static esp_timer_handle_t t = nullptr;
+  if (t) return;                                    // one-shot; ignore repeat writes mid-reboot
+  const esp_timer_create_args_t a = { .callback = &usbmode_reboot_cb, .name = "usbmode" };
+  if (esp_timer_create(&a, &t) == ESP_OK) esp_timer_start_once(t, 400 * 1000);
 }
 
 // Phone config write → NVS set (config_set publishes EVT_CONFIG itself).
@@ -337,7 +350,16 @@ class CfgCb : public NimBLECharacteristicCallbacks {
       return;
     }
     int32_t val; memcpy(&val, v.data() + 2, 4);
-    config_set_u32((config_key_t)key, (uint32_t)val);
+    if (key == CFG_USB_MODE) {
+      uint32_t prev = config_get_u32(CFG_USB_MODE, 0);
+      config_set_u32(CFG_USB_MODE, (uint32_t)val);
+      if ((uint32_t)val != prev) {
+        ESP_LOGW(TAG, "usb.mode %u->%u; rebooting to re-enumerate USB", (unsigned)prev, (unsigned)val);
+        schedule_usbmode_reboot();
+      }
+    } else {
+      config_set_u32((config_key_t)key, (uint32_t)val);
+    }
   }
 };
 

@@ -78,7 +78,7 @@ This allows:
 - [x] ESP-NOW gossip mesh — seen-cache dedup, TTL relay, batched TLV frames (step 3)
 - [x] Lightweight encryption — swarm-key AES-128-GCM sealed gossip (step 3)
 - [x] VPet system (step 4)
-- [x] BadUSB / DuckyScript injection (PoC, dry-run in CDC build; real HID mode v1.1)
+- [x] USBEE / DuckyScript injection (PoC, dry-run in CDC build; real HID mode v1.1)
 
 ### Post-Launch (v1.1+)
 - [ ] DNS sniffing
@@ -123,8 +123,8 @@ is the one exception — it carries a 16-byte target struct instead of `a`/`b`.
 | `CMD_DEAUTH_FIRE`   | `0x0020` | `bssid[6] client[6] channel:u8 count:u8` | Send a bounded deauth burst at an explicit target. | `deauth.test_mode` must be on |
 | `CMD_NETSCAN_START` | `0x0030` | — | Connect to a target + port scan. Target = the operator's picked network (NetscanTarget char) if set, else the strongest OPEN AP (auto). | `netscan_en` must be on |
 | `CMD_NETSCAN_STOP`  | `0x0031` | — | Abort an in-progress scan, disconnect, resume mesh. | — |
-| `CMD_BADUSB_RUN`    | `0x0040` | — | Run the loaded DuckyScript payload. | `badusb_arm` + HID build (else dry-run log) |
-| `CMD_BADUSB_STOP`   | `0x0041` | — | Abort an in-progress payload. | — |
+| `CMD_USBEE_RUN`    | `0x0040` | — | Run the loaded DuckyScript payload. | `usbee_arm` + HID build (else dry-run log) |
+| `CMD_USBEE_STOP`   | `0x0041` | — | Abort an in-progress payload. | — |
 
 ### Config characteristic — `BEE00102` (read/write)
 
@@ -145,11 +145,11 @@ Layout `{key: u16, value: i32}` (6 bytes). A write persists to NVS and publishes
 | `CFG_PCAP_CHANNEL` | 10 | Channel pcap dwells on (0 = home channel) |
 | `CFG_NETSCAN_ENABLED` | 11 | netscan connect+scan 0/1 (default off) |
 | `CFG_NETSCAN_OPEN_ONLY` | 12 | 1 = only auto-connect to OPEN APs (default 1, safety rail) |
-| `CFG_BADUSB_ARMED` | 13 | 🔒 BadUSB arm gate — **rejected over BLE** |
+| `CFG_USBEE_ARMED` | 13 | 🔒 USBEE arm gate — **rejected over BLE** |
 | `CFG_BEACON_MS` | 14 | Stealth beacon cadence (ms): Lively 5000 / Normal 15000 / Stealth 60000 / Dark 0. Not gated |
 
 🔒 **Weapon/ethics gates cannot be set over BLE.** `CFG_DEAUTH_TEST_MODE`,
-`CFG_USB_MODE`, and `CFG_BADUSB_ARMED` are refused by `ble_bridge` on principle —
+`CFG_USB_MODE`, and `CFG_USBEE_ARMED` are refused by `ble_bridge` on principle —
 arming requires a physically-present operator (local/USB config). This prevents any
 device in BLE range from arming a PoC without consent. The `RUN`/`FIRE` *orders*
 still ride BLE by design (fire-from-pocket), but only work once locally armed.

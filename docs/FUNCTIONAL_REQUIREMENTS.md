@@ -208,16 +208,16 @@ Solo dev, 4-week sprint to DEFCON. Ship what's ready; iterate post-launch.
 - **Test:** Send deauth flood, BEE detects and gossips alert
 - **Priority:** POST-LAUNCH (v1.1)
 
-### F3.11: BadUSB / DuckyScript Engine (OPTIONAL v1.0)
+### F3.11: USBEE / DuckyScript Engine (OPTIONAL v1.0)
 - **Description:** DuckyScript parser and keystroke injection framework. **v1.0 ships as audited dry-run engine** (parses, logs the keystrokes it would send, no actual HID injection). Real HID keystroke injection requires TinyUSB/HID build (deferred to v1.1; see ARCHITECTURE §2.13).
 - **Complexity:** Low (v1.0 dry-run); Medium (v1.1 real HID build)
 - **Effort:** ~2-3 days (v1.0 dry-run engine)
-- **Subsystem:** `firmware/src/mod/badusb/`
+- **Subsystem:** `firmware/src/mod/usbee/`
 - **Dependencies:** F1.5 (BLE trigger), core USB-mode arbitration (CDC↔HID)
-- **Test (v1.0):** Load a benign DuckyScript via BLE, check serial logs for parsed keystrokes (WARN level); confirm arm gate (`CFG_BADUSB_ARMED`) requires local-only config
+- **Test (v1.0):** Load a benign DuckyScript via BLE, check serial logs for parsed keystrokes (WARN level); confirm arm gate (`CFG_USBEE_ARMED`) requires local-only config
 - **Priority:** OPTIONAL v1.0 (independent, cuttable; ships disabled + per-session arm gate like deauth; not on the critical path)
 
-**Phase 3 Checkpoint:** Full security toolkit, encrypted mesh. ~24 days total (~53 days cumulative). *(F3.11 BadUSB is +2-3 days, optional, not counted in the critical-path total.)*
+**Phase 3 Checkpoint:** Full security toolkit, encrypted mesh. ~24 days total (~53 days cumulative). *(F3.11 USBEE is +2-3 days, optional, not counted in the critical-path total.)*
 
 ---
 

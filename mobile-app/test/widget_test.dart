@@ -7,5 +7,8 @@ void main() {
     await tester.pumpWidget(const QueenApp());
     expect(find.textContaining('Queen'), findsWidgets);
     expect(find.text('Scan'), findsOneWidget);
+    // The global `bee` singleton starts a periodic peer-reaper Timer in its
+    // constructor; cancel it before the test ends so it isn't left pending.
+    bee.dispose();
   });
 }

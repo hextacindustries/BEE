@@ -13,8 +13,8 @@ enum BeeCommand {
   deauthFire(0x0020),
   netscanStart(0x0030),
   netscanStop(0x0031),
-  badusbRun(0x0040),
-  badusbStop(0x0041);
+  usbeeRun(0x0040),
+  usbeeStop(0x0041);
 
   const BeeCommand(this.op);
   final int op;
@@ -27,7 +27,7 @@ enum BeeConfigKey {
   powerMode(2),
   scanIntensity(3),
   deauthTestMode(4), // gated: ble_bridge REFUSES this over BLE
-  usbMode(5), //         gated
+  usbMode(5), //         modal USB selector (0=cdc console/PCAP, 1=hid Ducky); BLE-settable, reboots
   maxRelayDepth(6),
   vpetStats(7),
   csiEnabled(8),
@@ -35,17 +35,18 @@ enum BeeConfigKey {
   pcapChannel(10),
   netscanEnabled(11),
   netscanOpenOnly(12),
-  badusbArmed(13), //    gated
+  usbeeArmed(13), //    gated
   beaconMs(14); //       Stealth Mode beacon cadence (ms); 0 = Dark. NOT gated (benign).
 
   const BeeConfigKey(this.key);
   final int key;
 
-  /// The three weapon/ethics gates the firmware refuses to set over BLE (they must be
-  /// armed by a physically-present operator). The app should not offer these as BLE
-  /// writes — the write would be silently dropped by ble_bridge's cfg_key_is_gated().
+  /// The firing gates the firmware refuses to set over BLE (they must be armed by a
+  /// physically-present operator). The app should not offer these as BLE writes — the write
+  /// would be silently dropped by ble_bridge's cfg_key_is_gated(). usbMode is NOT here: it's
+  /// a modal port selector (PCAP vs Ducky), not a trigger, so the app drives it directly.
   bool get isGatedOverBle =>
-      this == deauthTestMode || this == usbMode || this == badusbArmed;
+      this == deauthTestMode || this == usbeeArmed;
 }
 
 /// Stealth Mode beacon-cadence presets — mirror the CFG_BEACON_MS values in config.h.
