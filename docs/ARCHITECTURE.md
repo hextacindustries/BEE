@@ -408,19 +408,15 @@ is now BLE-settable** — it's a modal port selector, not a fire control (§2.13
   proof-of-concept control like `deauth` (§2.4).
   Self-logs every run. An optional physical-button trigger, if fitted, must use a safe
   GPIO from §3.4.
-- **⚠ As-built (v1.0 interim state):** The current build is **hardware-CDC** (Serial console
-  + PCAP streaming). `mod/usbee` ships here too, but as an **audited dry-run engine**: it
-  parses DuckyScript and logs (WARN level) the keystrokes it would send; **no CDC unit can
-  inject actual HID reports.** Real HID keystroke injection requires the `-DBEE_USBEE_HID`
-  compile-time flag and a full **TinyUSB bring-up at the sdkconfig level**
-  (`CONFIG_TINYUSB_ENABLED`, per-env sdkconfig, IDF 4.4 dual arduino+espidf build) — this
-  work is **deferred to v1.1** (§9) because flipping `-DARDUINO_USB_MODE` alone leaves
-  Serial/USB undefined under the current build stack. **Payload storage drift:** §2.13 design
-  stated `LittleFS (/ducky/*.txt)`, but arduino-esp32's LittleFS does not link under our
-  IDF 4.4 sdkconfig (see §2.10 note on LittleFS-vs-NVS). The as-built code uses a RAM
-  buffer instead; BLE-push into the buffer is the MVP path. When HID/TinyUSB lands (v1.1),
-  the payload store can migrate back to LittleFS or stay RAM-only depending on the project's
-  post-launch needs.
+- **As-built (pure-IDF build, 2026-07-21):** real HID works. `mod_idf/usbee_idf` drives a
+  boot-keyboard through `esp_tinyusb` (`mod_idf/hid_usb.c`); when `usb.mode==hid` a RUN really
+  types, and when `usb.mode==cdc` the SAME parser runs as an audited dry-run (logs the keystrokes
+  it would send). This is what the retired dual `arduino+espidf` build could never do: two
+  TinyUSB copies (arduino-esp32's + esp_tinyusb) collided at link, so it was dry-run-only. Since
+  the dual-stack retirement the pure-IDF image is the only build, so this is simply how usbee
+  works now — no `-DBEE_USBEE_HID` flag or interim CDC caveat. **Payload store:** payloads load
+  from the SD card (`/scripts/default.txt`, see core/storage) with a compiled-in default fallback;
+  the earlier RAM-buffer/BLE-push MVP path is superseded by the SD store.
 
 ---
 

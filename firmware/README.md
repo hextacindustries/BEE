@@ -1,11 +1,18 @@
-# PROJECT BEE — Firmware
+# PROJECT BEE — Firmware (shared source tree)
 
 Modular C++ firmware for ESP32 S3. Each feature is a self-contained subsystem with clean interfaces.
 
+> **This directory is no longer a build on its own.** The dual `arduino, espidf`
+> build was **retired 2026-07-21**. `firmware/src/` (core/, proto/, and the trivial
+> modules) is now the **shared source tree** that the pure-ESP-IDF build in
+> **[`../firmware-idf/`](../firmware-idf/)** compiles directly (see
+> `firmware-idf/src/CMakeLists.txt`). `main.cpp` and the NimBLE/USB modules
+> (`ble_bridge`, `ble_scan`, `usbee`) are forked under `firmware-idf/src/` — only
+> `mod/ble_bridge/ble_uuids.h` remains shared here.
+
 ## Build & Flash
 
-Framework: **dual `arduino, espidf`** (Arduino ergonomics over the full ESP-IDF
-surface). Entry point is `setup()/loop()` via `CONFIG_AUTOSTART_ARDUINO`.
+Build the pure-IDF firmware (`framework = espidf`, env `xiao_esp32s3_idf`).
 
 > **Path gotcha (Windows):** ESP-IDF's build rejects spaces in the project path,
 > and the repo lives under `...\PROJECT BEE\`. A persistent junction `C:\bee`
@@ -14,15 +21,16 @@ surface). Entry point is `setup()/loop()` via `CONFIG_AUTOSTART_ARDUINO`.
 > `New-Item -ItemType Junction -Path C:\bee -Target '<repo root>'`.
 
 ```powershell
-Set-Location 'C:\bee\firmware'
+Set-Location 'C:\bee\firmware-idf'
 
 pio run                     # build
 pio run --target upload     # flash via USB-C
 pio device monitor          # serial monitor (115200)
+pio run -t fullclean        # after deleting/renaming a globbed shared source
 ```
 
-After editing `sdkconfig.defaults`, delete `sdkconfig.xiao_esp32s3` before
-rebuilding so the new defaults take effect.
+After editing `firmware-idf/sdkconfig.defaults`, delete `sdkconfig.xiao_esp32s3_idf`
+before rebuilding so the new defaults take effect.
 
 ## Project Structure
 

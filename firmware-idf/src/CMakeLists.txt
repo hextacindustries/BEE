@@ -1,20 +1,19 @@
-# Pure-IDF fork's main component. To guarantee the wire contract and core runtime
-# NEVER drift from the working dual-stack build, we compile core/, proto/, and the
-# trivial (Arduino-shimmable) modules DIRECTLY from ../../firmware/src — no copies.
-# Only the files that needed real IDF ports are forked and live under this dir:
-#   main.cpp            -> src/main.cpp            (app_main instead of setup/loop)
-#   mod/ble_bridge      -> src/mod_idf/*           (IDF NimBLE, task #4)
-#   mod/ble_scan        -> src/mod_idf/*           (IDF NimBLE, task #5)
+# Pure-IDF firmware — the single build (the dual-stack arduino+espidf build was retired
+# 2026-07-21). The shared wire contract and core runtime live in ../../firmware/src (core/,
+# proto/, and the trivial Arduino-shimmable modules); we compile them DIRECTLY from there —
+# no copies — so this component and that shared tree can never drift. The files that needed
+# real IDF ports are forked and live under THIS dir (their Arduino originals were removed from
+# the shared tree when the dual-stack build went away):
+#   main.cpp        -> src/main.cpp                     (app_main instead of setup/loop)
+#   mod/ble_bridge  -> src/mod_idf/ble_bridge_idf.cpp   (IDF NimBLE)   [keeps ble_uuids.h shared]
+#   mod/ble_scan    -> src/mod_idf/ble_scan_idf.cpp     (IDF NimBLE)
+#   mod/usbee       -> src/mod_idf/usbee_idf.cpp        (real esp_tinyusb HID — the payoff)
 # compat/Arduino.h shims the handful of Arduino APIs the shared modules use.
 set(SHARED ${CMAKE_CURRENT_SOURCE_DIR}/../../firmware/src)
 
+# core/, proto/, and the shared modules. main + the NimBLE/USB modules are provided locally
+# (below), not in SHARED, so nothing needs excluding from this glob.
 file(GLOB_RECURSE shared_srcs ${SHARED}/*.c ${SHARED}/*.cpp)
-# Drop the files we fork for IDF (provided locally instead).
-list(REMOVE_ITEM shared_srcs
-  ${SHARED}/main.cpp
-  ${SHARED}/mod/ble_bridge/ble_bridge.cpp
-  ${SHARED}/mod/ble_scan/ble_scan.cpp
-  ${SHARED}/mod/usbee/usbee.cpp)   # forked for real esp_tinyusb HID (the payoff)
 
 # Forked/local sources listed EXPLICITLY (not globbed) so the hand-ported files can never be
 # silently dropped: main's app_main, the Arduino-shim definitions, the shared NimBLE host

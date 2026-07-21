@@ -44,7 +44,7 @@ Must ship day one (all implemented in firmware; see Build Status):
 10. **Mobile app (BLE)** — Queen Bee aggregator, real-time scan display, network graph viz, RSSI heatmaps, swarm status, control panel (start/stop scans, channel hopping, intensity), battery indicator, vpet interaction
 
 ## Optional v1.0 (ship if ready; not launch-blocking)
-- **USBEE / HID keystroke automation** — DuckyScript keystroke injection via the Xiao's native USB-OTG (no external ATmega, unlike Marauder 7), an established pentest technique for automating a host you own or are engaged to test. USB is a modal resource: CDC-ACM (PCAP/console) ↔ HID (USBEE) are mutually exclusive, selected by the `usb.mode` NVS flag — **switchable from the app** (a write reboots the BEE to re-enumerate). RUN is an explicit, app-confirmed order that runs only operator-loaded scripts against the host it's plugged into; it really types only in Ducky (hid) mode, else it's an audited dry-run. DuckyScript payloads stored in LittleFS. In the **pure-IDF fork (`firmware-idf/`, now the primary build)** real HID and full recon coexist in one image; the legacy dual `arduino,espidf` `firmware/` build could only dry-run HID (two-TinyUSB collision) and is being retired. See ARCHITECTURE.md §2.13.
+- **USBEE / HID keystroke automation** — DuckyScript keystroke injection via the Xiao's native USB-OTG (no external ATmega, unlike Marauder 7), an established pentest technique for automating a host you own or are engaged to test. USB is a modal resource: CDC-ACM (PCAP/console) ↔ HID (USBEE) are mutually exclusive, selected by the `usb.mode` NVS flag — **switchable from the app** (a write reboots the BEE to re-enumerate). RUN is an explicit, app-confirmed order that runs only operator-loaded scripts against the host it's plugged into; it really types only in Ducky (hid) mode, else it's an audited dry-run. DuckyScript payloads load from the SD card (`/scripts`), falling back to a compiled-in default. The **pure-IDF build (`firmware-idf/`)** is now the only build: real HID and full recon coexist in one image. The legacy dual `arduino,espidf` `firmware/` build (which could only dry-run HID — a two-TinyUSB collision) was **retired 2026-07-21**. See ARCHITECTURE.md §2.13.
 
 ## Post-Launch Features (v1.1+)
 Progressively add during dev; ship what's ready by DEFCON:
@@ -81,11 +81,11 @@ Progressively add during dev; ship what's ready by DEFCON:
 - **Ethical/legal:** Passive or user-consented active scanning; deauth/USBEE fire only on explicit, app-confirmed operator orders (the operator is the safety) and stay bounded/audited; Goons monitoring the venue.
 
 ## Firmware Build (Windows)
-- Dual `arduino, espidf` PlatformIO framework; env `xiao_esp32s3`.
+- **Single build: the pure-ESP-IDF fork in `firmware-idf/`** (`framework = espidf`, env `xiao_esp32s3_idf`). The legacy dual `arduino, espidf` `firmware/` build was **retired 2026-07-21**; `firmware/src/` remains as the shared source tree the fork compiles directly (core/, proto/, and the trivial modules) — do not delete it.
 - ESP-IDF rejects spaces in the project path, and the repo lives under `...\PROJECT BEE\`. A persistent junction `C:\bee` points at the repo root; **build through it from PowerShell** — Git Bash resolves the junction back to the spaced path and fails.
-  - `Set-Location C:\bee\firmware; & 'C:\Users\shext\.platformio\penv\Scripts\pio.exe' run`
+  - `Set-Location C:\bee\firmware-idf; & 'C:\Users\shext\.platformio\penv\Scripts\pio.exe' run`
   - `pio run --target upload` to flash; `pio device monitor` for serial (115200, output-only).
-- After editing `sdkconfig.defaults`, delete `sdkconfig.xiao_esp32s3` before rebuilding so new defaults take effect.
+- After editing `sdkconfig.defaults`, delete `sdkconfig.xiao_esp32s3_idf` before rebuilding so new defaults take effect. Deleting/renaming a globbed shared source needs `pio run -t fullclean` to re-glob.
 
 ## Game/Tool Ratio
 **30% gamification / 70% security tool** — it's a hacker dressed as a bee waifu, not the other way around.
