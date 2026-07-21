@@ -2472,25 +2472,45 @@ class _ChatScreen extends StatelessWidget {
         backgroundColor: _panel,
         title: Text('BEE-${id.nodeId.toRadixString(16).padLeft(4, '0').toUpperCase()}',
             style: const TextStyle(color: _text, fontSize: 16)),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            // QR needs a light quiet-zone to scan reliably against the dark theme.
-            Container(
-              padding: const EdgeInsets.all(12),
-              color: Colors.white,
-              child: QrImageView(
-                data: id.qrEncode(),
-                version: QrVersions.auto,
-                size: 232,
-                backgroundColor: Colors.white,
+        content: SizedBox(
+          width: 280,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              // Hard-bounded white box (QrImageView needs explicit pixel bounds, and the light
+              // quiet-zone lets scanners read it against the dark theme).
+              Container(
+                width: 248,
+                height: 248,
+                alignment: Alignment.center,
+                color: Colors.white,
+                child: QrImageView(
+                  data: id.qrEncode(),
+                  version: QrVersions.auto,
+                  size: 224,
+                  gapless: true,
+                  backgroundColor: Colors.white,
+                  eyeStyle: const QrEyeStyle(eyeShape: QrEyeShape.square, color: Color(0xFF000000)),
+                  dataModuleStyle: const QrDataModuleStyle(
+                      dataModuleShape: QrDataModuleShape.square, color: Color(0xFF000000)),
+                  errorStateBuilder: (ctx, err) => const Center(
+                    child: Text('QR render failed', style: TextStyle(color: Colors.red, fontSize: 12)),
+                  ),
+                ),
               ),
-            ),
-            const SizedBox(height: 12),
-            const Text('Have another operator scan this to pair their BEE with this one.',
+              const SizedBox(height: 12),
+              const Text('Have another operator scan this to pair their BEE with this one.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: _muted, fontSize: 11, height: 1.4)),
+              const SizedBox(height: 8),
+              // Fallback if the camera scan is awkward: the pairing code as copyable text.
+              SelectableText(
+                id.qrEncode(),
                 textAlign: TextAlign.center,
-                style: TextStyle(color: _muted, fontSize: 11, height: 1.4)),
-          ],
+                style: const TextStyle(color: _dim, fontSize: 10, fontFamily: 'monospace'),
+              ),
+            ],
+          ),
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
