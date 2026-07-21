@@ -85,8 +85,11 @@ Body (msg_type 0x04) — all fields little-endian:
   - tag     (16 bytes) — inner AES-256-GCM auth tag
 ```
 Plaintext is capped at **160 bytes** (`MSG_TEXT_MAX`) so a sealed frame (35 B fixed overhead + ct)
-fits the 200-byte gossip payload budget. A valid inner tag authenticates the sender implicitly
-(both ends derive the same key); MVP has **no forward secrecy and no ACKs** (deferred to v1.1).
+fits the 200-byte gossip payload budget. The inner seal's **AAD is the 6-byte cleartext addressing
+header** `{dest_id, src_id, msg_id}` (both ends reconstruct it identically), binding the ciphertext
+to its addressing; the nonce is a fresh 96-bit random value per message. A valid inner tag
+authenticates the sender implicitly (both ends derive the same key); MVP has **no forward secrecy
+and no ACKs** (deferred to v1.1).
 Pairing (learning a peer's `node_id`+pubkey) is out-of-band via QR — see the Messaging BLE service
 below and ARCHITECTURE.md §5.4.
 
