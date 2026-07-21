@@ -21,6 +21,13 @@ static const char* TAG = "ble_scan";
 #define BLE_SCAN_WINDOW   96      // 0.625 ms units = 60 ms listen per interval (~60% duty)
 #define DEV_CAP           512     // dedup table size (power of two); ~10 KB PSRAM
 #define DEV_REFRESH_MS    30000   // re-publish a still-present device at most this often
+// Hold publishing for the first few seconds after scan start so a fresh unit's very first
+// boot (empty swarm_roster in NVS) doesn't mis-report a sibling before gossip learns it.
+// After a reboot the roster reloads from NVS and is already warm — this only matters the
+// first time a newly-flashed unit powers on. BLE devices re-advertise constantly, so a brief
+// hold loses nothing permanently.
+#define BLE_OBS_GRACE_MS  3000
+static uint32_t s_scan_start_ms;
 
 typedef struct {
   bool     used;
@@ -155,6 +162,7 @@ class ScanCb : public NimBLEAdvertisedDeviceCallbacks {
     const uint8_t* raw = addr.getNative();
     uint8_t mac[6];
     for (int i = 0; i < 6; i++) mac[i] = raw[5 - i];
+    if (millis() - s_scan_start_ms < BLE_OBS_GRACE_MS) return;  // let the roster warm on first boot
     if (swarm_roster_contains(mac)) return;            // our own swarm — never observe/warn on siblings
     classify_ble(d, mac);                              // tracker/rogue sniffers (own dedup)
     if (!table_upsert(mac, millis())) return;
@@ -181,6 +189,7 @@ static bool ble_scan_init(void) {
 }
 
 static void ble_scan_start(void) {
+  s_scan_start_ms = millis();                               // start the publish grace window
   NimBLEScan* scan = NimBLEDevice::getScan();
   scan->setAdvertisedDeviceCallbacks(new ScanCb(), true);   // want duplicates → track presence
   scan->setActiveScan(false);                               // passive observer (no scan requests)

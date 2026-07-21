@@ -12,6 +12,12 @@
 //     the siblings we would otherwise mis-report. Learning only post-auth means a spoofed
 //     frame can't poison the roster.
 //
+// Members PERSIST to NVS (namespace "roster") and reload at boot, so a unit that has ever
+// seen the swarm knows its members immediately — this closes the cold-start race where
+// ble_scan could observe a sibling in the seconds before its first gossip frame arrives and
+// it is learned. (ble_scan also holds its first ~3 s of publishing to cover a fresh unit's
+// very first boot, when NVS is still empty.)
+//
 // Espressif aligns each chip's STA (base) MAC to a multiple of 4; the AP/BT/ETH interface
 // MACs are base+1/+2/+3 with no carry. So masking the low two bits of ANY interface MAC
 // yields that chip's base — one stored base covers all four interfaces (a sibling's BLE
