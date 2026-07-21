@@ -1678,6 +1678,7 @@ class _ControlCardState extends State<_ControlCard> {
   Widget build(BuildContext context) {
     final scanning = bee.netscanStatus?.inProgress ?? false;
     final capturing = bee.pcapOn;
+    final motionArmed = bee.csiOn;
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(12),
@@ -1704,13 +1705,21 @@ class _ControlCardState extends State<_ControlCard> {
                   idleIcon: Icons.fiber_manual_record,
                   onTap: () => bee.setPcapCapture(!capturing),
                 ),
+                _toggle(
+                  running: motionArmed,
+                  idleLabel: 'Motion',
+                  runningLabel: 'Disarm',
+                  idleIcon: Icons.sensors,
+                  onTap: () => bee.setCsiCapture(!motionArmed),
+                ),
                 _channelPicker(),
               ],
             ),
             const SizedBox(height: 8),
+            if (motionArmed) _MotionBanner(),
             Text(
-              'PCAP streams over USB-C to a tethered host (Wireshark), not to the phone. '
-              'Requires the BEE in PCAP/console USB mode.',
+              'PCAP writes a .pcap to the BEE\'s microSD (/pcaps), openable in Wireshark. '
+              'Motion arms the CSI tripwire — passive WiFi motion sensing off nearby beacons.',
               style: Theme.of(context).textTheme.bodySmall?.copyWith(color: _dim),
             ),
           ],
@@ -1747,6 +1756,48 @@ class _ControlCardState extends State<_ControlCard> {
       onPressed: onTap,
       icon: Icon(running ? Icons.stop : idleIcon, size: 18),
       label: Text(running ? runningLabel : idleLabel),
+    );
+  }
+}
+
+// CSI tripwire status line, shown under the controls while Motion is armed. Calm ("armed —
+// no motion") when quiet; flares red ("MOTION DETECTED") with the source AP + doppler intensity
+// for a few seconds after each CSI event. NOT const (reads the mutable global `bee`).
+class _MotionBanner extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) {
+    final active = bee.motionActive;
+    final last = bee.lastMotion;
+    final count = bee.motionCount;
+    final fg = active ? _red : _muted;
+    final detail = last == null ? '' : ' · ${last.macString} · dq=${last.dopplerCq}';
+    final tally = count == 0
+        ? ''
+        : ' · $count event${count == 1 ? '' : 's'} this session';
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: active ? _red.withValues(alpha: 0.16) : Colors.white10,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: active ? _red : Colors.white24),
+      ),
+      child: Row(
+        children: [
+          Icon(active ? Icons.directions_run : Icons.shield_moon, size: 18, color: fg),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              active ? 'MOTION DETECTED$detail' : 'Tripwire armed — no motion$tally',
+              style: TextStyle(
+                fontSize: 11.5,
+                color: fg,
+                fontWeight: active ? FontWeight.bold : FontWeight.normal,
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

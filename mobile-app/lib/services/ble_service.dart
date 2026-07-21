@@ -152,10 +152,18 @@ class BleService extends ChangeNotifier {
 
   /// Drop peers gone silent past [peerExpiry]. Runs on a timer because a BEE going
   /// away sends nothing — without this the count/scene would never refresh downward.
+  bool _motionWasActive = false;
   void _reapPeers() {
     final before = _peers.length;
     _peers.removeWhere((_, p) => p.ageSeconds >= peerExpiry.inSeconds);
-    if (_peers.length != before) notifyListeners();
+    var changed = _peers.length != before;
+    // The motion latch relaxes on a clock, not an event, so repaint when it expires (or fires).
+    final m = motionActive;
+    if (m != _motionWasActive) {
+      _motionWasActive = m;
+      changed = true;
+    }
+    if (changed) notifyListeners();
   }
 
   /// This BEE's own vpet (origin 0) — the mood ring on the VPET screen. Peer moods live in
@@ -347,6 +355,7 @@ class BleService extends ChangeNotifier {
         _obs['${o.kind.name}:${o.macString}'] = o;
       }
       if (o.kind == ObsKind.anomaly) _logAlert(o); // history survives MAC-dedup (local + peer)
+      if (o.kind == ObsKind.csiEvent) _recordMotion(o); // trip the CSI motion wire
     }
     for (final v in res.batch.vpets) {
       // Peer moods are attributed to their origin; origin-0 (rare here) refreshes the ring.
@@ -444,10 +453,10 @@ class BleService extends ChangeNotifier {
   Future<bool> setUsbMode({required bool ducky}) =>
       sendConfig(BeeConfigKey.usbMode, ducky ? 1 : 0);
 
-  // ---- PCAP capture control (streams over USB-C, not BLE) --------------------
-  // The BEE emits the capture on the USB-C console; the phone can't see the frames, only arm the
-  // tap. There's no pcap bit in the BLE Status characteristic, so `_pcapOn` tracks the app's
-  // last intent (persisted in NVS on the BEE) rather than a read-back — it resets on disconnect.
+  // ---- PCAP capture control (writes to the BEE's microSD, not BLE) ------------
+  // The BEE writes the capture to a .pcap on its microSD (/pcaps); the phone can't see the frames,
+  // only arm the tap. There's no pcap bit in the BLE Status characteristic, so `_pcapOn` tracks the
+  // app's last intent (persisted in NVS on the BEE) rather than a read-back — it resets on disconnect.
   bool _pcapOn = false;
   int _pcapChannel = 0; // 0 = follow the radio home channel
   bool get pcapOn => _pcapOn;
@@ -465,6 +474,36 @@ class BleService extends ChangeNotifier {
       _pcapChannel = ch;
       notifyListeners();
     }
+  }
+
+  // ---- CSI motion tripwire ---------------------------------------------------
+  // CSI events arrive as csiEvent observations on the ScanStream (TLV_CSI, mac + doppler_cq). We
+  // surface them as a tripwire: `motionActive` latches for [motionHold] after each event so the
+  // UI can flash, then relaxes. The BEE exposes no CSI bit in Status, so `_csiOn` tracks the app's
+  // arm intent (persisted in NVS on the BEE, like pcap) rather than a read-back; resets on disconnect.
+  bool _csiOn = false;
+  bool get csiOn => _csiOn;
+  DateTime? _lastMotionAt;
+  DateTime? get lastMotionAt => _lastMotionAt;
+  int motionCount = 0; // events seen this session
+  Observation? lastMotion; // source AP + doppler intensity of the most recent event
+  static const motionHold = Duration(seconds: 8);
+  bool get motionActive =>
+      _lastMotionAt != null && DateTime.now().difference(_lastMotionAt!) < motionHold;
+
+  Future<void> setCsiCapture(bool on) async {
+    if (await sendConfig(BeeConfigKey.csiEnabled, on ? 1 : 0)) {
+      _csiOn = on;
+      notifyListeners();
+    }
+  }
+
+  /// Fold a CSI observation into the tripwire state. Called from _onScanStream for both local
+  /// and peer origins — any BEE's motion event trips the wire.
+  void _recordMotion(Observation o) {
+    _lastMotionAt = DateTime.now();
+    motionCount++;
+    lastMotion = o;
   }
 
   // ---- expert setting: suppress the pre-fire confirmation dialog --------------
