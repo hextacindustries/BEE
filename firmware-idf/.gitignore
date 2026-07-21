@@ -1,0 +1,8 @@
+# Generated per-env sdkconfig — derived from sdkconfig.defaults, regenerated on build.
+# (Delete it to force new defaults to take effect; never hand-edit.)
+sdkconfig.*
+!sdkconfig.defaults
+
+# Managed components fetched from the ESP-IDF component registry (esp_tinyusb + deps).
+# Pinned by dependencies.lock (committed) and refetched on build — never vendored in.
+managed_components/

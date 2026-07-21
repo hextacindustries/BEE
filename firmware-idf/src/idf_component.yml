@@ -1,0 +1,11 @@
+## Managed-component manifest for the pure-IDF fork's main component.
+##
+## The whole reason this fork exists: ONE TinyUSB stack. The dual arduino+espidf build pulled
+## TinyUSB twice (arduino-esp32's copy AND esp_tinyusb) and they collided at link, so real USB
+## HID was impossible and badusb shipped dry-run only. Pure-IDF pulls esp_tinyusb ALONE, so the
+## same image can do esp_wifi injection + ESP-NOW + NimBLE *and* enumerate as a USB HID keyboard.
+##
+## esp_tinyusb is Espressif's thin wrapper over TinyUSB (descriptors, driver install, the USB
+## task). We drive the raw tud_hid_* device API on top of it (mod_idf/hid_usb.c).
+dependencies:
+  espressif/esp_tinyusb: "^1.4.0"

@@ -1,0 +1,40 @@
+# PROJECT BEE (pure-IDF fork) — sdkconfig deltas over the PlatformIO espidf defaults.
+# Regenerate by deleting firmware-idf/sdkconfig.* and rebuilding.
+# Symbol names are IDF 5.5.x (espressif32 platform ships framework-espidf 5.5.3).
+
+# arduino-esp32 required a 1000 Hz tick; pure-IDF defaults to 100. Keep 1000 so any
+# shared module's millis()-based timing behaves identically to the dual-stack build.
+CONFIG_FREERTOS_HZ=1000
+
+# Xiao ESP32-S3 (N8R8): 8 MB octal PSRAM. IDF 5.x master switch is the generic
+# CONFIG_SPIRAM; joined to the heap via USE_MALLOC so heap_caps(MALLOC_CAP_SPIRAM)
+# works. IGNORE_NOTFOUND keeps a dead-PSRAM unit booting.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_BOOT_INIT=y
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y
+
+# 8 MB flash, custom single-image partition table (partitions.csv).
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+
+# BLE via the IDF NimBLE host (ble_bridge/ble_scan), coexisting with WiFi promiscuous
+# sniffing on the one radio. NimBLE (not Bluedroid) to match the dual-stack footprint.
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
+
+# CSI capture (mod/csi): esp_wifi_set_csi() needs this or returns NOT_SUPPORTED.
+CONFIG_ESP_WIFI_CSI_ENABLED=y
+
+# Console + logs on the S3's USB-Serial-JTAG controller (native USB-C), leaving the
+# USB-OTG PHY free for the modal TinyUSB (BadUSB HID) added in task #6. The console and
+# TinyUSB share the DP/DM pads: TinyUSB is installed only at runtime (usb.mode==hid), at
+# which point it claims the PHY and the JTAG console goes quiet — USB is modal (§2.13).
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# esp_tinyusb: one HID interface (our boot keyboard). CFG_TUD_HID is derived from this;
+# leave it 0 and tud_hid_* compiles to nothing. CDC/MSC stay off — HID-only device.
+CONFIG_TINYUSB_HID_COUNT=1

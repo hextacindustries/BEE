@@ -1,0 +1,510 @@
+// mod_idf/ble_bridge_idf — the Queen link (ARCHITECTURE §2.11 / §7), pure-IDF NimBLE port of
+// mod/ble_bridge. Byte-for-byte identical GATT contract (services, characteristics, chunked
+// ScanStream, WRITE_ENC gating, weapon-gate refusal) as the dual-stack NimBLE-Arduino build —
+// only the host-API plumbing differs. See ../../firmware/src/mod/ble_bridge/ble_bridge.cpp for
+// the design commentary; this file mirrors it against ble_gatts_*/ble_gap_* + ble_host.
+#include <string.h>
+#include <stdio.h>
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "host/ble_hs.h"
+#include "host/ble_gap.h"
+#include "host/ble_gatt.h"
+#include "services/gap/ble_svc_gap.h"
+#include "os/os_mbuf.h"
+#include "mod_idf/ble_host.h"
+#include "core/module.h"
+#include "core/bus.h"
+#include "core/config.h"
+#include "core/netscan_target.h"
+#include "core/radio.h"
+#include "proto/tlv.h"
+#include "mod/ble_bridge/ble_uuids.h"
+
+static const char* TAG = "ble";
+
+#define BLE_MTU 247
+#define BLE_DEFAULT_MTU 23
+
+static inline uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
+
+// ---- connection / link state ------------------------------------------------
+static QueueHandle_t     s_sub;
+static TaskHandle_t      s_task;
+static volatile bool     s_connected;
+static volatile uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+static volatile uint16_t s_conn_mtu;         // negotiated ATT MTU (0 until exchanged)
+static volatile uint32_t s_conn_ms;          // now_ms() at connect — resync fallback timer
+static volatile bool     s_resync_started;
+static volatile bool     s_scan_subscribed;
+
+// GATT value handles (filled by ble_gatts_add_svcs).
+static uint16_t h_scanstream, h_status, h_netscan_stat, h_metrics, h_battery, h_vpet_stats;
+
+// ---- Replay cache (late-connect blindness fix; see dual-stack original) ------
+#define CACHE_CAP 512
+typedef struct { bool used; uint16_t origin; bee_observation_t obs; } cache_ent_t;
+static cache_ent_t*      s_cache;
+static volatile bool     s_resync;
+static uint32_t          s_resync_cur, s_resync_total;
+
+static uint32_t obs_hash(uint16_t origin, const bee_observation_t* o) {
+  uint32_t h = 2166136261u;
+  h ^= origin;  h *= 16777619u;
+  h ^= o->kind; h *= 16777619u;
+  for (int i = 0; i < 6; i++) { h ^= o->mac[i]; h *= 16777619u; }
+  if (o->kind == OBS_PORT) { h ^= o->port.port; h *= 16777619u; }
+  return h;
+}
+static bool obs_same(const cache_ent_t* e, uint16_t origin, const bee_observation_t* o) {
+  if (e->origin != origin || e->obs.kind != o->kind) return false;
+  if (memcmp(e->obs.mac, o->mac, 6) != 0) return false;
+  if (o->kind == OBS_PORT && e->obs.port.port != o->port.port) return false;
+  return true;
+}
+static void cache_put(uint16_t origin, const bee_observation_t* o) {
+  if (!s_cache) return;
+  uint32_t start = obs_hash(origin, o) & (CACHE_CAP - 1);
+  for (uint32_t i = 0; i < CACHE_CAP; i++) {
+    cache_ent_t* e = &s_cache[(start + i) & (CACHE_CAP - 1)];
+    if (!e->used)               { e->used = true; e->origin = origin; e->obs = *o; return; }
+    if (obs_same(e, origin, o)) { e->obs = *o; return; }
+  }
+}
+
+// ---- ScanStream chunk builder (§7.2) ----------------------------------------
+static uint8_t  s_payload[BLE_MTU];
+static uint16_t s_plen;
+static uint8_t  s_chunk_seq;
+static uint16_t s_cur_origin;
+
+static uint16_t crc16(const uint8_t* d, uint16_t n) {
+  uint16_t c = 0xFFFF;
+  for (uint16_t i = 0; i < n; i++) {
+    c ^= (uint16_t)d[i] << 8;
+    for (int b = 0; b < 8; b++) c = (c & 0x8000) ? (c << 1) ^ 0x1021 : (c << 1);
+  }
+  return c;
+}
+static uint16_t tlv_room(void) {
+  uint16_t mtu = s_conn_mtu ? s_conn_mtu : BLE_DEFAULT_MTU;
+  uint16_t room = (mtu - 3) - 6;
+  return room > sizeof(s_payload) ? sizeof(s_payload) : room;
+}
+
+// Notify one flat buffer on a value handle (no-op when disconnected). Consumes an mbuf.
+static void notify_raw(uint16_t val_handle, const void* data, uint16_t len) {
+  if (!s_connected) return;
+  struct os_mbuf* om = ble_hs_mbuf_from_flat(data, len);
+  if (!om) return;
+  ble_gatts_notify_custom(s_conn_handle, val_handle, om);
+}
+
+static void flush_chunk(void) {
+  if (!s_connected || s_plen == 0) { s_plen = 0; s_cur_origin = 0; return; }
+  uint8_t frame[BLE_MTU + 8];
+  uint16_t crc = crc16(s_payload, s_plen);
+  frame[0] = CHUNK_MORE;
+  frame[1] = s_chunk_seq++;
+  frame[2] = 0xFF; frame[3] = 0xFF;
+  frame[4] = crc & 0xFF; frame[5] = crc >> 8;
+  memcpy(frame + 6, s_payload, s_plen);
+  notify_raw(h_scanstream, frame, 6 + s_plen);
+  s_plen = 0;
+  s_cur_origin = 0;
+}
+
+static void emit_origin_marker(uint16_t origin) {
+  uint16_t room = tlv_room();
+  uint16_t w = tlv_encode_origin(origin, s_payload + s_plen, room - s_plen);
+  if (w == 0) { flush_chunk(); w = tlv_encode_origin(origin, s_payload + s_plen, room - s_plen); }
+  s_plen += w;
+  s_cur_origin = origin;
+}
+static void ensure_origin(uint16_t origin) {
+  if (origin != s_cur_origin) emit_origin_marker(origin);
+}
+static void add_obs(uint16_t origin, const bee_observation_t* o) {
+  ensure_origin(origin);
+  uint16_t room = tlv_room();
+  uint16_t w = tlv_encode_obs(o, s_payload + s_plen, room - s_plen);
+  if (w == 0) { flush_chunk(); ensure_origin(origin); w = tlv_encode_obs(o, s_payload + s_plen, room - s_plen); }
+  s_plen += w;
+}
+static void add_vpet(uint16_t origin, const vpet_evt_t* v) {
+  ensure_origin(origin);
+  uint16_t room = tlv_room();
+  uint16_t w = tlv_encode_vpet(v, s_payload + s_plen, room - s_plen);
+  if (w == 0) { flush_chunk(); ensure_origin(origin); w = tlv_encode_vpet(v, s_payload + s_plen, room - s_plen); }
+  s_plen += w;
+}
+
+// ---- Cached last-values for READ access on the notify characteristics --------
+static uint8_t  s_status_buf[3];      static uint16_t s_status_len;
+static uint8_t  s_netstat_buf[11+33]; static uint16_t s_netstat_len;
+static uint8_t  s_metrics_buf[12];    static uint16_t s_metrics_len;
+static uint8_t  s_battery_buf[1] = {100};
+static uint8_t  s_vpet_buf[6];        static uint16_t s_vpet_len;
+
+static void notify_vpet(const vpet_evt_t* v) {
+  uint8_t b[6] = { v->mood, v->forage, v->alertness, v->bond, v->resonance, v->stasis };
+  memcpy(s_vpet_buf, b, 6); s_vpet_len = 6;
+  notify_raw(h_vpet_stats, b, 6);
+}
+static void notify_netscan_status(const netscan_status_t* s) {
+  uint8_t b[11 + 33];
+  b[0] = s->state; b[1] = s->reason;
+  b[2] = s->hosts & 0xFF; b[3] = s->hosts >> 8;
+  b[4] = s->ports & 0xFF; b[5] = s->ports >> 8;
+  b[6] = s->ip[0]; b[7] = s->ip[1]; b[8] = s->ip[2]; b[9] = s->ip[3];
+  uint8_t slen = (uint8_t)strnlen(s->ssid, 32);
+  b[10] = slen; memcpy(b + 11, s->ssid, slen);
+  memcpy(s_netstat_buf, b, 11 + slen); s_netstat_len = 11 + slen;
+  notify_raw(h_netscan_stat, b, 11 + slen);
+}
+static void notify_telemetry(void) {
+  uint8_t m[12];
+  uint32_t up = now_ms() / 1000, heap = esp_get_free_heap_size(), drops = bus_dropped();
+  memcpy(m, &up, 4); memcpy(m + 4, &heap, 4); memcpy(m + 8, &drops, 4);
+  memcpy(s_metrics_buf, m, 12); s_metrics_len = 12;
+  notify_raw(h_metrics, m, 12);
+  s_battery_buf[0] = 100;
+  notify_raw(h_battery, s_battery_buf, 1);
+  radio_mode_t rm; uint8_t ch; radio_current(&rm, &ch);
+  // Byte 2 = weapon-arm flags (READ-ONLY): bit0 deauth gate, bit1 badusb gate. Phone cannot SET.
+  uint8_t arm = (config_get_bool(CFG_DEAUTH_TEST_MODE, false) ? 0x01 : 0)
+              | (config_get_bool(CFG_BADUSB_ARMED, false)     ? 0x02 : 0);
+  uint8_t st[3] = { (uint8_t)rm, ch, arm };
+  memcpy(s_status_buf, st, 3); s_status_len = 3;
+  notify_raw(h_status, st, 3);
+}
+
+// ---- GATT access helpers ----------------------------------------------------
+static int read_flat(struct ble_gatt_access_ctxt* ctxt, const void* buf, uint16_t len) {
+  int rc = os_mbuf_append(ctxt->om, buf, len);
+  return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+}
+static int write_flat(struct ble_gatt_access_ctxt* ctxt, uint8_t* dst, uint16_t max, uint16_t* out) {
+  uint16_t plen = OS_MBUF_PKTLEN(ctxt->om);
+  if (plen > max) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+  int rc = ble_hs_mbuf_to_flat(ctxt->om, dst, max, out);
+  return rc == 0 ? 0 : BLE_ATT_ERR_UNLIKELY;
+}
+
+// Config keys that are ethics/weapon gates: NEVER settable over BLE (open-air arming vector).
+static bool cfg_key_is_gated(uint16_t key) {
+  return key == CFG_DEAUTH_TEST_MODE || key == CFG_USB_MODE || key == CFG_BADUSB_ARMED;
+}
+
+// ---- access callbacks (one per characteristic; dispatched via .arg id) -------
+enum {
+  A_COMMAND = 1, A_CONFIG, A_NETSCAN_TGT, A_STATUS, A_NETSCAN_STAT,
+  A_SCANCTRL, A_METRICS, A_BATTERY, A_VPET_STATS, A_VPET_INT,
+};
+
+static int gatt_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt* ctxt, void* arg) {
+  (void)conn; (void)attr;
+  int which = (int)(intptr_t)arg;
+  uint8_t v[96]; uint16_t vlen = 0;
+
+  switch (which) {
+    // ---- reads (serve cached last-notified value) ----
+    case A_STATUS:       return read_flat(ctxt, s_status_buf,  s_status_len);
+    case A_NETSCAN_STAT: return read_flat(ctxt, s_netstat_buf, s_netstat_len);
+    case A_METRICS:      return read_flat(ctxt, s_metrics_buf, s_metrics_len);
+    case A_BATTERY:      return read_flat(ctxt, s_battery_buf, 1);
+    case A_VPET_STATS:   return read_flat(ctxt, s_vpet_buf,    s_vpet_len);
+    case A_CONFIG:
+      if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) return read_flat(ctxt, "", 0);  // no read payload
+      break;
+
+    // ---- writes ----
+    default: break;
+  }
+
+  if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return BLE_ATT_ERR_UNLIKELY;
+  int rc = write_flat(ctxt, v, sizeof(v), &vlen);
+  if (rc != 0) return rc;
+
+  switch (which) {
+    case A_COMMAND: {
+      if (vlen < 2) return 0;
+      uint16_t op = v[0] | ((uint16_t)v[1] << 8);
+      evt_t e = {}; e.topic = TOPIC_COMMAND;
+      if (op == CMD_DEAUTH_FIRE) {
+        if (vlen < 16) return 0;                 // full deauth_cmd_t target (16 B), byte-exact
+        e.u.deauth.op = op;
+        memcpy(e.u.deauth.bssid,  v + 2, 6);
+        memcpy(e.u.deauth.client, v + 8, 6);
+        e.u.deauth.channel = v[14];
+        e.u.deauth.count   = v[15];
+      } else {
+        e.u.command.op = op;
+        if (vlen >= 6)  memcpy(&e.u.command.a, v + 2, 4);
+        if (vlen >= 10) memcpy(&e.u.command.b, v + 6, 4);
+      }
+      bus_publish(TOPIC_COMMAND, &e);
+      return 0;
+    }
+    case A_CONFIG: {
+      if (vlen < 6) return 0;
+      uint16_t key = v[0] | ((uint16_t)v[1] << 8);
+      if (cfg_key_is_gated(key)) {
+        ESP_LOGW(TAG, "REFUSED config key %u over BLE (ethics gate; set locally only)", key);
+        return 0;
+      }
+      int32_t val; memcpy(&val, v + 2, 4);
+      config_set_u32((config_key_t)key, (uint32_t)val);
+      return 0;
+    }
+    case A_NETSCAN_TGT: {
+      if (vlen == 0) { netscan_target_clear(); return 0; }
+      size_t i = 0;
+      uint8_t slen = v[i++];
+      if (slen == 0 || slen > 32 || i + slen > vlen) { netscan_target_clear(); return 0; }
+      char ssid[33] = {}; memcpy(ssid, v + i, slen); i += slen;
+      char pass[64] = {};
+      if (i < vlen) {
+        uint8_t plen = v[i++];
+        if (plen > 63 || i + plen > vlen) { ESP_LOGW(TAG, "bad netscan target frame"); return 0; }
+        memcpy(pass, v + i, plen);
+      }
+      netscan_target_set(ssid, pass);
+      ESP_LOGI(TAG, "netscan target set: '%s' (%s)", ssid, pass[0] ? "wpa2" : "open");
+      return 0;
+    }
+    case A_VPET_INT: {
+      evt_t e = {}; e.topic = TOPIC_COMMAND; e.u.command.op = CMD_VPET_INTERACT;
+      bus_publish(TOPIC_COMMAND, &e);
+      return 0;
+    }
+    case A_SCANCTRL: return 0;   // ack-windowed backpressure is a refinement; accept + ignore
+  }
+  return 0;
+}
+
+// ---- UUID storage (128-bit values filled at init; 16-bit battery compile-time) ----
+static ble_uuid128_t u_svc_control, u_chr_command, u_chr_config, u_chr_status,
+                     u_chr_netscan_tgt, u_chr_netscan_stat, u_svc_scandata, u_chr_scanstream,
+                     u_chr_scanctrl, u_svc_telemetry, u_chr_metrics, u_svc_vpet,
+                     u_chr_vpet_stats, u_chr_vpet_int;
+static const ble_uuid16_t u_chr_battery = BLE_UUID16_INIT(0x2A19);
+
+// WRITE = WRITE | WRITE_ENC on every control write: NimBLE refuses the write (and triggers
+// pairing) until the link is encrypted, so commands/config/creds never cross plaintext.
+#define F_WENC (BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC)
+
+// Per-service characteristic tables. In C, a compound literal at file scope has static storage;
+// in C++ it has automatic storage even inside a static initializer (GCC 14 -Werror=dangling-
+// pointer catches this), so each service's characteristics MUST be a named static array.
+static const struct ble_gatt_chr_def s_chrs_control[] = {
+  { .uuid = &u_chr_command.u,      .access_cb = gatt_access, .arg = (void*)A_COMMAND,
+    .flags = F_WENC },
+  { .uuid = &u_chr_config.u,       .access_cb = gatt_access, .arg = (void*)A_CONFIG,
+    .flags = BLE_GATT_CHR_F_READ | F_WENC },
+  { .uuid = &u_chr_netscan_tgt.u,  .access_cb = gatt_access, .arg = (void*)A_NETSCAN_TGT,
+    .flags = F_WENC },
+  { .uuid = &u_chr_status.u,       .access_cb = gatt_access, .arg = (void*)A_STATUS,
+    .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .val_handle = &h_status },
+  { .uuid = &u_chr_netscan_stat.u, .access_cb = gatt_access, .arg = (void*)A_NETSCAN_STAT,
+    .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .val_handle = &h_netscan_stat },
+  { 0 },
+};
+static const struct ble_gatt_chr_def s_chrs_scandata[] = {
+  { .uuid = &u_chr_scanstream.u,   .access_cb = gatt_access, .arg = (void*)A_SCANCTRL,
+    .flags = BLE_GATT_CHR_F_NOTIFY, .val_handle = &h_scanstream },
+  { .uuid = &u_chr_scanctrl.u,     .access_cb = gatt_access, .arg = (void*)A_SCANCTRL,
+    .flags = F_WENC },
+  { 0 },
+};
+static const struct ble_gatt_chr_def s_chrs_telemetry[] = {
+  { .uuid = &u_chr_battery.u,      .access_cb = gatt_access, .arg = (void*)A_BATTERY,
+    .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .val_handle = &h_battery },
+  { .uuid = &u_chr_metrics.u,      .access_cb = gatt_access, .arg = (void*)A_METRICS,
+    .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .val_handle = &h_metrics },
+  { 0 },
+};
+static const struct ble_gatt_chr_def s_chrs_vpet[] = {
+  { .uuid = &u_chr_vpet_stats.u,   .access_cb = gatt_access, .arg = (void*)A_VPET_STATS,
+    .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .val_handle = &h_vpet_stats },
+  { .uuid = &u_chr_vpet_int.u,     .access_cb = gatt_access, .arg = (void*)A_VPET_INT,
+    .flags = F_WENC },
+  { 0 },
+};
+
+static const struct ble_gatt_svc_def s_gatt_svcs[] = {
+  { .type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = &u_svc_control.u,
+    .characteristics = s_chrs_control },
+  { .type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = &u_svc_scandata.u,
+    .characteristics = s_chrs_scandata },
+  { .type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = &u_svc_telemetry.u,
+    .characteristics = s_chrs_telemetry },
+  { .type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = &u_svc_vpet.u,
+    .characteristics = s_chrs_vpet },
+  { 0 },
+};
+
+static void fill_uuids(void) {
+  u_svc_control      = bee_uuid128(0xBEE00001);
+  u_chr_command      = bee_uuid128(0xBEE00101);
+  u_chr_config       = bee_uuid128(0xBEE00102);
+  u_chr_status       = bee_uuid128(0xBEE00103);
+  u_chr_netscan_tgt  = bee_uuid128(0xBEE00104);
+  u_chr_netscan_stat = bee_uuid128(0xBEE00105);
+  u_svc_scandata     = bee_uuid128(0xBEE00002);
+  u_chr_scanstream   = bee_uuid128(0xBEE00201);
+  u_chr_scanctrl     = bee_uuid128(0xBEE00202);
+  u_svc_telemetry    = bee_uuid128(0xBEE00003);
+  u_chr_metrics      = bee_uuid128(0xBEE00302);
+  u_svc_vpet         = bee_uuid128(0xBEE00004);
+  u_chr_vpet_stats   = bee_uuid128(0xBEE00401);
+  u_chr_vpet_int     = bee_uuid128(0xBEE00402);
+}
+
+// ---- advertising ------------------------------------------------------------
+static int gap_event(struct ble_gap_event* event, void* arg);
+
+static void start_advertising(void) {
+  struct ble_hs_adv_fields fields = {};
+  fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+  const char* name = ble_svc_gap_device_name();
+  fields.name = (uint8_t*)name;
+  fields.name_len = strlen(name);
+  fields.name_is_complete = 1;
+  // Advertise the two primary service UUIDs the phone scans for (Control + ScanData).
+  static ble_uuid128_t adv_uuids[2];
+  adv_uuids[0] = u_svc_control;
+  adv_uuids[1] = u_svc_scandata;
+  fields.uuids128 = adv_uuids;
+  fields.num_uuids128 = 2;
+  fields.uuids128_is_complete = 1;
+  int rc = ble_gap_adv_set_fields(&fields);
+  if (rc != 0) { ESP_LOGW(TAG, "adv_set_fields rc=%d (name/uuids too big?)", rc); }
+
+  struct ble_gap_adv_params adv = {};
+  adv.conn_mode = BLE_GAP_CONN_MODE_UND;
+  adv.disc_mode = BLE_GAP_DISC_MODE_GEN;
+  rc = ble_gap_adv_start(ble_host_own_addr_type(), NULL, BLE_HS_FOREVER, &adv, gap_event, NULL);
+  if (rc != 0) ESP_LOGE(TAG, "adv_start rc=%d", rc);
+  else ESP_LOGI(TAG, "advertising as %s", name);
+}
+
+static int gap_event(struct ble_gap_event* event, void* arg) {
+  (void)arg;
+  switch (event->type) {
+    case BLE_GAP_EVENT_CONNECT:
+      if (event->connect.status == 0) {
+        s_conn_handle = event->connect.conn_handle;
+        s_connected = true;
+        s_chunk_seq = 0; s_plen = 0; s_cur_origin = 0;
+        s_conn_mtu = 0; s_conn_ms = now_ms();
+        s_resync_started = false; s_resync = false; s_scan_subscribed = false;
+      } else {
+        start_advertising();                 // failed connection → keep advertising
+      }
+      return 0;
+
+    case BLE_GAP_EVENT_DISCONNECT:
+      s_connected = false; s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+      s_conn_mtu = 0; s_resync = false; s_scan_subscribed = false;
+      start_advertising();
+      return 0;
+
+    case BLE_GAP_EVENT_MTU:
+      if (event->mtu.conn_handle == s_conn_handle) {
+        s_conn_mtu = event->mtu.value;
+        s_resync_started = false; s_resync = false;   // re-arm replay at the real MTU
+        ESP_LOGI(TAG, "peer MTU negotiated: %u (tlv room now %u)",
+                 event->mtu.value, (event->mtu.value - 3) - 6);
+      }
+      return 0;
+
+    case BLE_GAP_EVENT_SUBSCRIBE:
+      if (event->subscribe.attr_handle == h_scanstream) {
+        s_scan_subscribed = event->subscribe.cur_notify;   // phone enabled ScanStream notifications
+        if (s_scan_subscribed) s_conn_ms = now_ms();       // count the fallback from "listening"
+      }
+      return 0;
+
+    default:
+      return 0;
+  }
+}
+
+// ---- worker task (identical pacing to the dual-stack build) ------------------
+static void ble_task(void*) {
+  evt_t e;
+  uint32_t last_flush = 0, last_tel = 0;
+  for (;;) {
+    if (xQueueReceive(s_sub, &e, pdMS_TO_TICKS(100)) == pdTRUE) {
+      if (e.topic & TOPIC_OBSERVATION) { cache_put(e.origin_id, &e.u.obs); add_obs(e.origin_id, &e.u.obs); }
+      else if (e.topic & TOPIC_VPET)   { if (e.origin_id == 0) notify_vpet(&e.u.vpet); else add_vpet(e.origin_id, &e.u.vpet); }
+      else if (e.topic & TOPIC_STATUS) notify_netscan_status(&e.u.ns_status);
+    }
+    uint32_t now = now_ms();
+
+    if (s_connected && s_scan_subscribed && !s_resync_started &&
+        (s_conn_mtu != 0 || (now - s_conn_ms) > 3000)) {
+      s_resync_started = true; s_resync = true; s_resync_cur = 0;
+    }
+    if (s_resync && s_connected && s_cache) {
+      uint32_t emitted = 0;
+      while (s_resync_cur < CACHE_CAP && emitted < 48) {
+        cache_ent_t* c = &s_cache[s_resync_cur++];
+        if (c->used) { add_obs(c->origin, &c->obs); emitted++; s_resync_total++; }
+      }
+      flush_chunk();
+      if (s_resync_cur >= CACHE_CAP) {
+        s_resync = false;
+        ESP_LOGI(TAG, "resync replay complete: %u obs (mtu=%u)", s_resync_total, s_conn_mtu);
+        s_resync_total = 0;
+      }
+    }
+    if (now - last_flush > 200) { flush_chunk(); last_flush = now; }
+    if (now - last_tel  > 2000) { notify_telemetry(); last_tel = now; }
+  }
+}
+
+// ---- module vtable ----------------------------------------------------------
+static void on_ready(void) { start_advertising(); }
+
+static bool ble_init(void) {
+  s_sub = bus_subscribe(TOPIC_OBSERVATION | TOPIC_VPET | TOPIC_STATUS, 64);
+  if (!s_sub) { ESP_LOGE(TAG, "bus_subscribe failed"); return false; }
+
+  s_cache = (cache_ent_t*)heap_caps_calloc(CACHE_CAP, sizeof(cache_ent_t), MALLOC_CAP_SPIRAM);
+  if (!s_cache) ESP_LOGW(TAG, "replay cache alloc failed — late-connect replay disabled");
+
+  if (!ble_host_ensure_init()) { ESP_LOGE(TAG, "nimble host init failed"); return false; }
+
+  fill_uuids();
+  int rc = ble_gatts_count_cfg(s_gatt_svcs);
+  if (rc != 0) { ESP_LOGE(TAG, "gatts_count_cfg rc=%d", rc); return false; }
+  rc = ble_gatts_add_svcs(s_gatt_svcs);
+  if (rc != 0) { ESP_LOGE(TAG, "gatts_add_svcs rc=%d", rc); return false; }
+
+  ble_host_register_ready(on_ready);         // start advertising once the controller syncs
+  return true;
+}
+
+static void ble_start(void) {
+  xTaskCreatePinnedToCore(ble_task, "ble_bridge", 8192, NULL, 5, &s_task, 1);
+  ble_host_start();                          // idempotent host-task launch (shared with ble_scan)
+  ESP_LOGI(TAG, "ble_bridge started");
+}
+
+static void ble_stop(void) {
+  if (s_task) { vTaskDelete(s_task); s_task = nullptr; }
+  if (ble_host_synced()) ble_gap_adv_stop();
+}
+
+extern const bee_module_t mod_ble_bridge;
+const bee_module_t mod_ble_bridge = {
+  "ble_bridge",
+  CAP_RADIO_BLE,
+  ble_init, ble_start, ble_stop, nullptr, nullptr,
+};
