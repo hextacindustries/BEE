@@ -627,8 +627,8 @@ routed private-messaging system — that's v1.1.
   curve25519) at pairing/first-use only, so no hot-path cost; SHA/AES are hardware-accelerated.
   Implemented in [`proto/crypto`](../firmware/src/proto/crypto.h) (`crypto_dm_*`) +
   [`core/identity`](../firmware/src/core/identity.h); the directed frame is
-  [`proto/msg.h`](../firmware/src/proto/msg.h) (`MT_MSG` 0x04). Best-effort: no forward
-  secrecy, no ACKs (both deferred to v1.1).
+  [`proto/msg.h`](../firmware/src/proto/msg.h) (`MT_MSG` 0x04). Reliable delivery (ACK + retry +
+  SD store-and-forward) landed in M6 (§5.4); forward secrecy is still deferred to v1.1.
 - **Why not ChaCha20-Poly1305:** correct choice *without* AES hardware; here the S3's AES
   engine makes AES-GCM faster and lower-power. ChaCha20-Poly1305 is the documented
   fallback for board variants lacking the accelerator.
@@ -639,10 +639,10 @@ routed private-messaging system — that's v1.1.
 - **MVP:** swarm-key AES-128-GCM sealed gossip + QR identity provisioning + replay
   resistance via `(origin,seq)` + nonce discipline; **plus directed 1:1 messaging** (MVP #8)
   — pairwise X25519 → AES-256-GCM, the `MT_MSG` (`0x04`) frame double-sealed inside the swarm
-  envelope (swarm relays blind, only the recipient decrypts). Phased M0–M5; see §5.4.
-- **v1.1:** key rotation, forward secrecy, and message ACKs/delivery receipts for directed
-  messaging. Deferred because they are the crypto time-sinks and aren't needed for the launch
-  demo; the MVP directed path is deliberately best-effort (static ECDH, fire-and-forget).
+  envelope (swarm relays blind, only the recipient decrypts). Phased M0–M6; see §5.4.
+- **v1.1:** key rotation and forward secrecy for directed messaging. Deferred because they are the
+  crypto time-sinks and aren't needed for the launch demo. (Delivery ACKs/receipts + retry + SD
+  store-and-forward already landed in **M6** — the directed path is reliable, not fire-and-forget.)
 
 ### 5.4 Directed messaging build phases (MVP #8) — all implemented
 - **M0** ✅ — crypto core (`crypto_dm_keygen/derive/seal/open`) + `core/identity` (per-BEE
@@ -662,7 +662,16 @@ routed private-messaging system — that's v1.1.
   pairing surface (show-my-QR / scan-peer → AddFriend).
 - **M5** ✅ — app chat UI: per-friend conversation view (bubbles, composer → SendMsg, live inbox
   from MsgStream). Threads are session-scoped (no on-phone history store yet).
-- **Remaining:** on-hardware validation of the full path (2 BEEs + 2 phones) — never run end to end.
+- **M6** ✅ — reliable delivery (ACK + retry + SD store-and-forward). The `MT_MSG` frame gained a
+  `kind` byte (DATA/ACK, folded into the seal AAD so an ACK is unforgeable); the inner-seal AAD is
+  now the 7-byte `{dest,src,msg_id,kind}`. SendMsg carries an app-assigned `msg_id`; `ble_bridge`
+  holds a pending table and rebroadcasts each DATA on a backoff until the recipient ACKs, then
+  notifies the new **MsgStatus** char (`BEE00505` `{msg_id,state}`) → the app shows *sending →
+  delivered/failed*. The receiver dedups on `(src,msg_id)`, and when the phone is away durably
+  queues to `/sdcard/msgq` (idempotent per-`(src,msg_id)` file), ACKing on acceptance and
+  delivering on reconnect. Inbound draining runs whether or not a phone is attached (so ACKs flow
+  and SD queuing happens with the phone away).
+- **Remaining:** on-hardware validation of the full path (2 BEEs + 2 phones).
 
 ---
 
@@ -757,9 +766,13 @@ GATT peripheral. MTU negotiated up front (target 247–517) to shrink chunk coun
 key and does all sealing/opening; the phone is a terminal that never touches ciphertext.
 - `Identity` (read) — `{node_id(u16), pubkey[32]}`, rendered as a QR for pairing.
 - `AddFriend` (write, `WRITE_ENC`) — `{node_id(u16), pubkey[32]}` scanned from a peer's QR.
-- `SendMsg` (write, `WRITE_ENC`) — `{dest_id(u16), text(utf8 ≤160)}`; the BEE seals + sends
-  over the mesh, plaintext never persists.
+- `RemoveFriend` (write, `WRITE_ENC`) — `{node_id(u16)}` unpair: the BEE drops the peer's key from
+  its NVS friend table (bounded at 32), reclaiming the slot so pairing can't silently fill it.
+- `SendMsg` (write, `WRITE_ENC`) — `{dest_id(u16), msg_id(u16), text(utf8 ≤160)}`; the app assigns
+  msg_id, the BEE seals + sends over the mesh and retries until ACKed, plaintext never persists.
 - `MsgStream` (notify) — `{src_id(u16), msg_id(u16), len(u8), text}`, already decrypted.
+- `MsgStatus` (notify) — `{msg_id(u16), state(u8)}` delivery receipt (M6): `0x00` delivered,
+  `0x01` failed.
 
 ### 7.2 Chunking large scan datasets
 BLE notifications are small (≈ MTU−3 bytes). Big tables use an app-layer frame:
@@ -832,7 +845,7 @@ flashing covers the 50 units, so it's a safe cut.
 
 ## 9. Explicitly deferred to v1.1 (and why)
 - SYN-stealth / OS-fingerprint scanning — raw-socket complexity; connect-scan ships.
-- Directed-messaging hardening: key rotation, forward secrecy, ACKs/delivery receipts — the crypto time-sinks. (Directed 1:1 messaging itself is **MVP #8**, §5.4; only these refinements defer.)
+- Directed-messaging hardening: key rotation, forward secrecy — the crypto time-sinks. (Directed 1:1 messaging is **MVP #8**, §5.4; ACKs/delivery receipts + retry + SD store-and-forward landed in **M6**; only key-rotation/forward-secrecy defer.)
 - L2CAP CoC bulk BLE channel — notification-chunking suffices for MVP volumes.
 - OTA-over-BLE — flash budget on 8 MB; USB-C flashing covers launch.
 - Concurrent multi-consumer WiFi (CSI + enum together) — needs the full scheduler.

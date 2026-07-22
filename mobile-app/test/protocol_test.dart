@@ -465,15 +465,29 @@ void main() {
       expect(BeeIdentity.parse(b)!.toWire(), b);
     });
 
-    test('SendMsg build: {dest_id:u16 LE, utf8 text}', () {
-      final b = buildSendMsg(destId: 0xBEEF, text: 'hi');
-      expect(b, [0xEF, 0xBE, 0x68, 0x69]); // dest LE + "hi"
+    test('RemoveFriend build: {node_id:u16 LE}', () {
+      expect(buildRemoveFriend(nodeId: 0x24A5), [0xA5, 0x24]);
+    });
+
+    test('SendMsg build: {dest_id:u16 LE, msg_id:u16 LE, utf8 text}', () {
+      final b = buildSendMsg(destId: 0xBEEF, msgId: 0x0102, text: 'hi');
+      expect(b, [0xEF, 0xBE, 0x02, 0x01, 0x68, 0x69]); // dest LE + msg_id LE + "hi"
     });
 
     test('SendMsg rejects empty and over-cap text (empty frame → nothing sent)', () {
-      expect(buildSendMsg(destId: 1, text: ''), isEmpty);
-      expect(buildSendMsg(destId: 1, text: 'a' * (msgTextMax + 1)), isEmpty);
-      expect(buildSendMsg(destId: 1, text: 'a' * msgTextMax).length, 2 + msgTextMax);
+      expect(buildSendMsg(destId: 1, msgId: 1, text: ''), isEmpty);
+      expect(buildSendMsg(destId: 1, msgId: 1, text: 'a' * (msgTextMax + 1)), isEmpty);
+      expect(buildSendMsg(destId: 1, msgId: 1, text: 'a' * msgTextMax).length, 4 + msgTextMax);
+    });
+
+    test('MsgStatus receipt: {msg_id:u16 LE, state:u8}', () {
+      final d = MsgStatus.parse(Uint8List.fromList([0x02, 0x01, MsgState.delivered]))!;
+      expect(d.msgId, 0x0102);
+      expect(d.state, MsgState.delivered);
+      final f = MsgStatus.parse(Uint8List.fromList([0xFF, 0x00, MsgState.failed]))!;
+      expect(f.msgId, 0x00FF);
+      expect(f.state, MsgState.failed);
+      expect(MsgStatus.parse(Uint8List.fromList([0x01, 0x02])), isNull); // runt
     });
 
     test('MsgStream inbound: {src_id:u16, msg_id:u16, len:u8, text}', () {

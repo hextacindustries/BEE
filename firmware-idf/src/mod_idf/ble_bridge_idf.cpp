@@ -5,6 +5,8 @@
 // the design commentary; this file mirrors it against ble_gatts_*/ble_gap_* + ble_host.
 #include <string.h>
 #include <stdio.h>
+#include <dirent.h>
+#include <sys/stat.h>
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_system.h"
@@ -25,6 +27,7 @@
 #include "core/radio.h"
 #include "core/identity.h"
 #include "core/msg_box.h"
+#include "core/storage.h"
 #include "proto/tlv.h"
 #include "proto/crypto.h"
 #include "proto/msg.h"
@@ -49,10 +52,35 @@ static volatile bool     s_scan_subscribed;
 
 // GATT value handles (filled by ble_gatts_add_svcs).
 static uint16_t h_scanstream, h_status, h_netscan_stat, h_metrics, h_battery, h_vpet_stats,
-                h_msgstream;
+                h_msgstream, h_msgstatus;
 
-// Directed-message send counter (per-BEE msg_id; display/dedup hint on the phone, proto/msg.h).
-static uint16_t s_msg_seq;
+// ---- M6: reliable directed messaging (delivery ACK + retry + SD store-and-forward) ----------
+// Sender: each sent DATA frame is held in a pending table and rebroadcast on a backoff until the
+// recipient ACKs (or we give up → MsgStatus failed). Receiver: a DATA is delivered to the phone
+// (or durably queued to SD when the phone is away) then ACKed; a (src,msg_id) delivered-set dedups
+// retries so a re-sent DATA re-ACKs but is never delivered twice.
+#define PENDING_MAX     8
+#define RETRY_MAX       5
+#define RETRY_BASE_MS   4000
+typedef struct {
+  bool     used;
+  uint16_t dest, msg_id;
+  uint8_t  frame[MSG_FRAME_MAX];
+  uint16_t flen;
+  uint8_t  tries;
+  uint32_t next_ms;
+} pending_t;
+static pending_t s_pending[PENDING_MAX];
+
+#define DELIVERED_CAP   32
+typedef struct { bool used; uint16_t src, msg_id; } delivered_t;
+static delivered_t s_delivered[DELIVERED_CAP];
+static uint8_t     s_delivered_head;
+
+#define MSG_STATE_DELIVERED 0x00
+#define MSG_STATE_FAILED    0x01
+
+static volatile bool s_sdq_drain;   // set on phone connect → flush the SD queue to MsgStream
 
 // ---- Replay cache (late-connect blindness fix; see dual-stack original) ------
 #define CACHE_CAP 512
@@ -195,24 +223,170 @@ static void notify_telemetry(void) {
   notify_raw(h_status, st, 3);
 }
 
-// ---- Directed messaging (MVP #8) --------------------------------------------
-// AAD for the inner DM seal = the 6-byte cleartext addressing header {dest,src,msg_id}. Both ends
-// reconstruct it identically (these fields ride in the clear in the MT_MSG frame), binding the
-// ciphertext to its addressing. Kept in one helper so seal (send) and open (recv) can't drift.
-static void dm_aad(uint8_t out[6], uint16_t dest, uint16_t src, uint16_t msg_id) {
+// ---- Directed messaging (MVP #8 + M6 reliable delivery) ----------------------
+// AAD for the inner DM seal = the 7-byte cleartext addressing header {dest,src,msg_id,kind}. Both
+// ends reconstruct it identically (these fields ride in the clear in the MT_MSG frame), binding the
+// ciphertext to its addressing AND its kind — so a DATA frame can't be replayed/mutated into an ACK
+// or vice-versa. Kept in one helper so seal (send) and open (recv) can't drift.
+static void dm_aad(uint8_t out[7], uint16_t dest, uint16_t src, uint16_t msg_id, uint8_t kind) {
   out[0] = dest & 0xFF;   out[1] = dest >> 8;
   out[2] = src & 0xFF;    out[3] = src >> 8;
   out[4] = msg_id & 0xFF; out[5] = msg_id >> 8;
+  out[6] = kind;
+}
+
+// Seal one DM frame (DATA or ACK) to `dest` under the pairwise key and pack it. `text`/`tlen` are
+// the plaintext (tlen 0 for an ACK). Returns packed length in `out`, or 0 on not-a-friend / seal
+// failure. Retries re-emit the byte-identical sealed frame (same nonce) — permitted under GCM
+// since the plaintext is identical; a *new* message always draws a fresh nonce here.
+static uint16_t dm_seal_frame(uint16_t dest, uint16_t src, uint16_t msg_id, uint8_t kind,
+                              const uint8_t* text, uint8_t tlen, uint8_t* out, uint16_t cap) {
+  uint8_t key[CRYPTO_DM_KEY_LEN];
+  if (!identity_dm_key(dest, key)) return 0;
+  uint8_t nonce[MSG_NONCE_LEN]; crypto_random(nonce, MSG_NONCE_LEN);
+  uint8_t ct[MSG_TEXT_MAX]; if (tlen) memcpy(ct, text, tlen);
+  uint8_t aad[7]; dm_aad(aad, dest, src, msg_id, kind);
+  uint8_t tag[MSG_TAG_LEN];
+  if (!crypto_dm_seal(key, aad, sizeof(aad), ct, tlen, nonce, tag)) return 0;
+  return msg_frame_pack(dest, src, msg_id, kind, nonce, ct, tlen, tag, out, cap);
+}
+
+// Send an ACK for `msg_id` back to `peer` (the original sender). src = this BEE (identity_node_id).
+static void dm_send_ack(uint16_t peer, uint16_t my_id, uint16_t msg_id) {
+  uint8_t frame[MSG_FRAME_MAX];
+  uint16_t flen = dm_seal_frame(peer, my_id, msg_id, MSG_KIND_ACK, nullptr, 0, frame, sizeof(frame));
+  if (flen) msg_box_tx_push(frame, flen);
+}
+
+static void notify_msg_status(uint16_t msg_id, uint8_t state) {
+  uint8_t b[3] = { (uint8_t)(msg_id & 0xFF), (uint8_t)(msg_id >> 8), state };
+  notify_raw(h_msgstatus, b, 3);   // MsgStatus (0xBEE00505): {msg_id:u16, state:u8}
+}
+
+static void notify_msgstream(uint16_t src, uint16_t msg_id, const uint8_t* pt, uint8_t len) {
+  // MsgStream body: src_id(u16) msg_id(u16) text_len(u8) text[] — mirrors InboundMsg.parse (msg.dart).
+  uint8_t out[5 + MSG_TEXT_MAX];
+  out[0] = src & 0xFF;    out[1] = src >> 8;
+  out[2] = msg_id & 0xFF; out[3] = msg_id >> 8;
+  out[4] = len;
+  if (len) memcpy(out + 5, pt, len);
+  notify_raw(h_msgstream, out, 5 + len);
+}
+
+// ---- sender pending table (retry until ACK) ---------------------------------
+static void pending_add(uint16_t dest, uint16_t msg_id, const uint8_t* frame, uint16_t flen) {
+  pending_t* slot = nullptr;
+  for (int i = 0; i < PENDING_MAX; i++) if (!s_pending[i].used) { slot = &s_pending[i]; break; }
+  if (!slot) {                                    // table full → drop the oldest, mark it failed
+    slot = &s_pending[0];
+    notify_msg_status(slot->msg_id, MSG_STATE_FAILED);
+  }
+  slot->used = true; slot->dest = dest; slot->msg_id = msg_id;
+  memcpy(slot->frame, frame, flen); slot->flen = flen;
+  slot->tries = 1; slot->next_ms = now_ms() + RETRY_BASE_MS;
+}
+static void pending_ack(uint16_t peer, uint16_t msg_id) {
+  for (int i = 0; i < PENDING_MAX; i++) {
+    pending_t* p = &s_pending[i];
+    if (p->used && p->dest == peer && p->msg_id == msg_id) {
+      p->used = false;
+      notify_msg_status(msg_id, MSG_STATE_DELIVERED);
+      return;
+    }
+  }
+}
+static void pending_tick(uint32_t now) {
+  for (int i = 0; i < PENDING_MAX; i++) {
+    pending_t* p = &s_pending[i];
+    if (!p->used) continue;
+    if ((int32_t)(now - p->next_ms) < 0) continue;
+    if (p->tries >= RETRY_MAX) {                  // give up → the app shows "failed"
+      p->used = false;
+      notify_msg_status(p->msg_id, MSG_STATE_FAILED);
+      ESP_LOGW(TAG, "msg id=%u -> %04X: no ack after %u tries — failed", p->msg_id, p->dest, p->tries);
+      continue;
+    }
+    msg_box_tx_push(p->frame, p->flen);           // re-broadcast the identical sealed frame
+    p->tries++; p->next_ms = now + RETRY_BASE_MS * p->tries;
+  }
+}
+
+// ---- receiver delivered-set (dedup retries) ---------------------------------
+static bool delivered_seen(uint16_t src, uint16_t msg_id) {
+  for (int i = 0; i < DELIVERED_CAP; i++)
+    if (s_delivered[i].used && s_delivered[i].src == src && s_delivered[i].msg_id == msg_id) return true;
+  return false;
+}
+static void delivered_mark(uint16_t src, uint16_t msg_id) {
+  s_delivered[s_delivered_head].used = true;
+  s_delivered[s_delivered_head].src = src;
+  s_delivered[s_delivered_head].msg_id = msg_id;
+  s_delivered_head = (uint8_t)((s_delivered_head + 1) % DELIVERED_CAP);
+}
+
+// ---- SD store-and-forward (durable buffer for an away phone) -----------------
+// One file per message named "<src><msgid>.msg" (hex, 8.3) so a re-queued retry overwrites the same
+// file → idempotent even across a receiver reboot. Record body = {src:u16, msg_id:u16, len:u8, text}.
+#define SDQ_DIR STORAGE_MOUNT_POINT "/msgq"
+static void sdq_ensure_dir(void) { if (storage_ready()) mkdir(SDQ_DIR, 0777); }
+static bool sdq_push(uint16_t src, uint16_t msg_id, const uint8_t* pt, uint8_t len) {
+  if (!storage_ready()) return false;
+  char path[64];
+  snprintf(path, sizeof(path), "%s/%04X%04X.msg", SDQ_DIR, src, msg_id);
+  FILE* f = fopen(path, "wb");
+  if (!f) return false;
+  uint8_t hdr[5] = { (uint8_t)(src & 0xFF), (uint8_t)(src >> 8),
+                     (uint8_t)(msg_id & 0xFF), (uint8_t)(msg_id >> 8), len };
+  bool ok = fwrite(hdr, 1, 5, f) == 5 && (len == 0 || fwrite(pt, 1, len, f) == len);
+  fclose(f);
+  if (ok) ESP_LOGI(TAG, "msg %04X id=%u queued to SD (phone away)", src, msg_id);
+  return ok;
+}
+// Flush queued messages to the (now-connected) phone, deleting each after it notifies. Bounded per
+// call; the ble task re-runs until the directory drains.
+static void sdq_drain(void) {
+  if (!s_connected || !storage_ready()) return;
+  DIR* d = opendir(SDQ_DIR);
+  if (!d) return;
+  struct dirent* de;
+  int budget = 16;
+  while (budget-- > 0 && (de = readdir(d)) != nullptr) {
+    if (de->d_name[0] == '.') continue;
+    char path[300];   // SDQ_DIR + '/' + up to NAME_MAX; generous so -Wformat-truncation is happy
+    snprintf(path, sizeof(path), "%s/%s", SDQ_DIR, de->d_name);
+    FILE* f = fopen(path, "rb");
+    if (!f) continue;
+    uint8_t buf[5 + MSG_TEXT_MAX];
+    size_t n = fread(buf, 1, sizeof(buf), f);
+    fclose(f);
+    if (n >= 5) {
+      uint16_t src = buf[0] | (buf[1] << 8);
+      uint16_t mid = buf[2] | (buf[3] << 8);
+      uint8_t  len = buf[4];
+      if ((size_t)(5 + len) <= n) notify_msgstream(src, mid, buf + 5, len);
+    }
+    remove(path);
+  }
+  closedir(d);
+}
+
+// Accept an opened inbound DATA message: deliver to the phone if connected, else durably queue to
+// SD. Returns false only if we can neither deliver nor queue (no phone AND no SD) — then we do NOT
+// ACK, so the sender keeps retrying (and may succeed once the phone returns within its window).
+static bool accept_inbound(uint16_t src, uint16_t msg_id, const uint8_t* pt, uint8_t len) {
+  if (s_connected) { notify_msgstream(src, msg_id, pt, len); return true; }
+  return sdq_push(src, msg_id, pt, len);
 }
 
 // A directed frame gossip handed us (addressed to this BEE): unpack → derive the pairwise key →
-// open the inner AES-256-GCM seal → notify the phone the decrypted text on MsgStream. Best-effort:
-// a message from a non-friend (no key) or a bad tag is logged and dropped. Runs on the ble task.
+// open the inner AES-256-GCM seal → dispatch on kind. DATA: dedup, deliver-or-queue, then ACK.
+// ACK: clear the matching pending send. Best-effort: a frame from a non-friend (no key) or a bad
+// tag is logged and dropped. Runs on the ble task (whether or not a phone is connected).
 static void deliver_inbound(const uint8_t* frame, uint16_t len) {
   uint16_t dest, src, msg_id;
-  uint8_t  nonce[MSG_NONCE_LEN], ct_len, tag[MSG_TAG_LEN];
+  uint8_t  kind, nonce[MSG_NONCE_LEN], ct_len, tag[MSG_TAG_LEN];
   const uint8_t* ct;
-  if (!msg_frame_unpack(frame, len, &dest, &src, &msg_id, nonce, &ct, &ct_len, tag)) return;
+  if (!msg_frame_unpack(frame, len, &dest, &src, &msg_id, &kind, nonce, &ct, &ct_len, tag)) return;
   if (ct_len > MSG_TEXT_MAX) return;
 
   uint8_t key[CRYPTO_DM_KEY_LEN];
@@ -221,19 +395,28 @@ static void deliver_inbound(const uint8_t* frame, uint16_t len) {
     return;
   }
   uint8_t pt[MSG_TEXT_MAX];
-  memcpy(pt, ct, ct_len);                         // open in place on a copy (ct points into `frame`)
-  uint8_t aad[6]; dm_aad(aad, dest, src, msg_id);
+  if (ct_len) memcpy(pt, ct, ct_len);             // open in place on a copy (ct points into `frame`)
+  uint8_t aad[7]; dm_aad(aad, dest, src, msg_id, kind);
   if (!crypto_dm_open(key, aad, sizeof(aad), pt, ct_len, nonce, tag)) {
     ESP_LOGW(TAG, "inbound msg from %04X failed to open (bad tag/key) — dropped", src);
     return;
   }
-  // MsgStream body: src_id(u16) msg_id(u16) text_len(u8) text[] — mirrors InboundMsg.parse (msg.dart).
-  uint8_t out[5 + MSG_TEXT_MAX];
-  out[0] = src & 0xFF;    out[1] = src >> 8;
-  out[2] = msg_id & 0xFF; out[3] = msg_id >> 8;
-  out[4] = ct_len;
-  memcpy(out + 5, pt, ct_len);
-  notify_raw(h_msgstream, out, 5 + ct_len);
+
+  if (kind == MSG_KIND_ACK) {                     // delivery receipt for something WE sent to `src`
+    pending_ack(src, msg_id);
+    ESP_LOGI(TAG, "ack <- %04X id=%u", src, msg_id);
+    return;
+  }
+
+  // DATA: deliver once (dedup on retries), then ACK so the sender can stop retrying.
+  if (!delivered_seen(src, msg_id)) {
+    if (!accept_inbound(src, msg_id, pt, ct_len)) {
+      ESP_LOGW(TAG, "msg %04X id=%u: no phone/SD to accept — not acking (sender will retry)", src, msg_id);
+      return;                                     // don't ACK → sender retries
+    }
+    delivered_mark(src, msg_id);
+  }
+  dm_send_ack(src, dest, msg_id);                 // ack: to=src, from=me(dest), same msg_id
 }
 
 // ---- GATT access helpers ----------------------------------------------------
@@ -271,13 +454,13 @@ static void schedule_usbmode_reboot(void) {
 enum {
   A_COMMAND = 1, A_CONFIG, A_NETSCAN_TGT, A_STATUS, A_NETSCAN_STAT,
   A_SCANCTRL, A_METRICS, A_BATTERY, A_VPET_STATS, A_VPET_INT,
-  A_IDENTITY, A_ADDFRIEND, A_SENDMSG, A_MSGSTREAM,
+  A_IDENTITY, A_ADDFRIEND, A_SENDMSG, A_MSGSTREAM, A_MSGSTATUS, A_REMOVEFRIEND,
 };
 
 static int gatt_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt* ctxt, void* arg) {
   (void)conn; (void)attr;
   int which = (int)(intptr_t)arg;
-  uint8_t v[2 + MSG_TEXT_MAX]; uint16_t vlen = 0;   // sized for the largest write (SendMsg: dest+text)
+  uint8_t v[4 + MSG_TEXT_MAX]; uint16_t vlen = 0;   // sized for the largest write (SendMsg: dest+msg_id+text)
 
   switch (which) {
     // ---- reads (serve cached last-notified value) ----
@@ -374,27 +557,31 @@ static int gatt_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt
       else                                 ESP_LOGW(TAG, "add_friend %04X failed (table full/NVS)", fid);
       return 0;
     }
-    case A_SENDMSG: {     // {dest_id:u16, text(utf8)} — the BEE seals + sends; plaintext never stored
-      if (vlen < 3) return 0;                 // need dest + at least 1 text byte
+    case A_REMOVEFRIEND: {   // {node_id:u16} — forget a peer (unpair), reclaiming the NVS slot
+      if (vlen < 2) return 0;
+      uint16_t fid = v[0] | ((uint16_t)v[1] << 8);
+      if (identity_remove_friend(fid)) ESP_LOGI(TAG, "friend removed id=%04X (%u total)", fid, identity_friend_count());
+      else                             ESP_LOGW(TAG, "remove_friend %04X: not a friend/NVS", fid);
+      return 0;
+    }
+    case A_SENDMSG: {     // {dest_id:u16, msg_id:u16, text(utf8)} — BEE seals, sends, retries til ACK
+      if (vlen < 5) return 0;                 // need dest + msg_id + at least 1 text byte
       uint16_t dest = v[0] | ((uint16_t)v[1] << 8);
-      uint16_t tlen = vlen - 2;
+      uint16_t mid  = v[2] | ((uint16_t)v[3] << 8);
+      uint16_t tlen = vlen - 4;
       if (tlen > MSG_TEXT_MAX) return 0;       // over budget — phone should have rejected it first
-      uint8_t key[CRYPTO_DM_KEY_LEN];
-      if (!identity_dm_key(dest, key)) { ESP_LOGW(TAG, "sendmsg: %04X not a friend (pair first)", dest); return 0; }
 
       uint16_t src = identity_node_id();
-      uint16_t mid = ++s_msg_seq;
-      uint8_t  nonce[MSG_NONCE_LEN]; crypto_random(nonce, MSG_NONCE_LEN);
-      uint8_t  ct[MSG_TEXT_MAX];     memcpy(ct, v + 2, tlen);   // seal in place over the plaintext copy
-      uint8_t  aad[6];               dm_aad(aad, dest, src, mid);
-      uint8_t  tag[MSG_TAG_LEN];
-      if (!crypto_dm_seal(key, aad, sizeof(aad), ct, tlen, nonce, tag)) { ESP_LOGW(TAG, "sendmsg seal failed"); return 0; }
-
       uint8_t  frame[MSG_FRAME_MAX];
-      uint16_t flen = msg_frame_pack(dest, src, mid, nonce, ct, (uint8_t)tlen, tag, frame, sizeof(frame));
-      if (flen == 0) return 0;
-      if (!msg_box_tx_push(frame, flen)) ESP_LOGW(TAG, "sendmsg: tx ring full — dropped");
-      else                               ESP_LOGI(TAG, "sendmsg -> %04X id=%u (%u B)", dest, mid, tlen);
+      uint16_t flen = dm_seal_frame(dest, src, mid, MSG_KIND_DATA, v + 4, (uint8_t)tlen, frame, sizeof(frame));
+      if (flen == 0) {                         // not a friend / seal failed → tell the app it failed
+        ESP_LOGW(TAG, "sendmsg: %04X seal failed (not a friend?)", dest);
+        notify_msg_status(mid, MSG_STATE_FAILED);
+        return 0;
+      }
+      msg_box_tx_push(frame, flen);            // first broadcast
+      pending_add(dest, mid, frame, flen);     // hold for retry until ACK
+      ESP_LOGI(TAG, "sendmsg -> %04X id=%u (%u B)", dest, mid, tlen);
       return 0;
     }
     case A_SCANCTRL: return 0;   // ack-windowed backpressure is a refinement; accept + ignore
@@ -407,7 +594,8 @@ static ble_uuid128_t u_svc_control, u_chr_command, u_chr_config, u_chr_status,
                      u_chr_netscan_tgt, u_chr_netscan_stat, u_svc_scandata, u_chr_scanstream,
                      u_chr_scanctrl, u_svc_telemetry, u_chr_metrics, u_svc_vpet,
                      u_chr_vpet_stats, u_chr_vpet_int, u_svc_messaging, u_chr_identity,
-                     u_chr_addfriend, u_chr_sendmsg, u_chr_msgstream;
+                     u_chr_addfriend, u_chr_removefriend, u_chr_sendmsg, u_chr_msgstream,
+                     u_chr_msgstatus;
 static const ble_uuid16_t u_chr_battery = BLE_UUID16_INIT(0x2A19);
 
 // WRITE = WRITE | WRITE_ENC on every control write: NimBLE refuses the write (and triggers
@@ -459,10 +647,14 @@ static const struct ble_gatt_chr_def s_chrs_messaging[] = {
     .flags = BLE_GATT_CHR_F_READ },
   { .uuid = &u_chr_addfriend.u,    .access_cb = gatt_access, .arg = (void*)A_ADDFRIEND,
     .flags = F_WENC },
+  { .uuid = &u_chr_removefriend.u, .access_cb = gatt_access, .arg = (void*)A_REMOVEFRIEND,
+    .flags = F_WENC },
   { .uuid = &u_chr_sendmsg.u,      .access_cb = gatt_access, .arg = (void*)A_SENDMSG,
     .flags = F_WENC },
   { .uuid = &u_chr_msgstream.u,    .access_cb = gatt_access, .arg = (void*)A_MSGSTREAM,
     .flags = BLE_GATT_CHR_F_NOTIFY, .val_handle = &h_msgstream },
+  { .uuid = &u_chr_msgstatus.u,    .access_cb = gatt_access, .arg = (void*)A_MSGSTATUS,
+    .flags = BLE_GATT_CHR_F_NOTIFY, .val_handle = &h_msgstatus },   // {msg_id:u16, state:u8} (M6)
   { 0 },
 };
 
@@ -498,8 +690,10 @@ static void fill_uuids(void) {
   u_svc_messaging    = bee_uuid128(0xBEE00005);
   u_chr_identity     = bee_uuid128(0xBEE00501);
   u_chr_addfriend    = bee_uuid128(0xBEE00502);
+  u_chr_removefriend = bee_uuid128(0xBEE00506);
   u_chr_sendmsg      = bee_uuid128(0xBEE00503);
   u_chr_msgstream    = bee_uuid128(0xBEE00504);
+  u_chr_msgstatus    = bee_uuid128(0xBEE00505);
 }
 
 // ---- advertising ------------------------------------------------------------
@@ -547,6 +741,7 @@ static int gap_event(struct ble_gap_event* event, void* arg) {
         s_chunk_seq = 0; s_plen = 0; s_cur_origin = 0;
         s_conn_mtu = 0; s_conn_ms = now_ms();
         s_resync_started = false; s_resync = false; s_scan_subscribed = false;
+        s_sdq_drain = true;                  // flush any SD-queued messages to this phone
       } else {
         start_advertising();                 // failed connection → keep advertising
       }
@@ -590,15 +785,17 @@ static void ble_task(void*) {
       else if (e.topic & TOPIC_STATUS) notify_netscan_status(&e.u.ns_status);
     }
 
-    // Drain inbound directed messages gossip parked for us → decrypt → notify the phone. Only while
-    // connected, so up to MSG_BOX_DEPTH recent messages buffer in the ring for an away phone rather
-    // than being popped and lost; older ones drop (best-effort, no ACKs).
-    if (s_connected) {
-      uint8_t mf[MSG_FRAME_MAX]; uint16_t mflen;
-      while (msg_box_rx_pop(mf, sizeof(mf), &mflen)) deliver_inbound(mf, mflen);
-    }
+    // Drain inbound directed frames gossip parked for us → decrypt → deliver/queue + ACK (DATA) or
+    // clear a pending send (ACK). Runs even while the phone is away: an away phone means DATA is
+    // queued to SD and still ACKed, and our own outbound ACKs still need to go out via gossip.
+    uint8_t mf[MSG_FRAME_MAX]; uint16_t mflen;
+    while (msg_box_rx_pop(mf, sizeof(mf), &mflen)) deliver_inbound(mf, mflen);
 
     uint32_t now = now_ms();
+    pending_tick(now);                          // retry unacked sends / fail after RETRY_MAX
+
+    // Phone just (re)connected → flush any messages the SD queue holds for it.
+    if (s_connected && s_sdq_drain) { sdq_drain(); s_sdq_drain = false; }
 
     if (s_connected && s_scan_subscribed && !s_resync_started &&
         (s_conn_mtu != 0 || (now - s_conn_ms) > 3000)) {
@@ -640,6 +837,7 @@ static bool ble_init(void) {
   rc = ble_gatts_add_svcs(s_gatt_svcs);
   if (rc != 0) { ESP_LOGE(TAG, "gatts_add_svcs rc=%d", rc); return false; }
 
+  sdq_ensure_dir();                          // create /sdcard/msgq for store-and-forward (if a card)
   ble_host_register_ready(on_ready);         // start advertising once the controller syncs
   return true;
 }

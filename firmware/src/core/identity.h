@@ -23,6 +23,10 @@ const uint8_t* identity_pubkey(void);       // this BEE's X25519 public key (32 
 // Friend store: peer node_id → X25519 public key. add is idempotent (updates the key if the id is
 // already known) and persists to NVS. Returns false only on a full table / NVS write failure.
 bool identity_add_friend(uint16_t id, const uint8_t pub[CRYPTO_X25519_LEN]);
+// Forget a friend (unpair): drop its key from the table + NVS so the slot is reclaimed and the
+// BEE can no longer derive a DM key to it. Returns false if the id isn't a friend or the NVS
+// write fails. Idempotent from the caller's view (removing an unknown id is a no-op → false).
+bool identity_remove_friend(uint16_t id);
 bool identity_friend_pubkey(uint16_t id, uint8_t out_pub[CRYPTO_X25519_LEN]);
 uint8_t identity_friend_count(void);
 

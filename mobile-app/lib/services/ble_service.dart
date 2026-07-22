@@ -81,6 +81,9 @@ class Friend {
       Friend(nodeId: j['id'] as int, pubkey: base64Url.decode(j['k'] as String), nick: (j['n'] as String?) ?? '');
 }
 
+/// Delivery state of an outbound message (M6). Inbound messages leave [ChatMessage.state] null.
+enum SendState { sending, delivered, failed }
+
 /// One line in a directed-message conversation. Session-scoped (cleared on disconnect) — MVP has
 /// no on-phone message history store. `mine` = sent from here; else received on MsgStream.
 class ChatMessage {
@@ -88,7 +91,9 @@ class ChatMessage {
   final bool mine;
   final int msgId;
   final DateTime at;
-  ChatMessage({required this.text, required this.mine, this.msgId = 0}) : at = DateTime.now();
+  SendState? state; // null for inbound; outbound walks sending → delivered/failed via chrMsgStatus
+  ChatMessage({required this.text, required this.mine, this.msgId = 0, this.state})
+      : at = DateTime.now();
 }
 
 class BleService extends ChangeNotifier {
@@ -286,7 +291,7 @@ class BleService extends ChangeNotifier {
     }
     _subs.clear();
     _command = _config = _netscanTarget = _vpetInteract = null;
-    _identity = _addFriend = _sendMsg = null;
+    _identity = _addFriend = _removeFriend = _sendMsg = null;
 
     _device = device;
     _connectedAdvName = advName;
@@ -336,8 +341,9 @@ class BleService extends ChangeNotifier {
     _peers.clear();
     _alerts.clear();
     _threads.clear(); // conversations are session-scoped (no on-phone history store yet)
+    _outbox.clear();
     myIdentity = null;
-    _identity = _addFriend = _sendMsg = null;
+    _identity = _addFriend = _removeFriend = _sendMsg = null;
     vpet = null;
     beaconPreset = null;
     caps = null;
@@ -351,6 +357,7 @@ class BleService extends ChangeNotifier {
   BluetoothCharacteristic? _vpetInteract;
   BluetoothCharacteristic? _identity;   // read: connected BEE's Identity (→ QR)
   BluetoothCharacteristic? _addFriend;  // write: teach the BEE a peer's key
+  BluetoothCharacteristic? _removeFriend; // write: make the BEE forget a peer's key (unpair)
   BluetoothCharacteristic? _sendMsg;    // write: seal + send a directed message
 
   // ---- directed messaging (MVP #8) ------------------------------------------
@@ -368,6 +375,16 @@ class BleService extends ChangeNotifier {
   final Map<int, List<ChatMessage>> _threads = {};
   List<ChatMessage> thread(int nodeId) => List.unmodifiable(_threads[nodeId] ?? const []);
 
+  // M6: outbound messages awaiting a delivery receipt, keyed by app-assigned msg_id (globally
+  // unique across peers). Seeded from the clock so ids don't collide across app restarts.
+  final Map<int, ChatMessage> _outbox = {};
+  int _nextMsgId = DateTime.now().millisecondsSinceEpoch & 0xFFFF;
+  int _allocMsgId() {
+    final id = _nextMsgId;
+    _nextMsgId = (_nextMsgId + 1) & 0xFFFF;
+    return id;
+  }
+
   Future<void> _wireNotifications(List<BluetoothService> services) async {
     for (final svc in services) {
       for (final c in svc.characteristics) {
@@ -378,6 +395,7 @@ class BleService extends ChangeNotifier {
         if (u == BeeGatt.chrVpetInteract.toLowerCase()) _vpetInteract = c;
         if (u == BeeGatt.chrIdentity.toLowerCase()) _identity = c;
         if (u == BeeGatt.chrAddFriend.toLowerCase()) _addFriend = c;
+        if (u == BeeGatt.chrRemoveFriend.toLowerCase()) _removeFriend = c;
         if (u == BeeGatt.chrSendMsg.toLowerCase()) _sendMsg = c;
 
         if (u == BeeGatt.chrScanStream.toLowerCase()) {
@@ -394,6 +412,8 @@ class BleService extends ChangeNotifier {
           await _subscribe(c, _onBattery);
         } else if (u == BeeGatt.chrMsgStream.toLowerCase()) {
           await _subscribe(c, _onMsgStream);
+        } else if (u == BeeGatt.chrMsgStatus.toLowerCase()) {
+          await _subscribe(c, _onMsgStatus);
         }
       }
     }
@@ -497,6 +517,18 @@ class BleService extends ChangeNotifier {
     final m = InboundMsg.parse(b);
     if (m == null) return;
     (_threads[m.srcId] ??= []).add(ChatMessage(text: m.text, mine: false, msgId: m.msgId));
+    notifyListeners();
+  }
+
+  /// A delivery receipt (M6) for a message we sent — walk the matching outbound bubble to its
+  /// terminal state. Correlated by the app-assigned msg_id (globally unique across peers).
+  void _onMsgStatus(Uint8List b) {
+    final s = MsgStatus.parse(b);
+    if (s == null) return;
+    final msg = _outbox[s.msgId];
+    if (msg == null) return;
+    msg.state = s.state == MsgState.delivered ? SendState.delivered : SendState.failed;
+    if (msg.state == SendState.delivered) _outbox.remove(s.msgId); // keep failed for a retry lookup
     notifyListeners();
   }
 
@@ -709,20 +741,50 @@ class BleService extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Send a directed message to a paired peer. The BEE seals + routes it over the mesh; we echo it
-  /// into the local thread. Returns false if unsupported, empty/over-cap, or the write fails.
+  /// Unpair a peer: tell the connected BEE to forget its key (RemoveFriend — reclaims the NVS
+  /// friend slot so the 32-slot table can't silently fill) and drop the phone-local cache +
+  /// conversation. The BEE write is best-effort: if we're not connected (or on old firmware) the
+  /// local entry is still removed so it leaves the chat list. Returns true if the BEE was told.
+  Future<bool> unpairFriend(int nodeId) async {
+    bool toldBee = false;
+    final c = _removeFriend;
+    if (c != null) {
+      try {
+        await c.write(buildRemoveFriend(nodeId: nodeId), withoutResponse: false);
+        toldBee = true;
+      } catch (e) {
+        debugPrint('removeFriend write: $e');
+      }
+    }
+    _friends.remove(nodeId);
+    _threads.remove(nodeId);
+    await _saveFriends();
+    notifyListeners();
+    return toldBee;
+  }
+
+  /// Send a directed message to a paired peer. The BEE seals + routes it over the mesh and retries
+  /// until the recipient ACKs; the returned bubble tracks that (sending → delivered/failed via
+  /// chrMsgStatus). We echo it into the local thread. Returns false if unsupported, empty/over-cap,
+  /// or the BLE write itself fails.
   Future<bool> sendMessage(int destId, String text) async {
     final c = _sendMsg;
     if (c == null) return false;
-    final frame = buildSendMsg(destId: destId, text: text);
+    final msgId = _allocMsgId();
+    final frame = buildSendMsg(destId: destId, msgId: msgId, text: text);
     if (frame.isEmpty) return false; // empty or > msgTextMax UTF-8 bytes
+    final msg = ChatMessage(text: text, mine: true, msgId: msgId, state: SendState.sending);
     try {
       await c.write(frame, withoutResponse: false);
     } catch (e) {
       debugPrint('sendMsg write: $e');
+      msg.state = SendState.failed; // the BEE never got the write — surface it, don't fake "sent"
+      (_threads[destId] ??= []).add(msg);
+      notifyListeners();
       return false;
     }
-    (_threads[destId] ??= []).add(ChatMessage(text: text, mine: true));
+    _outbox[msgId] = msg; // await the delivery receipt
+    (_threads[destId] ??= []).add(msg);
     notifyListeners();
     return true;
   }

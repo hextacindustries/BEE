@@ -41,8 +41,10 @@ class BeeGatt {
   static final svcMessaging = _bee('BEE00005');
   static final chrIdentity = _bee('BEE00501'); //  read:   {node_id:u16, pubkey[32]} — encode as QR
   static final chrAddFriend = _bee('BEE00502'); // write:  {node_id:u16, pubkey[32]} — pair a peer
-  static final chrSendMsg = _bee('BEE00503'); //   write:  {dest_id:u16, text(utf8 ≤160)} — BEE seals
+  static final chrRemoveFriend = _bee('BEE00506'); // write: {node_id:u16} — unpair a peer
+  static final chrSendMsg = _bee('BEE00503'); //   write:  {dest_id:u16, msg_id:u16, text(utf8 ≤160)}
   static final chrMsgStream = _bee('BEE00504'); // notify: {src_id:u16, msg_id:u16, len:u8, text} inbound
+  static final chrMsgStatus = _bee('BEE00505'); // notify: {msg_id:u16, state:u8} delivery receipt (M6)
 
   // The firmware advertises "BEE-XXXXXX" (ble_bridge: adv->setName), where XXXXXX is
   // the last 3 bytes of the BT MAC. Match on this prefix, not an exact string.

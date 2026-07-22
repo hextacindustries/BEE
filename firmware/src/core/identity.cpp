@@ -108,6 +108,19 @@ bool identity_add_friend(uint16_t id, const uint8_t pub[CRYPTO_X25519_LEN]) {
   return true;
 }
 
+bool identity_remove_friend(uint16_t id) {
+  for (uint8_t i = 0; i < s_friend_count; i++) {
+    if (s_friends[i].id != id) continue;
+    for (uint8_t j = i; j + 1 < s_friend_count; j++) s_friends[j] = s_friends[j + 1]; // compact tail down
+    s_friend_count--;
+    memset(&s_friends[s_friend_count], 0, sizeof(friend_ent_t));  // wipe the freed slot's stale key
+    if (!persist_friends()) { ESP_LOGE(TAG, "friend persist failed"); return false; }
+    ESP_LOGI(TAG, "removed friend 0x%04X (%u total)", id, s_friend_count);
+    return true;
+  }
+  return false;                                     // not a friend → nothing to remove
+}
+
 bool identity_friend_pubkey(uint16_t id, uint8_t out_pub[CRYPTO_X25519_LEN]) {
   friend_ent_t* f = find_friend(id);
   if (!f) return false;

@@ -2442,7 +2442,12 @@ class _ChatScreen extends StatelessWidget {
       final preview = last == null
           ? 'BEE-${f.code} · paired'
           : '${last.mine ? "→ " : ""}${last.text}';
-      return Container(
+      return Dismissible(
+        key: ValueKey('friend-${f.nodeId}'),
+        direction: DismissDirection.endToStart,
+        background: _unpairBackground(),
+        confirmDismiss: (_) => _confirmUnpair(context, f),
+        child: Container(
         margin: const EdgeInsets.only(bottom: 8),
         decoration: BoxDecoration(
           color: _panelDark,
@@ -2461,8 +2466,63 @@ class _ChatScreen extends StatelessWidget {
             MaterialPageRoute(builder: (_) => _ConversationPage(nodeId: f.nodeId)),
           ),
         ),
+        ),
       );
     }).toList();
+  }
+
+  // Red "swipe to unpair" backdrop revealed as a friend tile is dragged left.
+  Widget _unpairBackground() => Container(
+        margin: const EdgeInsets.only(bottom: 8),
+        alignment: Alignment.centerRight,
+        padding: const EdgeInsets.only(right: 20),
+        decoration: BoxDecoration(
+          color: _red.withValues(alpha: 0.18),
+          border: Border.all(color: _red),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: const Row(
+          mainAxisAlignment: MainAxisAlignment.end,
+          children: [
+            Icon(Icons.link_off, color: _red, size: 18),
+            SizedBox(width: 6),
+            Text('UNPAIR',
+                style: TextStyle(color: _red, fontSize: 12, fontWeight: FontWeight.bold)),
+          ],
+        ),
+      );
+
+  // Confirm + perform an unpair. Returns true (let the Dismissible remove the tile) only after the
+  // friend is actually forgotten; the RemoveFriend write is best-effort so we report whether the
+  // connected BEE was told vs. removed phone-side only.
+  Future<bool> _confirmUnpair(BuildContext context, Friend f) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: _panel,
+        title: Text('Unpair ${f.label}?', style: const TextStyle(color: _text, fontSize: 16)),
+        content: const Text(
+            'The BEE forgets this peer’s key and the conversation is removed from this phone. '
+            'Re-pair anytime by scanning its QR.',
+            style: TextStyle(color: _muted, fontSize: 13)),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: _red, foregroundColor: _ink),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('UNPAIR')),
+        ],
+      ),
+    );
+    if (ok != true) return false;
+    final toldBee = await bee.unpairFriend(f.nodeId);
+    messenger.showSnackBar(SnackBar(
+      content: Text(toldBee
+          ? 'Unpaired ${f.label}'
+          : 'Removed ${f.label} · BEE offline, it keeps the key until reconnected'),
+    ));
+    return true;
   }
 
   Future<void> _showMyQr(BuildContext context, BeeIdentity id) async {
@@ -2717,20 +2777,65 @@ class _ConversationPageState extends State<_ConversationPage> {
   }
 
   Widget _bubble(ChatMessage m) {
+    final failed = m.state == SendState.failed;
     return Align(
       alignment: m.mine ? Alignment.centerRight : Alignment.centerLeft,
-      child: Container(
-        margin: const EdgeInsets.symmetric(vertical: 4),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.75),
-        decoration: BoxDecoration(
-          color: m.mine ? _amber.withValues(alpha: 0.16) : _panel,
-          border: Border.all(color: m.mine ? _amber.withValues(alpha: 0.5) : _border),
-          borderRadius: BorderRadius.circular(10),
-        ),
-        child: Text(m.text, style: const TextStyle(color: _text, fontSize: 13, height: 1.3)),
+      child: Column(
+        crossAxisAlignment: m.mine ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+        children: [
+          Container(
+            margin: const EdgeInsets.only(top: 4),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.75),
+            decoration: BoxDecoration(
+              color: m.mine ? _amber.withValues(alpha: 0.16) : _panel,
+              border: Border.all(
+                  color: failed
+                      ? Colors.redAccent.withValues(alpha: 0.7)
+                      : m.mine
+                          ? _amber.withValues(alpha: 0.5)
+                          : _border),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Text(m.text, style: const TextStyle(color: _text, fontSize: 13, height: 1.3)),
+          ),
+          if (m.mine) _receipt(m),
+        ],
       ),
     );
+  }
+
+  // Outbound delivery receipt (M6): a spinner while awaiting ACK, ✓ once the recipient BEE accepted
+  // it (delivered to its phone or SD-queued), ✗ + tap-to-retry if it never got acknowledged.
+  Widget _receipt(ChatMessage m) {
+    switch (m.state) {
+      case SendState.sending:
+        return const Padding(
+          padding: EdgeInsets.only(top: 2, right: 2),
+          child: SizedBox(
+              width: 9, height: 9, child: CircularProgressIndicator(strokeWidth: 1.4, color: _muted)),
+        );
+      case SendState.delivered:
+        return const Padding(
+          padding: EdgeInsets.only(top: 2, right: 2),
+          child: Text('✓ delivered', style: TextStyle(color: _muted, fontSize: 9)),
+        );
+      case SendState.failed:
+        return Padding(
+          padding: const EdgeInsets.only(top: 2, right: 2),
+          child: GestureDetector(
+            onTap: () => _retry(m),
+            child: const Text('✗ not delivered · tap to retry',
+                style: TextStyle(color: Colors.redAccent, fontSize: 9)),
+          ),
+        );
+      case null:
+        return const SizedBox.shrink();
+    }
+  }
+
+  Future<void> _retry(ChatMessage m) async {
+    await bee.sendMessage(widget.nodeId, m.text);
   }
 
   Widget _composer() {

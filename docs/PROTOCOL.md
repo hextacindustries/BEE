@@ -78,20 +78,30 @@ gossip frame:
 Body (msg_type 0x04) — all fields little-endian:
   - dest_id (2 bytes) — recipient node_id (== gossip origin_id / STA-MAC low 16 bits)
   - src_id  (2 bytes) — sender node_id (reply address + selects the KDF peer key)
-  - msg_id  (2 bytes) — per-sender counter (display/dedup; NOT the gossip seq)
+  - msg_id  (2 bytes) — per-sender counter (display/dedup + ACK correlation; NOT the gossip seq)
+  - kind    (1 byte)  — 0x00 DATA (carries ciphertext) | 0x01 ACK (ct_len == 0)  [M6]
   - nonce   (12 bytes) — AES-256-GCM nonce for the inner seal
-  - ct_len  (1 byte)  — inner ciphertext length (== plaintext length, ≤ 160)
+  - ct_len  (1 byte)  — inner ciphertext length (== plaintext length, ≤ 160; 0 for an ACK)
   - ct      (ct_len)  — inner AES-256-GCM ciphertext of the UTF-8 message
   - tag     (16 bytes) — inner AES-256-GCM auth tag
 ```
-Plaintext is capped at **160 bytes** (`MSG_TEXT_MAX`) so a sealed frame (35 B fixed overhead + ct)
-fits the 200-byte gossip payload budget. The inner seal's **AAD is the 6-byte cleartext addressing
-header** `{dest_id, src_id, msg_id}` (both ends reconstruct it identically), binding the ciphertext
-to its addressing; the nonce is a fresh 96-bit random value per message. A valid inner tag
-authenticates the sender implicitly (both ends derive the same key); MVP has **no forward secrecy
-and no ACKs** (deferred to v1.1).
-Pairing (learning a peer's `node_id`+pubkey) is out-of-band via QR — see the Messaging BLE service
-below and ARCHITECTURE.md §5.4.
+Plaintext is capped at **160 bytes** (`MSG_TEXT_MAX`) so a sealed frame (36 B fixed overhead + ct)
+fits the 200-byte gossip payload budget. The inner seal's **AAD is the 7-byte cleartext addressing
+header** `{dest_id, src_id, msg_id, kind}` (both ends reconstruct it identically), binding the
+ciphertext to its addressing **and its kind** — so a DATA frame cannot be replayed or mutated into
+an ACK (or vice-versa) without breaking the tag; the nonce is a fresh 96-bit random value per
+message (a *retry* re-emits the byte-identical sealed frame — same nonce/plaintext — which is safe
+under GCM). A valid inner tag authenticates the sender implicitly (both ends derive the same key).
+
+**M6 reliable delivery.** An **ACK** is a `kind=0x01` frame with `ct_len == 0`, addressed back to
+the original sender with the same `msg_id`; its tag authenticates the empty-payload frame under the
+pairwise key, so only the addressed recipient can mint it. The sender retries a DATA frame on a
+backoff until it receives the ACK (then the app shows *delivered*) or exhausts its retries (*failed*);
+the receiver dedups on `(src_id, msg_id)` so a retried DATA re-ACKs but is never delivered twice.
+If the recipient's phone is away, the receiver durably queues the message to SD (`/sdcard/msgq`) and
+ACKs on acceptance, delivering when the phone reconnects. There is **no forward secrecy** (static
+keys, deferred to v1.1). Pairing (learning a peer's `node_id`+pubkey) is out-of-band via QR — see
+the Messaging BLE service below and ARCHITECTURE.md §5.4.
 
 ## Command Operations (phone → device over BLE)
 
@@ -197,8 +207,10 @@ and the Flutter Queen must use them verbatim. Base 128-bit UUID is
 | | | Interact | `BEE00402` | write | any write = interaction event (pet bump) |
 | Messaging | `BEE00005` | Identity | `BEE00501` | read | `{node_id(u16), pubkey[32]}` — this BEE's X25519 identity, rendered as a QR for pairing |
 | | | AddFriend | `BEE00502` | write | `{node_id(u16), pubkey[32]}` — teach this BEE a peer (scanned from the peer's QR) |
-| | | SendMsg | `BEE00503` | write | `{dest_id(u16), text(utf8, ≤160)}` — BEE seals + sends; plaintext never persists |
+| | | RemoveFriend | `BEE00506` | write | `{node_id(u16)}` — forget a peer (unpair): drops the key from NVS, reclaiming the 32-slot friend table |
+| | | SendMsg | `BEE00503` | write | `{dest_id(u16), msg_id(u16), text(utf8, ≤160)}` — app assigns msg_id; BEE seals, sends, retries til ACK; plaintext never persists |
 | | | MsgStream | `BEE00504` | notify | `{src_id(u16), msg_id(u16), len(u8), text}` — inbound, already decrypted by the BEE |
+| | | MsgStatus | `BEE00505` | notify | `{msg_id(u16), state(u8)}` — delivery receipt for an outbound msg: `0x00` delivered, `0x01` failed (M6) |
 
 **ScanStream chunk frame** (§7.2), MTU target 247:
 ```

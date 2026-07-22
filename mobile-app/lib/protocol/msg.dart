@@ -65,6 +65,28 @@ class BeeIdentity {
   }
 }
 
+/// Delivery-receipt states pushed on `chrMsgStatus` — mirrors MSG_STATE_* in ble_bridge (M6).
+class MsgState {
+  MsgState._();
+  static const int delivered = 0x00; // recipient BEE accepted it (delivered to its phone or SD-queued)
+  static const int failed = 0x01; //    no ACK after the sender's retries (or not-a-friend/seal fail)
+}
+
+/// A delivery receipt for a message *we* sent, pushed on `chrMsgStatus` (M6 reliable delivery).
+/// Layout: `msg_id(u16) state(u8)`. Correlates to an outbound message by its app-assigned msg_id.
+class MsgStatus {
+  final int msgId;
+  final int state; // MsgState.delivered | MsgState.failed
+
+  const MsgStatus({required this.msgId, required this.state});
+
+  /// Parse a MsgStatus notification. Returns null on a runt frame.
+  static MsgStatus? parse(Uint8List b) {
+    if (b.length < 3) return null;
+    return MsgStatus(msgId: b[0] | (b[1] << 8), state: b[2]);
+  }
+}
+
 /// A decrypted inbound message pushed on `chrMsgStream`.
 /// Layout: `src_id(u16) msg_id(u16) text_len(u8) text[text_len]`.
 class InboundMsg {
@@ -98,15 +120,24 @@ Uint8List buildAddFriend({required int nodeId, required List<int> pubkey}) {
   return b;
 }
 
-/// Build the `chrSendMsg` payload `{dest_id:u16, text(utf8)}`. The BEE seals + sends over the mesh;
-/// the plaintext never persists on the BEE. Returns an empty list if the text is empty or exceeds
-/// [msgTextMax] UTF-8 bytes (the caller should surface that rather than send a truncated message).
-Uint8List buildSendMsg({required int destId, required String text}) {
+/// Build the `chrRemoveFriend` payload `{node_id:u16}` — tells the BEE to forget a peer's key
+/// (unpair), reclaiming the NVS friend slot. Mirrors the firmware A_REMOVEFRIEND handler.
+Uint8List buildRemoveFriend({required int nodeId}) =>
+    Uint8List.fromList([nodeId & 0xFF, (nodeId >> 8) & 0xFF]);
+
+/// Build the `chrSendMsg` payload `{dest_id:u16, msg_id:u16, text(utf8)}`. The app assigns [msgId]
+/// so it can correlate the later delivery receipt (chrMsgStatus) back to the exact bubble. The BEE
+/// seals + sends over the mesh and retries until ACKed; the plaintext never persists on the BEE.
+/// Returns an empty list if the text is empty or exceeds [msgTextMax] UTF-8 bytes (the caller should
+/// surface that rather than send a truncated message).
+Uint8List buildSendMsg({required int destId, required int msgId, required String text}) {
   final t = utf8.encode(text);
   if (t.isEmpty || t.length > msgTextMax) return Uint8List(0);
   final b = BytesBuilder();
   b.addByte(destId & 0xFF);
   b.addByte((destId >> 8) & 0xFF);
+  b.addByte(msgId & 0xFF);
+  b.addByte((msgId >> 8) & 0xFF);
   b.add(t);
   return b.toBytes();
 }
