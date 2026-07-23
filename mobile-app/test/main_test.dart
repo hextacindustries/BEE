@@ -40,4 +40,13 @@ void main() {
       expect(ShadowAlerts.instance.discreet, isFalse);
     });
   });
+
+  group('findMyReadout', () {
+    test('zero reads as none', () {
+      expect(findMyReadout(0), 'Find My nearby: none');
+    });
+    test('non-zero shows the count', () {
+      expect(findMyReadout(3), 'Find My nearby: 3');
+    });
+  });
 }

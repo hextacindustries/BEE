@@ -1197,6 +1197,10 @@ class _SwarmScreen extends StatelessWidget {
       );
 }
 
+// Ambient Find My presence line for the alerts dashboard. Presence-only and deliberately plain —
+// Find My devices are detection-only (see BleService.findMyNearby), never a threat.
+String findMyReadout(int n) => n == 0 ? 'Find My nearby: none' : 'Find My nearby: $n';
+
 // ---- Alerts dashboard -------------------------------------------------------
 // Full-screen threat log reached by tapping the SWARM "ACTIVE THREATS" card. Unlike the
 // scan tables (deduped by MAC), this reads bee.alerts — the append-only history — so a
@@ -1211,7 +1215,7 @@ class _AlertsDashboard extends StatefulWidget {
 class _AlertsDashboardState extends State<_AlertsDashboard> {
   // Threat types the operator has expanded to see individual hits. Collapsed by default so a
   // busy environment reads as a short list of threat *categories*, not an endless scroll of
-  // every repeat — a single nearby MacBook alone fires FIND MY TRACKER nonstop.
+  // every repeat — a chatty flooder can spam one category nonstop.
   final Set<AnomSubtype?> _expanded = {};
 
   // Severity tint: rogue APs (Pineapple/KARMA) and band-wide carpet spoofs read hot; a lone
@@ -1235,16 +1239,21 @@ class _AlertsDashboardState extends State<_AlertsDashboard> {
         listenable: bee,
         builder: (context, _) {
           final alerts = bee.alerts;
+          final findMy = _findMyLine(bee.findMyNearby);
           if (alerts.isEmpty) {
-            return const Center(
-              child: Padding(
-                padding: EdgeInsets.all(32),
-                child: Text(
-                  'No threats detected.\n\nDeauth floods and rogue gear land here automatically.',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(fontSize: 11.5, height: 1.6, color: _muted),
+            return ListView(
+              padding: const EdgeInsets.fromLTRB(14, 12, 14, 20),
+              children: [
+                findMy,
+                const Padding(
+                  padding: EdgeInsets.all(32),
+                  child: Text(
+                    'No threats detected.\n\nDeauth floods and rogue gear land here automatically.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 11.5, height: 1.6, color: _muted),
+                  ),
                 ),
-              ),
+              ],
             );
           }
           // Collapse the append-only history into one bucket per threat type, each sorted
@@ -1272,6 +1281,7 @@ class _AlertsDashboardState extends State<_AlertsDashboard> {
           return ListView(
             padding: const EdgeInsets.fromLTRB(14, 12, 14, 20),
             children: [
+              findMy,
               Row(
                 children: [
                   Expanded(child: _summary('DETECTIONS', '${alerts.length}', _red)),
@@ -1387,6 +1397,24 @@ class _AlertsDashboardState extends State<_AlertsDashboard> {
         child: Text('×$n',
             style: TextStyle(
                 fontSize: 10, fontWeight: FontWeight.w800, color: c)),
+      );
+
+  // Ambient, non-threat Find My line — muted, no severity tint, with an honesty note that the
+  // count is approximate because Find My devices rotate their address.
+  Widget _findMyLine(int n) => Padding(
+        padding: const EdgeInsets.only(bottom: 12),
+        child: Row(
+          children: [
+            const Icon(Icons.bluetooth_searching, size: 13, color: _muted),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                '${findMyReadout(n)}  ·  approximate (addresses rotate)',
+                style: const TextStyle(fontSize: 10, letterSpacing: 0.3, color: _muted),
+              ),
+            ),
+          ],
+        ),
       );
 
   Widget _summary(String label, String value, Color c) => Container(
