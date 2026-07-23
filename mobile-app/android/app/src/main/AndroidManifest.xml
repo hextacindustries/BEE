@@ -4,6 +4,12 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.VIBRATE"/>
 
+    <!-- Background delivery (services/shadow_alerts.dart): a foreground service holds
+         Android's connected-device priority so the BLE link to a linked BEE survives
+         backgrounding — otherwise a shadow alert can't reach the operator while pocketed. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
+
     <!-- BLE (flutter_blue_plus). Android 12+ uses the runtime BLUETOOTH_SCAN/CONNECT
          permissions; neverForLocation lets us skip location on 12+ since we don't derive
          location from BLE. The maxSdkVersion legacy perms cover Android 6–11. -->
@@ -53,6 +59,13 @@
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
+
+        <!-- flutter_foreground_task (services/shadow_alerts.dart): keeps the BLE link to a
+             connected BEE alive while backgrounded. Warning: do not change the service name. -->
+        <service
+            android:name="com.pravera.flutter_foreground_task.service.ForegroundService"
+            android:foregroundServiceType="connectedDevice"
+            android:exported="false" />
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and

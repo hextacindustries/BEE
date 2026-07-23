@@ -15,9 +15,40 @@
 import 'dart:async';
 
 import 'package:flutter/services.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
 import '../models/observation.dart';
+
+// Background delivery (Android foreground service): a shadow hit only reaches the operator
+// if the BLE link is still up when it happens, and Android kills a background app's BLE link
+// within minutes unless something holds foreground-service priority. The service below does
+// no repeating work of its own — flutter_blue_plus's notifications keep flowing on the main
+// isolate regardless — its only job is the persistent 'BEE is watching' notification that
+// keeps Android from deprioritizing the process while a BEE is connected.
+//
+// The callback below MUST be a top-level (or static) function: flutter_foreground_task
+// resolves it via PluginUtilities.getCallbackHandle, which only works for functions with a
+// stable, non-closure handle — an instance method or lambda would fail to resolve after the
+// service restarts in its own isolate.
+@pragma('vm:entry-point')
+void _beeLinkServiceStart() {
+  FlutterForegroundTask.setTaskHandler(_BeeLinkTaskHandler());
+}
+
+/// No-op handler: the service exists solely to hold the foreground-service notification (and
+/// the priority that comes with it) steady for as long as a BEE is connected. There is no
+/// periodic work to do inside the service isolate itself.
+class _BeeLinkTaskHandler extends TaskHandler {
+  @override
+  Future<void> onStart(DateTime timestamp, TaskStarter starter) async {}
+
+  @override
+  void onRepeatEvent(DateTime timestamp) {}
+
+  @override
+  Future<void> onDestroy(DateTime timestamp, bool isTimeout) async {}
+}
 
 class ShadowAlerts {
   ShadowAlerts._() {
@@ -77,6 +108,55 @@ class ShadowAlerts {
   /// Test seam: clock used for de-dupe-window comparisons. Overridden in tests so the 5-minute
   /// window can be exercised without a real 5-minute wait.
   DateTime Function() now = DateTime.now;
+
+  static const _serviceChannelId = 'bee_link_service';
+  bool _foregroundTaskInitialized = false;
+
+  // FlutterForegroundTask.init() only needs to run once per process (it just stashes the
+  // options for the next startService call), so this is separate from ShadowAlerts.init()
+  // above and lazily runs the first time a BEE actually connects — a fresh install that
+  // never links a BEE never touches the foreground-service plumbing at all.
+  void _ensureForegroundTaskInitialized() {
+    if (_foregroundTaskInitialized) return;
+    _foregroundTaskInitialized = true;
+    FlutterForegroundTask.init(
+      androidNotificationOptions: AndroidNotificationOptions(
+        channelId: _serviceChannelId,
+        channelName: 'BEE link',
+        channelDescription:
+            'Keeps the BLE link to a connected BEE alive while the app is backgrounded.',
+        onlyAlertOnce: true,
+      ),
+      iosNotificationOptions: const IOSNotificationOptions(showNotification: false),
+      foregroundTaskOptions: ForegroundTaskOptions(
+        eventAction: ForegroundTaskEventAction.nothing(),
+        autoRunOnBoot: false,
+        allowWakeLock: true,
+      ),
+    );
+  }
+
+  /// Start the foreground service so Android keeps the BLE link alive while the app is
+  /// backgrounded. Called by BleService the moment a BEE connects. Boring, honest copy —
+  /// this notification sits in the shade indefinitely, so it must never overclaim what it's
+  /// doing. A no-op if the service is already running (e.g. a reconnect).
+  Future<void> startBackgroundService() async {
+    _ensureForegroundTaskInitialized();
+    if (await FlutterForegroundTask.isRunningService) return;
+    await FlutterForegroundTask.startService(
+      serviceTypes: const [ForegroundServiceTypes.connectedDevice],
+      notificationTitle: 'BEE',
+      notificationText: 'BEE is watching',
+      callback: _beeLinkServiceStart,
+    );
+  }
+
+  /// Stop the foreground service. Called by BleService on disconnect — both the operator
+  /// tapping disconnect and the link dropping on its own. A no-op if it isn't running.
+  Future<void> stopBackgroundService() async {
+    if (!await FlutterForegroundTask.isRunningService) return;
+    await FlutterForegroundTask.stopService();
+  }
 
   Future<void> init() async {
     if (_initialized) return;

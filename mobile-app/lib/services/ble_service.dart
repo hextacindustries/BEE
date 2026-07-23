@@ -311,6 +311,9 @@ class BleService extends ChangeNotifier {
     _connSub = device.connectionState.listen((s) {
       if (s == BluetoothConnectionState.disconnected) {
         _setLink(LinkState.disconnected);
+        // Background delivery: stop holding connected-device foreground-service priority once
+        // the link is actually gone, whether it dropped on its own or the operator disconnected.
+        unawaited(ShadowAlerts.instance.stopBackgroundService());
       }
     });
 
@@ -334,6 +337,11 @@ class BleService extends ChangeNotifier {
       final services = await device.discoverServices();
       await _wireNotifications(services);
       _setLink(LinkState.connected);
+      // Background delivery: a shadow alert only reaches the operator if Android hasn't
+      // deprioritized the app, which it will within minutes of backgrounding unless a
+      // foreground service holds connected-device priority. Start it now that the link is
+      // genuinely up; stopped in the drop-detector above and in disconnect() below.
+      unawaited(ShadowAlerts.instance.startBackgroundService());
     } catch (e) {
       debugPrint('connect failed: $e');
       _setLink(LinkState.disconnected);
@@ -345,6 +353,7 @@ class BleService extends ChangeNotifier {
       s.cancel();
     }
     _subs.clear();
+    unawaited(ShadowAlerts.instance.stopBackgroundService());
     await _device?.disconnect();
     _device = null;
     _obs.clear();
