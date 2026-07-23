@@ -61,10 +61,14 @@ static void ap_fp_refresh(void) {
   s_ap_n = 0;   // start a fresh snapshot for the next window
 }
 
-// BLE-device anomalies (AirTag/Flipper/skimmer/Flock) are positively identified by payload, so
-// their rotating address is irrelevant — treat them as high-attention TRACKER-tier devices.
+// BLE-device anomalies worth persistence-tracking: Flipper/skimmer/Flock have stable or fixed
+// addresses, so tracking them across time+location is honest. Apple Find My (AirTag) is EXCLUDED —
+// its address rotates every ~15 min, so it can't be correlated across sightings, and passive BLE
+// can't tell the operator's own gear from a stalker's. Find My stays detection-only (see
+// evt.h ANOM_BLE_AIRTAG): ble_scan still emits it and the app shows an ambient count, but it never
+// enters the persistence table and never becomes an OBS_SHADOW.
 static bool anom_is_ble_device(uint8_t subtype) {
-  return subtype >= ANOM_BLE_AIRTAG && subtype <= ANOM_BLE_FLOCK;
+  return subtype >= ANOM_BLE_FLIPPER && subtype <= ANOM_BLE_FLOCK;
 }
 
 static uint8_t score_of(uint8_t windows, uint8_t locations, uint8_t tier) {
