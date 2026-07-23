@@ -126,16 +126,16 @@ Tier 3 (randomized) hits never notify or vibrate; only Tier 1/2 headline alerts 
 
 **Background operation:** delivering alerts while the phone is pocketed requires the app to
 keep the BLE link alive in the background via an Android **foreground service** (a persistent
-"BEE is watching" notification). This is in scope for v1 — pocketed alerting is the point of
-the feature — but it is the main added cost of this section. Alerts also work in the
+"BEE is watching" notification). Pocketed alerting is the point of the feature, so this is
+part of the design — and the main added cost of this section. Alerts also work in the
 foreground without the service; the service only covers the backgrounded case.
 
 ---
 
 ## 6. App UI — the `SHADOW` tab
 
-A sixth tab alongside HIVE / SWARM / RECON / CHAT / SETTINGS (its own tab in v1 to ease
-feature testing; may fold into RECON later).
+A sixth tab alongside HIVE / SWARM / RECON / CHAT / SETTINGS (its own tab, to ease feature
+testing).
 
 - **Header stat row:** current location label (AP-fingerprint or GPS cluster), # devices
   tracked, # shadow hits.
@@ -178,42 +178,84 @@ shadow observations are location-attributable.
 
 ---
 
-## 9. Testing
+## 9. Swarm interaction
+
+The swarm turns the weakest half of the engine — location-persistence — into its strongest.
+It is a first-class part of this design, not a later add-on.
+
+- **Distributed vantage points = hard location-persistence.** Multiple BEEs at different
+  physical places give simultaneous, genuinely-distinct vantage points. "Seen at 2 locations"
+  stops being an inference from a moving AP-fingerprint and becomes fact: BEE-A (home) and
+  BEE-B (office) both saw the device. This is the capability a single roaming CYT rig cannot
+  match, and the design's real differentiator.
+- **`origin ID` is a location key.** The gossip mesh already forwards peers' sightings to the
+  connected BEE tagged with `TLV_ORIGIN` (the `SEEN BY BEE-xxxx` attribution). The persistence
+  engine buckets a device's sightings by origin ID as an additional location dimension, unioned
+  with AP-fingerprint and GPS.
+- **Correlation location.** Each BEE runs its own local time + AP-fingerprint persistence and
+  raises its own `ANOM_SHADOW` hits. The app unions sightings and shadow hits across all peers
+  by MAC + origin. Firmware-level cross-node correlation over the mesh is also part of the
+  design — a device flagged by ≥2 BEEs is escalated at the mesh level, not only in the app — so
+  a phone-less swarm still raises multi-location shadow alerts.
+- **RSSI localization of the tail.** Multiple BEEs' RSSI on the same device gives a rough
+  triangulation / proximity estimate, surfaced as a coarse "where the shadow is" hint.
+- **Roster self-suppression.** Swarm members are constantly near each other, so the engine
+  inherits the existing `swarm_roster_contains()` exclusion: `ANOM_SHADOW` never fires on a
+  fellow BEE.
+- **Two deployment modes:**
+  - *Mobile* — carry one or a few; time-persistence + AP-fingerprint + any peers in range.
+  - *Stationary net* — drop several around a location (a perimeter); they collectively flag
+    external devices that linger or reappear across the perimeter ("who's casing this place").
+
+**Mesh-propagation scope:** cross-BEE correlation depends on peers' raw device sightings (not
+only anomalies) reaching the correlating node over ESP-NOW, whose bandwidth is limited. The
+exact propagation model — full sightings vs. summarized digests — is drawn by protocol-guardian
+alongside the wire record (§7).
+
+---
+
+## 10. Testing
 
 - **Tier classification (unit-level):** feed a globally-unique-OUI MAC vs. a locally-
   administered (`0x02`-set) MAC vs. a BLE RPA → assert STABLE / RANDOMIZED; feed a tracker
   payload → TRACKER.
 - **Time-persistence:** a stable-ID BLE beacon left running climbs windows → fires after the
   threshold.
-- **Location-persistence:** carry the BEE + a stable-ID test device between two AP
+- **Location-persistence (single BEE):** carry the BEE + a stable-ID test device between two AP
   environments (or inject two AP-fingerprints on the bench) → a device present in both crosses
   the location threshold. Extend `tools/bee_test_beacon` with a **persistent stable-address
   mode** (fixed public address, no rotation) for this.
+- **Location-persistence (swarm):** two BEEs + one stable-ID device seen by both → escalates to
+  a multi-location shadow hit; a fellow BEE is never flagged (roster suppression).
 - **Honesty check:** a randomizing device must **not** produce a headline alert.
 
 ---
 
-## 10. Out of scope for v1 (YAGNI)
+## 11. Hard limits & framing (not scope cuts)
 
-- Probe-request **fingerprinting** beyond raw MAC (info-element / timing signatures) — it is
-  research-stage; Tier 3 stays informational.
-- Any "identify **who** is following you" / third-party targeting — legal + framing risk.
-- Standalone **LED/buzzer** hardware alert UX beyond a basic flag — the `ANOM_SHADOW` signal
-  is wired; the physical UX is refined in a later pass. Lower priority now that the phone's
-  haptics/notifications (§5.1) cover discreet alerting whenever the app is connected; the
-  on-device buzzer only matters for the truly phone-less standalone case.
-- 5 GHz WiFi and Bluetooth Classic device coverage — hardware limits of the ESP32-S3; an
-  honest "lite" scope, and a clean upsell story for a future hardware revision.
+Honest boundaries, not deferrals:
+
+- **5 GHz WiFi and Bluetooth Classic** device coverage is impossible on the ESP32-S3 radio — a
+  genuine hardware limit of the "lite" tier, stated plainly, and the basis for a future hardware
+  revision.
+- **Randomized identifiers** cannot be reliably tracked across rotation (physics, not effort);
+  Tier 3 stays informational. Probe-request fingerprinting (info-element / timing signatures) is
+  included as Tier-3 enrichment to squeeze more signal from randomized devices, understood to be
+  best-effort.
+- **Framing stays self-protective** — "is a device lingering near *me*", never third-party
+  targeting ("find who is following someone"). A product-identity and legal posture, affirmed,
+  not a feasibility cut.
 
 ---
 
-## 11. Open questions for the implementation plan
+## 12. Design decisions to resolve during implementation
 
 - Exact scoring formula weights and alert thresholds (tune against the soak-test noise floor).
 - AP-fingerprint Jaccard-similarity threshold for "new location."
 - Whether the app's longer history uses the existing local storage or a new store.
-- Whitelist/"my own devices" suppression (CYT has one) — likely needed to avoid flagging the
-  operator's own phone/watch; scope for v1 vs. fast-follow. (Especially important now that
-  headline hits vibrate/notify — a false headline on your own watch is an annoying buzz.)
-- Foreground-service details: the persistent-notification copy, battery impact, and how
+- Whitelist / "my own devices" suppression (CYT has one) to avoid flagging the operator's own
+  phone/watch — important now that headline hits vibrate/notify.
+- Foreground-service details: persistent-notification copy, battery impact, and how
   notification/exact-alarm permissions are requested on modern Android (§5.1).
+- Firmware-vs-app split of the cross-node mesh correlation, drawn with protocol-guardian
+  (§7, §9).
