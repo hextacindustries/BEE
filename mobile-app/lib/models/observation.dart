@@ -4,7 +4,7 @@
 import 'dart:typed_data';
 
 /// obs_kind_t (evt.h). Values must match the firmware enum ordering.
-enum ObsKind { wifiAp, wifiSta, bleDev, port, csiEvent, anomaly }
+enum ObsKind { wifiAp, wifiSta, bleDev, port, csiEvent, anomaly, shadow }
 
 /// anom_subtype_t (evt.h) — what kind of anomaly a sensing module flagged. deauth/disassoc are
 /// wifi_enum's flood detector; pwnagotchi/pineapple/multiSsid are its rogue-AP sniffers; the
@@ -20,6 +20,10 @@ enum AnomSubtype {
   bleSkimmer,
   bleFlock,
 }
+
+/// persist_tier_t (firmware mod/persist/persist_classify.h) — how trustworthy a device's
+/// identifier is for persistence. RANDOMIZED never raises a headline (honesty guard).
+enum PersistTier { randomized, stable, tracker }
 
 /// Coarse security flags packed into a WiFi AP record (OBSF_* in evt.h). Only the low
 /// byte survives the TLV_AP encoding (tlv.cpp writes flags & 0xFF).
@@ -49,6 +53,11 @@ class Observation {
   final int? dopplerCq; // csiEvent (signed)
   final int? anomSubtype; // anomaly (AnomSubtype index); null on legacy 8-byte records
   final int? anomSources; // anomaly: distinct spoofed transmitter MACs seen in the window
+  final int? shadowTier;      // shadow (PersistTier index)
+  final int? shadowWindows;   // shadow: 5-min windows the device was present in
+  final int? shadowLocations; // shadow: distinct locations it was seen at
+  final int? shadowScore;     // shadow: 0..255 persistence score
+  final int? shadowFirstMs;   // shadow: device's first-seen timestamp (firmware ms)
 
   const Observation({
     required this.kind,
@@ -64,6 +73,11 @@ class Observation {
     this.dopplerCq,
     this.anomSubtype,
     this.anomSources,
+    this.shadowTier,
+    this.shadowWindows,
+    this.shadowLocations,
+    this.shadowScore,
+    this.shadowFirstMs,
   });
 
   bool get isPeer => originId != 0;
@@ -151,7 +165,12 @@ class Observation {
       case AnomSubtype.bleFlipper:
         return 'FLIPPER ZERO';
       case AnomSubtype.bleSkimmer:
-        return 'CARD SKIMMER';
+        // Deliberately hedged: the matcher fires on the stock names of cheap Bluetooth serial
+        // modules (HC-05/06/08, HMSoft, BT05, JDY-08…). Those are the parts skimmers use, but
+        // also the factory default on countless hobby modules — so this is a *possible* skimmer
+        // module, not a confirmed skimmer. (Real classic HC-05 skimmers are BR/EDR and invisible
+        // to a BLE scanner anyway; see firmware ble_scan + tools/bee_classic_beacon.)
+        return 'SKIMMER MODULE?';
       case AnomSubtype.bleFlock:
         return 'FLOCK CAMERA';
     }
@@ -183,6 +202,42 @@ class Observation {
   /// Human label for compact one-liners (feed), e.g. "DEAUTH FLOOD · broadcast".
   String get anomLabel => '$anomHeadline · $anomBadge';
 
+  bool get isShadow => kind == ObsKind.shadow;
+
+  /// An unknown/corrupt tier byte degrades to `randomized` — the no-headline tier — rather than
+  /// clamping up to `tracker`. Garbage off the wire (or a future tier this build doesn't know)
+  /// must never be able to manufacture a "TRACKER SHADOWING YOU" alarm.
+  PersistTier? get tier {
+    final t = shadowTier;
+    if (t == null) return null;
+    return (t >= 0 && t < PersistTier.values.length)
+        ? PersistTier.values[t]
+        : PersistTier.randomized;
+  }
+
+  /// Headline for the SHADOW tab. Deliberately hedged — this reports persistence, not proof.
+  String get shadowHeadline {
+    switch (tier) {
+      case PersistTier.tracker:   return 'TRACKER SHADOWING YOU';
+      case PersistTier.stable:    return 'DEVICE SHADOWING YOU';
+      case PersistTier.randomized:
+      case null:                  return 'AMBIENT DEVICE';
+    }
+  }
+
+  String get tierBadge {
+    switch (tier) {
+      case PersistTier.tracker:   return 'tracker';
+      case PersistTier.stable:    return 'stable id';
+      case PersistTier.randomized:
+      case null:                  return 'randomized';
+    }
+  }
+
+  /// Only stable-identifier and tracker hits are trustworthy enough to alarm on.
+  bool get shadowIsHeadline =>
+      isShadow && (tier == PersistTier.stable || tier == PersistTier.tracker);
+
   bool get isEncrypted => (flags & ObsFlags.encrypted) != 0;
   bool get isHidden => (flags & ObsFlags.hidden) != 0;
   bool get isRogueSuspect => (flags & ObsFlags.rogueSuspect) != 0;
@@ -209,6 +264,8 @@ class Observation {
       case ObsKind.anomaly:
         return 'ANOM $anomLabel ch$channel ${rssi}dBm x$anomIntensity'
             '${anomSources != null ? ' ($anomSources src)' : ''}';
+      case ObsKind.shadow:
+        return 'SHADOW $macString $shadowHeadline score=$shadowScore';
     }
   }
 }

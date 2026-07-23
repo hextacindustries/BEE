@@ -201,7 +201,7 @@ void main() {
       expect(bleAnom(6).anomBadge, 'ble gear');
 
       final skimmer = bleAnom(7);
-      expect(skimmer.anomHeadline, 'CARD SKIMMER');
+      expect(skimmer.anomHeadline, 'SKIMMER MODULE?');
       expect(skimmer.anomIsHot, isTrue); // fraud device → hot
 
       expect(bleAnom(8).anomHeadline, 'FLOCK CAMERA');
@@ -273,6 +273,52 @@ void main() {
       expect(batch.vpets.first.originId, 0xBEEF);
       expect(batch.vpets.first.isPeer, true);
     });
+
+    test('TLV_SHADOW decodes a persistence hit', () {
+      // type,len, mac[6], rssi, tier, windows, locations, score, first_ms(LE u32)
+      final buf = Uint8List.fromList([
+        0x07, 15,
+        0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+        0xD7,        // rssi -41
+        2,           // tier = tracker
+        4,           // windows
+        2,           // locations
+        200,         // score
+        0x40, 0xE2, 0x01, 0x00, // first_ms = 123456
+      ]);
+      final r = decodeTlv(buf, 0);
+      expect(r.consumed, 17);
+      final o = r.obs!;
+      expect(o.kind, ObsKind.shadow);
+      expect(o.rssi, -41);
+      expect(o.tier, PersistTier.tracker);
+      expect(o.shadowWindows, 4);
+      expect(o.shadowLocations, 2);
+      expect(o.shadowScore, 200);
+      expect(o.shadowFirstMs, 123456);
+    });
+
+    test('TLV_SHADOW that is short-but-framed is skipped, not fatal', () {
+      final buf = Uint8List.fromList([0x07, 4, 1, 2, 3, 4]);
+      final r = decodeTlv(buf, 0);
+      expect(r.consumed, 6);
+      expect(r.obs, isNull);
+    });
+
+    test('an unknown tier byte degrades to randomized, never headlines', () {
+      // A corrupt/future tier (9) must not clamp up into `tracker` and manufacture an alarm.
+      final buf = Uint8List.fromList([
+        0x07, 15,
+        1, 2, 3, 4, 5, 6,
+        0xD7, // rssi -41
+        9, // tier — out of range
+        4, 2, 200,
+        0x40, 0xE2, 0x01, 0x00,
+      ]);
+      final o = decodeTlv(buf, 0).obs!;
+      expect(o.tier, PersistTier.randomized);
+      expect(o.shadowIsHeadline, isFalse);
+    });
   });
 
   group('Chunk framing (mirrors ble_bridge flush_chunk)', () {
@@ -338,31 +384,23 @@ void main() {
           [0x30, 0x00, 0xFE, 0xFF, 0xFF, 0xFF]);
     });
 
-    test('deauthFire is the 16-byte target struct', () {
-      final b = buildDeauthFire(
-        bssid: [0x02, 0x00, 0x00, 0xBE, 0xEE, 0x01],
-        client: [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
-        channel: 6,
-        count: 8,
-      );
-      expect(b.length, 16);
-      expect(b.sublist(0, 2), [0x20, 0x00]); // op 0x0020 LE
-      expect(b.sublist(2, 8), [0x02, 0x00, 0x00, 0xBE, 0xEE, 0x01]);
-      expect(b[14], 6);
-      expect(b[15], 8);
-    });
-
     test('config write is {key:u16, value:i32} LE, 6 bytes', () {
       final b = buildConfig(BeeConfigKey.homeChannel, 11);
       expect(b, [0x01, 0x00, 0x0B, 0x00, 0x00, 0x00]);
     });
 
-    test('firing gates are flagged so the UI never offers them over BLE', () {
-      expect(BeeConfigKey.deauthTestMode.isGatedOverBle, true);
-      expect(BeeConfigKey.usbeeArmed.isGatedOverBle, true);
-      // usbMode is a modal port selector (PCAP vs Ducky), not a trigger — app drives it directly.
-      expect(BeeConfigKey.usbMode.isGatedOverBle, false);
+    test('no config key is gated over BLE (offensive keys removed)', () {
       expect(BeeConfigKey.homeChannel.isGatedOverBle, false);
+      expect(BeeConfigKey.beaconMs.isGatedOverBle, false);
+    });
+
+    test('config keys keep their stable wire ids after the offensive-key removal', () {
+      // Ids 4 (deauth test-mode), 5 (USB mode) and 13 (USBEE arm) were retired; survivors keep
+      // their original ids so persisted NVS values and older firmware stay aligned.
+      expect(BeeConfigKey.scanIntensity.key, 3);
+      expect(BeeConfigKey.maxRelayDepth.key, 6);
+      expect(BeeConfigKey.netscanOpenOnly.key, 12);
+      expect(BeeConfigKey.beaconMs.key, 14);
     });
   });
 

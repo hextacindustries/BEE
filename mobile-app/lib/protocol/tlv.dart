@@ -13,6 +13,7 @@ class TlvType {
   static const port = 0x04;
   static const csi = 0x05;
   static const anom = 0x06;
+  static const shadow = 0x07; // mac[6] rssi(i8) tier windows locations score first_ms(u32)
   static const mood = 0x10;
   static const stat = 0x11; // reserved
   static const origin = 0x20; // origin_id(u16) attribution marker (ble_bridge scan stream)
@@ -127,6 +128,23 @@ TlvRecord decodeTlv(Uint8List buf, int off, {int origin = 0}) {
             rssi: extended ? _i8(buf[v + 9]) : 0,
             anomSubtype: extended ? buf[v + 10] : null,
             anomSources: extended ? buf[v + 11] : null,
+            originId: origin,
+          ));
+    case TlvType.shadow:
+      if (len < 15) return TlvRecord(total); // malformed-but-framed → skip
+      return TlvRecord(total,
+          obs: Observation(
+            kind: ObsKind.shadow,
+            mac: mac6(),
+            rssi: _i8(buf[v + 6]),
+            shadowTier: buf[v + 7],
+            shadowWindows: buf[v + 8],
+            shadowLocations: buf[v + 9],
+            shadowScore: buf[v + 10],
+            shadowFirstMs: buf[v + 11] |
+                (buf[v + 12] << 8) |
+                (buf[v + 13] << 16) |
+                (buf[v + 14] << 24),
             originId: origin,
           ));
     case TlvType.mood:
