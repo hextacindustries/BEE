@@ -110,6 +110,26 @@ Borrows CYT's proven shape:
 - **Standalone BEE** raises the coarse version (Tier 1/2 across ≥2 AP-fingerprints) headless
   and logs it; the **app** does the richer multi-source scoring and the full list.
 
+### 5.1 Phone alert delivery (haptics + notifications)
+
+The phone is the primary in-the-moment alert channel — more discreet than a device buzzer,
+which matters for counter-surveillance (feel it in your pocket without visibly checking a
+screen). On a headline shadow alert the app:
+
+- fires a **local notification** ("A device has been shadowing you across 2 locations") that
+  works while the app is backgrounded;
+- triggers a **haptic vibration** pattern; and
+- offers a **discreet mode** — vibration-only, no sound, no screen wake — so reacting to the
+  alert doesn't tip off a tail.
+
+Tier 3 (randomized) hits never notify or vibrate; only Tier 1/2 headline alerts do.
+
+**Background operation:** delivering alerts while the phone is pocketed requires the app to
+keep the BLE link alive in the background via an Android **foreground service** (a persistent
+"BEE is watching" notification). This is in scope for v1 — pocketed alerting is the point of
+the feature — but it is the main added cost of this section. Alerts also work in the
+foreground without the service; the service only covers the backgrounded case.
+
 ---
 
 ## 6. App UI — the `SHADOW` tab
@@ -179,7 +199,9 @@ shadow observations are location-attributable.
   research-stage; Tier 3 stays informational.
 - Any "identify **who** is following you" / third-party targeting — legal + framing risk.
 - Standalone **LED/buzzer** hardware alert UX beyond a basic flag — the `ANOM_SHADOW` signal
-  is wired; the physical UX is refined in a later pass.
+  is wired; the physical UX is refined in a later pass. Lower priority now that the phone's
+  haptics/notifications (§5.1) cover discreet alerting whenever the app is connected; the
+  on-device buzzer only matters for the truly phone-less standalone case.
 - 5 GHz WiFi and Bluetooth Classic device coverage — hardware limits of the ESP32-S3; an
   honest "lite" scope, and a clean upsell story for a future hardware revision.
 
@@ -191,4 +213,7 @@ shadow observations are location-attributable.
 - AP-fingerprint Jaccard-similarity threshold for "new location."
 - Whether the app's longer history uses the existing local storage or a new store.
 - Whitelist/"my own devices" suppression (CYT has one) — likely needed to avoid flagging the
-  operator's own phone/watch; scope for v1 vs. fast-follow.
+  operator's own phone/watch; scope for v1 vs. fast-follow. (Especially important now that
+  headline hits vibrate/notify — a false headline on your own watch is an annoying buzz.)
+- Foreground-service details: the persistent-notification copy, battery impact, and how
+  notification/exact-alarm permissions are requested on modern Android (§5.1).
