@@ -20,7 +20,9 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import '../models/observation.dart';
 
 class ShadowAlerts {
-  ShadowAlerts._();
+  ShadowAlerts._() {
+    showNotification = _defaultShowNotification;
+  }
   static final ShadowAlerts instance = ShadowAlerts._();
 
   static const _channelId = 'bee_shadow';
@@ -38,6 +40,43 @@ class ShadowAlerts {
   final Map<String, DateTime> _lastAlerted = {};
 
   bool _initialized = false;
+
+  /// Result of the last `POST_NOTIFICATIONS` request. Defaults to true (assume it'll work)
+  /// so onShadow doesn't silently skip notifying before init() has run, and so iOS — where
+  /// there's no Android permission plugin to ask — behaves as before. Once init() runs on
+  /// Android 13+ and the user has declined, this flips to false and onShadow stops attempting
+  /// `show()` at all rather than throwing on every real shadow hit.
+  bool _notificationsPermitted = true;
+
+  /// Test seam: the real haptic call. Overridden in tests with a spy so the honesty guard,
+  /// de-dupe, and discreet-mode gating can be asserted without a platform channel.
+  Future<void> Function() haptic = HapticFeedback.heavyImpact;
+
+  /// Test seam: posts the local notification. Defaults (set in the constructor) to
+  /// [_defaultShowNotification]; overridden in tests with a spy for the same reason as
+  /// [haptic].
+  late Future<void> Function(Observation o) showNotification;
+
+  Future<void> _defaultShowNotification(Observation o) => _plugin.show(
+        id: o.macString.hashCode,
+        title: 'Something is shadowing you',
+        body: '${o.shadowHeadline} · seen at ${o.shadowLocations} locations',
+        notificationDetails: const NotificationDetails(
+          android: AndroidNotificationDetails(
+            _channelId,
+            'Shadow alerts',
+            channelDescription: 'Alerts when a device appears to be persistently following you.',
+            importance: Importance.high,
+            priority: Priority.high,
+            playSound: false,
+            enableVibration: false, // HapticFeedback above already covers vibration.
+          ),
+        ),
+      );
+
+  /// Test seam: clock used for de-dupe-window comparisons. Overridden in tests so the 5-minute
+  /// window can be exercised without a real 5-minute wait.
+  DateTime Function() now = DateTime.now;
 
   Future<void> init() async {
     if (_initialized) return;
@@ -60,7 +99,11 @@ class ShadowAlerts {
       importance: Importance.high,
       playSound: false,
     ));
-    await androidPlugin?.requestNotificationsPermission();
+    // Capture the result: on Android 13+ a denied prompt means show() will throw if we try
+    // anyway. A null result (non-Android platforms, or the plugin not resolving) is treated
+    // as permitted since there's nothing to have been denied.
+    final granted = await androidPlugin?.requestNotificationsPermission();
+    _notificationsPermitted = granted ?? true;
   }
 
   /// Called with every decoded shadow observation. Returns immediately unless the tier is
@@ -70,30 +113,23 @@ class ShadowAlerts {
     if (!o.shadowIsHeadline) return;
 
     final mac = o.macString;
-    final now = DateTime.now();
+    final nowTime = now();
     final last = _lastAlerted[mac];
-    if (last != null && now.difference(last) < _dedupeWindow) return;
-    _lastAlerted[mac] = now;
+    if (last != null && nowTime.difference(last) < _dedupeWindow) return;
+    _lastAlerted[mac] = nowTime;
 
-    HapticFeedback.heavyImpact();
+    haptic();
 
     if (discreet) return; // haptic only — no notification, no sound, no screen wake.
+    if (!_notificationsPermitted) return; // denied at init — don't even attempt show().
 
-    _plugin.show(
-      id: mac.hashCode,
-      title: 'Something is shadowing you',
-      body: '${o.shadowHeadline} · seen at ${o.shadowLocations} locations',
-      notificationDetails: const NotificationDetails(
-        android: AndroidNotificationDetails(
-          _channelId,
-          'Shadow alerts',
-          channelDescription: 'Alerts when a device appears to be persistently following you.',
-          importance: Importance.high,
-          priority: Priority.high,
-          playSound: false,
-          enableVibration: false, // HapticFeedback above already covers vibration.
-        ),
-      ),
-    );
+    // A failed notification (e.g. permission revoked after init, or a transient platform
+    // error) must degrade to haptic-only rather than surface as an unhandled Future
+    // rejection — the haptic above has already fired regardless of what happens here.
+    try {
+      showNotification(o).catchError((_) {});
+    } catch (_) {
+      // Synchronous throw from a test double or platform shim — swallow for the same reason.
+    }
   }
 }
