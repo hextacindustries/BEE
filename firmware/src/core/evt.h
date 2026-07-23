@@ -21,7 +21,7 @@ typedef enum {
 // so the record fits the budget. Provenance (origin/seq) lives in evt_t, not here:
 // a local sensor never fills it; gossip stamps it when re-publishing peer records.
 typedef enum : uint8_t {
-  OBS_WIFI_AP = 0, OBS_WIFI_STA, OBS_BLE_DEV, OBS_PORT, OBS_CSI_EVENT, OBS_ANOMALY
+  OBS_WIFI_AP = 0, OBS_WIFI_STA, OBS_BLE_DEV, OBS_PORT, OBS_CSI_EVENT, OBS_ANOMALY, OBS_SHADOW
 } obs_kind_t;
 
 // Flags packed into bee_observation_t.flags.
@@ -47,6 +47,7 @@ typedef enum : uint8_t {
   ANOM_BLE_FLIPPER = 6,  // Flipper Zero: mfg 0x0FBA, or service UUID 0x3081/0x3082/0x3083
   ANOM_BLE_SKIMMER = 7,  // card-skimmer serial module: advertised name HC-03 / HC-05 / HC-06
   ANOM_BLE_FLOCK   = 8,  // Flock Safety ALPR camera: XUNTONG OUI 0x09C8 in mfg data + "TN" serial
+  ANOM_SHADOW      = 9,  // persistence engine: a device shadowing the operator across time+location
 } anom_subtype_t;
 
 typedef struct {
@@ -66,6 +67,9 @@ typedef struct {
     // top-level fields; these two classify it. sources = distinct spoofed transmitter
     // MACs seen in the flood window (1 ≈ targeted, many ≈ band-wide/carpet spoof).
     struct { uint8_t subtype; uint8_t sources; } anom;
+    // OBS_SHADOW: a persistence hit (mod/persist). mac = the shadowing device; rssi = peak.
+    // tier = persist_tier_t; windows/locations = the persistence counts; score = 0..255.
+    struct { uint8_t tier; uint8_t windows; uint8_t locations; uint8_t score; uint32_t first_ms; } shadow;
   };
 } bee_observation_t;
 static_assert(sizeof(bee_observation_t) <= 52, "observation record too large");
@@ -74,25 +78,13 @@ static_assert(sizeof(bee_observation_t) <= 52, "observation record too large");
 typedef struct { uint16_t key; int32_t value; } config_evt_t;   // which key changed
 typedef struct { uint16_t op;  int32_t a, b;  } command_evt_t;  // phone control op
 
-// Deauth fire order (ARCHITECTURE §2.4). Shares TOPIC_COMMAND with command_evt_t: `op`
-// sits at offset 0 in both union arms, so a consumer dispatches on command.op and then
-// reinterprets as deauth when op == CMD_DEAUTH_FIRE. Target is explicit — never auto-filled.
-typedef struct {
-  uint16_t op;            // == CMD_DEAUTH_FIRE
-  uint8_t  bssid[6];      // AP being spoofed (addr2/addr3)
-  uint8_t  client[6];     // victim STA (addr1); FF:FF:FF:FF:FF:FF = broadcast deauth
-  uint8_t  channel;       // channel to burst on
-  uint8_t  count;         // frames to send (clamped to the module's bounded burst)
-} deauth_cmd_t;
-
-// Phone control ops carried in command_evt_t.op (TOPIC_COMMAND).
+// Phone control ops carried in command_evt_t.op (TOPIC_COMMAND). The 0x0020 (deauth fire) and
+// 0x0040/0x0041 (USBEE run/stop) ops were retired with the offensive-capability removal; their
+// values are left unused — do not reassign, to keep the wire vocabulary stable.
 typedef enum : uint16_t {
   CMD_VPET_INTERACT = 0x0010,   // user tapped/pet the bee (ble_bridge → vpet)
-  CMD_DEAUTH_FIRE   = 0x0020,   // explicit deauth order (gated by deauth.test_mode)
   CMD_NETSCAN_START = 0x0030,   // connect to target + port scan (gated by netscan_en)
   CMD_NETSCAN_STOP  = 0x0031,   // abort an in-progress scan, disconnect, resume mesh
-  CMD_USBEE_RUN    = 0x0040,   // run the loaded DuckyScript (gated by usbee_arm + HID build)
-  CMD_USBEE_STOP   = 0x0041,   // abort an in-progress payload
 } command_op_t;
 
 // ---- Netscan status (mod/netscan → ble_bridge → phone) ----------------------
@@ -168,7 +160,6 @@ typedef struct {
     bee_observation_t obs;
     config_evt_t      config;
     command_evt_t     command;
-    deauth_cmd_t      deauth;
     vpet_evt_t        vpet;
     netscan_status_t  ns_status;
     blob_handle_t     blob;

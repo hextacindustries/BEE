@@ -5,6 +5,8 @@
 #include "mod/persist/persist_classify.h"
 #include "mod/persist/persist_table.h"
 #include "mod/persist/persist_location.h"
+#include "proto/tlv.h"
+#include <cstring>
 
 void setUp() {}
 void tearDown() {}
@@ -80,6 +82,37 @@ static void test_disjoint_aps_new_location() {
   TEST_ASSERT_NOT_EQUAL(a, b); // moved => new location id
 }
 
+// ---- Task 5: TLV_SHADOW wire round-trip -------------------------------------
+static void test_shadow_tlv_roundtrip() {
+  bee_observation_t o;
+  memset(&o, 0, sizeof(o));
+  o.kind = OBS_SHADOW;
+  o.rssi = -41;
+  uint8_t mac[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF};
+  memcpy(o.mac, mac, 6);
+  o.shadow.tier = TIER_TRACKER;
+  o.shadow.windows = 4;
+  o.shadow.locations = 2;
+  o.shadow.score = 200;
+  o.shadow.first_ms = 123456;
+  uint8_t buf[64];
+  uint16_t n = tlv_encode_obs(&o, buf, sizeof(buf));
+  TEST_ASSERT_GREATER_THAN_UINT16(0, n);
+  bee_observation_t r;
+  memset(&r, 0, sizeof(r));
+  bool produced = false;
+  uint16_t consumed = tlv_decode_obs(buf, n, &r, &produced);
+  TEST_ASSERT_EQUAL_UINT16(n, consumed);
+  TEST_ASSERT_TRUE(produced);
+  TEST_ASSERT_EQUAL_UINT8(OBS_SHADOW, r.kind);
+  TEST_ASSERT_EQUAL_INT8(-41, r.rssi);
+  TEST_ASSERT_EQUAL_UINT8(TIER_TRACKER, r.shadow.tier);
+  TEST_ASSERT_EQUAL_UINT8(4, r.shadow.windows);
+  TEST_ASSERT_EQUAL_UINT8(2, r.shadow.locations);
+  TEST_ASSERT_EQUAL_UINT8(200, r.shadow.score);
+  TEST_ASSERT_EQUAL_UINT32(123456, r.shadow.first_ms);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_harness_alive);
@@ -93,5 +126,6 @@ int main(int, char**) {
   RUN_TEST(test_windows_span_time);
   RUN_TEST(test_same_aps_keep_location);
   RUN_TEST(test_disjoint_aps_new_location);
+  RUN_TEST(test_shadow_tlv_roundtrip);
   return UNITY_END();
 }

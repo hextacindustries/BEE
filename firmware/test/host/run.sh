@@ -14,8 +14,10 @@ if [ -z "$GXX" ]; then
 fi
 if [ -z "$GXX" ]; then echo "ERROR: no g++ found (PATH or WinLibs)"; exit 127; fi
 
-# Pure-logic sources compiled alongside the tests (none exist until Task 1+).
+# Pure-logic sources compiled alongside the tests (none exist until Task 1+). The TLV
+# serializer (proto/tlv.cpp) is host-safe (no ESP deps) so the wire round-trip tests link it.
 PURE=$(ls "$SRC"/mod/persist/*.cpp 2>/dev/null || true)
+[ -f "$SRC/proto/tlv.cpp" ] && PURE="$PURE $SRC/proto/tlv.cpp"
 
 echo "using: $GXX"
 "$GXX" -std=gnu++17 -Wall -Wextra -I "$SRC" -I "$HERE" \

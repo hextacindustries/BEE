@@ -57,6 +57,18 @@ uint16_t tlv_encode_obs(const bee_observation_t* o, uint8_t* buf, uint16_t cap) 
       v[n++] = o->anom.subtype;
       v[n++] = o->anom.sources;
       return put(buf, cap, TLV_ANOM, v, n);
+    case OBS_SHADOW:
+      memcpy(v, o->mac, 6); n = 6;
+      v[n++] = (uint8_t)o->rssi;
+      v[n++] = o->shadow.tier;
+      v[n++] = o->shadow.windows;
+      v[n++] = o->shadow.locations;
+      v[n++] = o->shadow.score;
+      v[n++] = o->shadow.first_ms & 0xFF;          // first_ms u32, little-endian
+      v[n++] = (o->shadow.first_ms >> 8) & 0xFF;
+      v[n++] = (o->shadow.first_ms >> 16) & 0xFF;
+      v[n++] = (o->shadow.first_ms >> 24) & 0xFF;
+      return put(buf, cap, TLV_SHADOW, v, n);
   }
   return 0;
 }
@@ -110,6 +122,18 @@ uint16_t tlv_decode_obs(const uint8_t* buf, uint16_t avail, bee_observation_t* o
         o->anom.subtype = v[10];
         o->anom.sources = v[11];
       }
+      break;
+    case TLV_SHADOW:
+      if (len < 15) return 2 + len;
+      o->kind = OBS_SHADOW;
+      memcpy(o->mac, v, 6);
+      o->rssi = (int8_t)v[6];
+      o->shadow.tier = v[7];
+      o->shadow.windows = v[8];
+      o->shadow.locations = v[9];
+      o->shadow.score = v[10];
+      o->shadow.first_ms = (uint32_t)v[11] | ((uint32_t)v[12] << 8) |
+                           ((uint32_t)v[13] << 16) | ((uint32_t)v[14] << 24);
       break;
     default:
       return 2 + len;                                   // MOOD/STAT/unknown → skip cleanly

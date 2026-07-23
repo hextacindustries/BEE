@@ -20,6 +20,8 @@ typedef enum : uint8_t {
                     //   flags = flood intensity (frames in window); subtype = anom_subtype_t;
                     //   sources = distinct spoofed transmitter MACs seen (attack fingerprint).
                     //   Legacy 8-byte form (mac+flags only) still decodes — extra bytes optional.
+  TLV_SHADOW = 0x07, // mac[6] rssi(i8) tier(u8) windows(u8) locations(u8) score(u8) first_ms(u32 LE)
+                     //   persistence-engine hit (OBS_SHADOW); tier = persist_tier_t, score 0..255.
   TLV_MOOD = 0x10,  // mood(u8) forage(u8) alert(u8) bond(u8) reson(u8) stasis(u8)
   TLV_STAT = 0x11,  // reserved (stats currently fold into TLV_MOOD)
   TLV_ORIGIN = 0x20,  // origin_id(u16) — attribution marker: records that follow in this
