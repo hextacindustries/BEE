@@ -1,0 +1,194 @@
+# PROJECT BEE — Persistence Engine ("Shadow Detection") Design
+
+**Date:** 2026-07-23
+**Status:** Design approved; pending implementation plan
+**Feature:** A device-persistence / counter-surveillance engine that flags devices lingering
+with the operator across **time** and **location** — a self-contained, portable "CYT-lite"
+(Chasing Your Tail) capability.
+
+---
+
+## 1. Purpose & honest scope
+
+Flag devices that persist with the operator across time and place, ranked by a confidence
+that is **tiered by how trustworthy each device's identifier is**. The output is a ranked
+**shadow list** — *"these devices have been with you across N locations over M minutes"* —
+plus a 0–1.0 persistence score per device. It is **never** a binary "you are being followed."
+
+**Reliably detectable (the marketed capability):** dedicated trackers (AirTag / Find My /
+Tile-class) and stable-identifier devices (legacy / IoT / un-randomized gear).
+
+**Explicitly NOT claimed:** reliable detection of a determined human tail carrying a modern
+smartphone. Since ~2020 (iOS 14, Android 8/10) phones randomize WiFi probe-request MACs and
+rotate BLE Resolvable Private Addresses (~15 min), so a passive sniffer's view of a modern
+phone is not a stable identifier. This limitation is stated in the product UI, not buried.
+
+### Positioning context (from market research, 2026-07-23)
+
+- **Reference:** Chasing Your Tail NG (Argelius Labs, MIT-licensed) is a DIY Linux/Kismet
+  stack using WiFi **probe requests** + GPS, with four overlapping 5-minute rolling windows,
+  ~100 m location clustering, and a 0–1.0 persistence score with a device whitelist.
+- **BEE's edge over CYT is polish & portability**, not detection power — a pocketable,
+  no-laptop, clean-UI device. The engine design leans into the standalone-hardware advantage.
+- **Framing is strictly self-protective** ("is a device lingering near *me*"), never
+  target-tracking ("find who is following someone") — the safer legal and reputational posture,
+  matching how AirGuard / Apple Tracker Detect are positioned. Marketing copy that names a
+  third party ("track your ex") is out and needs counsel before any launch claim.
+- Passive receive-only reception of unencrypted probe/advertisement broadcast metadata is a
+  comparatively low legal-risk category (US Wiretap Act public-access exception, *Innovatio*),
+  but state stalking/eavesdropping statutes need a real lawyer before shipping claims.
+
+---
+
+## 2. Architecture — hybrid (BEE core + app enrichment)
+
+The engine follows the existing **sense-on-BEE / aggregate-in-app** split.
+
+### 2.1 BEE firmware — the standalone core (`mod/persist`)
+
+A new module that subscribes to the observation bus and runs a coarse persistence engine
+**on-device, with no phone required** — preserving the standalone-hardware differentiator.
+
+- **Inputs:** `OBS_WIFI_STA` (client/probe-source devices), `OBS_BLE_DEV`, and the existing
+  tracker anomalies from `classify_ble` (`ANOM_BLE_AIRTAG`, etc.).
+- **State:** a rolling presence table in **PSRAM** (Xiao ESP32-S3 has 8 MB), LRU-evicted.
+- **Coarse location:** a periodic snapshot of the currently-visible AP BSSID set (from
+  `wifi_enum`) as a "location fingerprint"; a substantial change (below a Jaccard-similarity
+  threshold) means the operator moved to a new location.
+- **Output:** raises a headless `ANOM_SHADOW` hit when a Tier 1/2 device (see §3) persists
+  across ≥2 AP-fingerprint locations, logged to microSD for standalone history.
+
+### 2.2 App — enrichment (SHADOW tab)
+
+When connected, the app ingests the same stream and adds richer correlation the phone is
+better suited for:
+
+- **GPS-clustered location** (operator's phone location, ~100 m clusters like CYT), when
+  location permission is granted.
+- **Longer history** in a local store (the phone has room), driving finer scoring.
+- **Probe-request fingerprinting** is *reserved* (see §10) — v1 stays on raw identifiers.
+
+---
+
+## 3. Identifier-stability tiers (the confidence engine)
+
+Every tracked device is classified by how trustworthy its identifier is for persistence. This
+is cheap and hard-grounded in the address bits themselves.
+
+| Tier | Meaning | Detection | Treatment |
+|---|---|---|---|
+| **1 — STABLE** | Globally-unique identifier | WiFi MAC with the locally-administered bit (`0x02` of octet 0) **clear** → real OUI; or BLE **public / random-static** address | High confidence — persistence across time+location is a genuine hit |
+| **2 — TRACKER** | Known tracker hardware | Tracker payload signatures already in `classify_ble` (AirTag / Find My / Tile / etc.) | High attention — the rotating address is irrelevant because the *payload* betrays a tracker, and a tracker following you **is** the threat (AirGuard-style reliable core) |
+| **3 — RANDOMIZED** | Rotating / untrustworthy ID | WiFi MAC with `0x02` **set** (locally administered); or BLE **Resolvable/Non-resolvable Private Address** with no tracker signature | Informational only — cannot be tracked reliably across rotation; surfaced quietly, **never a headline alert** |
+
+BLE address type comes from the advertisement's address-type field / the top two bits of the
+address MSB (RPA = `0b01`). WiFi randomization is the locally-administered bit.
+
+---
+
+## 4. Persistence model & scoring
+
+Borrows CYT's proven shape:
+
+- **Time-persistence:** overlapping **rolling time windows** (start with 4 × 5 min) for
+  short-term persistence, plus a longer **reappearance** check (seen again after a gap —
+  stronger signal than continuous presence).
+- **Location-persistence:** count of **distinct vantage points** a device was seen at, unioned
+  across the three location sources — AP-fingerprint sets (firmware), GPS clusters (app), and
+  swarm nodes (a device seen by ≥2 mesh BEEs = ≥2 locations).
+- **Score:** `f(time-persistence, location-persistence, identifier-tier)` → 0–1.0. Tier 3
+  devices are capped low regardless of raw persistence (honesty guard).
+
+---
+
+## 5. Alert model
+
+- A **headline shadow alert** fires only when a **Tier 1 or Tier 2** device crosses thresholds
+  on **both** axes — e.g. **≥3 time windows AND ≥2 distinct locations** (thresholds tunable).
+- **Tier 3** devices accumulate silently into an "ambient" informational list; they never
+  raise a headline (no crying wolf on every passing phone).
+- **Standalone BEE** raises the coarse version (Tier 1/2 across ≥2 AP-fingerprints) headless
+  and logs it; the **app** does the richer multi-source scoring and the full list.
+
+---
+
+## 6. App UI — the `SHADOW` tab
+
+A sixth tab alongside HIVE / SWARM / RECON / CHAT / SETTINGS (its own tab in v1 to ease
+feature testing; may fold into RECON later).
+
+- **Header stat row:** current location label (AP-fingerprint or GPS cluster), # devices
+  tracked, # shadow hits.
+- **Shadow list**, ranked by persistence score. Each row: device label + **tier badge**
+  (STABLE / TRACKER / RANDOMIZED), a score bar, and a one-line summary
+  (`seen 4 windows · 2 locations · peak −41 dBm`). Tier 1/2 on top, colored hot; Tier 3
+  collapsed into a muted "ambient" section (reusing the category-collapse pattern from the
+  Threat Alerts dashboard).
+- **Detail view** (tap a row): first/last seen, the distinct locations, the RSSI trail.
+- **Empty state** states the honest scope: *"Flags trackers and stable devices lingering
+  across places. A modern phone that randomizes its address may not be caught."*
+
+---
+
+## 7. Wire contract (→ protocol-guardian formalizes the bytes)
+
+A shadow hit carries more than the current `OBS_ANOMALY` record holds. Required fields:
+
+- device MAC (6)
+- identifier tier (STABLE / TRACKER / RANDOMIZED)
+- time-persistence (window count)
+- location-persistence (distinct-location count)
+- persistence score (0–255 quantized 0–1.0)
+- first-seen / last-seen timestamps
+- rssi (peak / last)
+
+Implementation options for the record: a dedicated new `OBS_` kind + TLV, or an extended
+anomaly record. **protocol-guardian owns the exact byte layout** and produces the paired
+C++/Dart change list **before** firmware or app code is written — same discipline as every
+other wire change. The existing `swarm` `TLV_ORIGIN` attribution is reused so a peer BEE's
+shadow observations are location-attributable.
+
+---
+
+## 8. Storage & retention
+
+- **Firmware:** rolling presence table in PSRAM (cap ~512–1024 devices, LRU evict); shadow
+  hits appended to a microSD log for standalone history; CYT-style ~14-day local scope ceiling.
+- **App:** its own longer local history store (phone has room), feeding the richer scoring.
+
+---
+
+## 9. Testing
+
+- **Tier classification (unit-level):** feed a globally-unique-OUI MAC vs. a locally-
+  administered (`0x02`-set) MAC vs. a BLE RPA → assert STABLE / RANDOMIZED; feed a tracker
+  payload → TRACKER.
+- **Time-persistence:** a stable-ID BLE beacon left running climbs windows → fires after the
+  threshold.
+- **Location-persistence:** carry the BEE + a stable-ID test device between two AP
+  environments (or inject two AP-fingerprints on the bench) → a device present in both crosses
+  the location threshold. Extend `tools/bee_test_beacon` with a **persistent stable-address
+  mode** (fixed public address, no rotation) for this.
+- **Honesty check:** a randomizing device must **not** produce a headline alert.
+
+---
+
+## 10. Out of scope for v1 (YAGNI)
+
+- Probe-request **fingerprinting** beyond raw MAC (info-element / timing signatures) — it is
+  research-stage; Tier 3 stays informational.
+- Any "identify **who** is following you" / third-party targeting — legal + framing risk.
+- Standalone **LED/buzzer** hardware alert UX beyond a basic flag — the `ANOM_SHADOW` signal
+  is wired; the physical UX is refined in a later pass.
+- 5 GHz WiFi and Bluetooth Classic device coverage — hardware limits of the ESP32-S3; an
+  honest "lite" scope, and a clean upsell story for a future hardware revision.
+
+---
+
+## 11. Open questions for the implementation plan
+
+- Exact scoring formula weights and alert thresholds (tune against the soak-test noise floor).
+- AP-fingerprint Jaccard-similarity threshold for "new location."
+- Whether the app's longer history uses the existing local storage or a new store.
+- Whitelist/"my own devices" suppression (CYT has one) — likely needed to avoid flagging the
+  operator's own phone/watch; scope for v1 vs. fast-follow.
