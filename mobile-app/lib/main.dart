@@ -13,6 +13,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'services/ble_service.dart';
 import 'services/shadow_alerts.dart';
@@ -21,7 +22,12 @@ import 'protocol/msg.dart';
 import 'models/observation.dart';
 import 'screens/shadow_screen.dart';
 
-void main() {
+// Phone-local prefs key for the SETTINGS "DISCREET ALERTS" toggle. Read at startup (below) and
+// written in _SettingsScreenState so the operator's chosen posture survives an app restart
+// instead of silently resetting to "loud" — see _SettingsScreenState's discreet-alerts row.
+const _kDiscreetAlertsPref = 'discreet_alerts';
+
+void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   // Creates the 'bee_shadow' notification channel and requests POST_NOTIFICATIONS up front —
   // without this, onShadow's _notificationsPermitted stays defaulted to true and every real
@@ -29,6 +35,10 @@ void main() {
   // permission denied, or a platform quirk) must never stop the app from starting, so it's
   // fire-and-forget: onShadow already degrades to haptic-only if notifications aren't usable.
   unawaited(ShadowAlerts.instance.init().catchError((_) {}));
+  // Restore the discreet-alerts posture *before* runApp so the SETTINGS switch (and every real
+  // shadow hit) reflects the operator's saved choice from the first frame, not the loud default.
+  final prefs = await SharedPreferences.getInstance();
+  ShadowAlerts.instance.discreet = prefs.getBool(_kDiscreetAlertsPref) ?? false;
   runApp(const QueenApp());
   bee.loadNicknames(); // restore phone-local BEE names ({remoteId -> nickname})
   bee.loadFriends(); // restore paired-peer cache (nicknames + keys) for directed messaging
@@ -2698,6 +2708,9 @@ class _SettingsScreenState extends State<_SettingsScreen> {
                 _sectionLabel('DEVICE & CONNECTION'),
                 _deviceCard(context),
                 const SizedBox(height: 18),
+                _sectionLabel('ALERTS'),
+                _alertsCard(),
+                const SizedBox(height: 18),
                 _sectionLabel('ABOUT & DIAGNOSTICS'),
                 _aboutCard(),
                 const SizedBox(height: 18),
@@ -2788,6 +2801,38 @@ class _SettingsScreenState extends State<_SettingsScreen> {
       ],
     ));
   }
+
+  // ---- §1b Alerts -------------------------------------------------------
+  Widget _alertsCard() => _card(Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('DISCREET ALERTS',
+                    style: TextStyle(
+                        color: _text, fontSize: 13, fontWeight: FontWeight.w700)),
+                const SizedBox(height: 4),
+                const Text(
+                    'Vibration only — no sound or screen wake, so reacting to an alert '
+                    'does not tip off a tail.',
+                    style: TextStyle(color: _muted, fontSize: 11, height: 1.4)),
+              ],
+            ),
+          ),
+          const SizedBox(width: 10),
+          Switch(
+            value: ShadowAlerts.instance.discreet,
+            activeThumbColor: _amber,
+            onChanged: (v) async {
+              setState(() => ShadowAlerts.instance.discreet = v);
+              final prefs = await SharedPreferences.getInstance();
+              await prefs.setBool(_kDiscreetAlertsPref, v);
+            },
+          ),
+        ],
+      ));
 
   // ---- §2 About & diagnostics ----------------------------------------------
   Widget _aboutCard() {
