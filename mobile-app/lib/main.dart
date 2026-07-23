@@ -27,6 +27,17 @@ import 'screens/shadow_screen.dart';
 // instead of silently resetting to "loud" — see _SettingsScreenState's discreet-alerts row.
 const _kDiscreetAlertsPref = 'discreet_alerts';
 
+/// Restores the operator's saved discreet-alerts posture from `shared_preferences` into
+/// [ShadowAlerts.instance.discreet]. Factored out of [main] so this startup-restore path has a
+/// test seam: absent this, a refactor that reorders the awaits in `main()` or drops the prefs
+/// read entirely would still compile, analyze clean, and pass the whole suite with zero signal
+/// — silently reverting a fresh launch to loud alerts, the exact failure mode this posture
+/// exists to avoid.
+Future<void> restoreDiscreetPreference() async {
+  final prefs = await SharedPreferences.getInstance();
+  ShadowAlerts.instance.discreet = prefs.getBool(_kDiscreetAlertsPref) ?? false;
+}
+
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   // Creates the 'bee_shadow' notification channel and requests POST_NOTIFICATIONS up front —
@@ -37,8 +48,7 @@ void main() async {
   unawaited(ShadowAlerts.instance.init().catchError((_) {}));
   // Restore the discreet-alerts posture *before* runApp so the SETTINGS switch (and every real
   // shadow hit) reflects the operator's saved choice from the first frame, not the loud default.
-  final prefs = await SharedPreferences.getInstance();
-  ShadowAlerts.instance.discreet = prefs.getBool(_kDiscreetAlertsPref) ?? false;
+  await restoreDiscreetPreference();
   runApp(const QueenApp());
   bee.loadNicknames(); // restore phone-local BEE names ({remoteId -> nickname})
   bee.loadFriends(); // restore paired-peer cache (nicknames + keys) for directed messaging
@@ -2827,8 +2837,15 @@ class _SettingsScreenState extends State<_SettingsScreen> {
             activeThumbColor: _amber,
             onChanged: (v) async {
               setState(() => ShadowAlerts.instance.discreet = v);
-              final prefs = await SharedPreferences.getInstance();
-              await prefs.setBool(_kDiscreetAlertsPref, v);
+              // A failed write must degrade quietly, same posture as ShadowAlerts' own delivery
+              // plumbing: the in-memory flag above is already updated, so this session's
+              // behavior is correct either way — only persistence across a restart is at risk.
+              try {
+                final prefs = await SharedPreferences.getInstance();
+                await prefs.setBool(_kDiscreetAlertsPref, v);
+              } catch (_) {
+                // Swallow — see rationale above.
+              }
             },
           ),
         ],

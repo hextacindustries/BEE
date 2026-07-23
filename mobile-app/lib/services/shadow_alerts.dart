@@ -62,8 +62,10 @@ class ShadowAlerts {
   final FlutterLocalNotificationsPlugin _plugin = FlutterLocalNotificationsPlugin();
 
   /// When true: haptic only, no notification, no sound, no screen wake — so reacting to a
-  /// shadow hit doesn't visibly tip off whoever is doing the shadowing. Wired to a SETTINGS
-  /// toggle in a later task; defaults off (a fresh install should notify like anything else).
+  /// shadow hit doesn't visibly tip off whoever is doing the shadowing. Bound to the "DISCREET
+  /// ALERTS" toggle in SETTINGS (see main.dart's restoreDiscreetPreference and
+  /// _SettingsScreenState's alerts card) and persisted across restarts via shared_preferences;
+  /// defaults off (a fresh install should notify like anything else).
   bool discreet = false;
 
   // MAC -> last time we alerted on it, so a device that's still around doesn't re-buzz the
