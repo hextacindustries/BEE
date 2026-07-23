@@ -4,6 +4,7 @@
 #include "unity_shim.h"
 #include "mod/persist/persist_classify.h"
 #include "mod/persist/persist_table.h"
+#include "mod/persist/persist_location.h"
 
 void setUp() {}
 void tearDown() {}
@@ -60,6 +61,25 @@ static void test_windows_span_time() {
   TEST_ASSERT_EQUAL_UINT8(3, persist_window_count(d, 600000));
 }
 
+// ---- Task 3: AP-fingerprint location ----------------------------------------
+static void test_same_aps_keep_location() {
+  persist_locator_t L;
+  persist_locator_init(&L);
+  uint8_t aps[2][6] = {{1, 1, 1, 1, 1, 1}, {2, 2, 2, 2, 2, 2}};
+  uint8_t a = persist_locator_update(&L, aps, 2);
+  uint8_t b = persist_locator_update(&L, aps, 2);
+  TEST_ASSERT_EQUAL_UINT8(a, b); // unchanged environment => same location id
+}
+static void test_disjoint_aps_new_location() {
+  persist_locator_t L;
+  persist_locator_init(&L);
+  uint8_t aps1[2][6] = {{1, 1, 1, 1, 1, 1}, {2, 2, 2, 2, 2, 2}};
+  uint8_t aps2[2][6] = {{9, 9, 9, 9, 9, 9}, {8, 8, 8, 8, 8, 8}};
+  uint8_t a = persist_locator_update(&L, aps1, 2);
+  uint8_t b = persist_locator_update(&L, aps2, 2);
+  TEST_ASSERT_NOT_EQUAL(a, b); // moved => new location id
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_harness_alive);
@@ -71,5 +91,7 @@ int main(int, char**) {
   RUN_TEST(test_touch_inserts_and_counts_one_window);
   RUN_TEST(test_distinct_locations_accumulate);
   RUN_TEST(test_windows_span_time);
+  RUN_TEST(test_same_aps_keep_location);
+  RUN_TEST(test_disjoint_aps_new_location);
   return UNITY_END();
 }
