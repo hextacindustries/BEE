@@ -13,26 +13,23 @@ extern const bee_module_t mod_wifi_enum;   // mod/wifi_enum
 extern const bee_module_t mod_csi;         // mod/csi
 extern const bee_module_t mod_pcap;        // mod/pcap
 extern const bee_module_t mod_netscan;     // mod/netscan
-extern const bee_module_t mod_deauth;      // mod/deauth
 extern const bee_module_t mod_gossip;      // mod/gossip
 extern const bee_module_t mod_vpet;        // mod/vpet
 extern const bee_module_t mod_ble_bridge;  // mod/ble_bridge
 extern const bee_module_t mod_ble_scan;    // mod/ble_scan
-extern const bee_module_t mod_usbee;      // mod/usbee
+extern const bee_module_t mod_persist;     // mod/persist
 
 static const bee_module_t* const s_modules[] = {
   &mod_wifi_enum,    // producer: AP observations onto the bus
   &mod_csi,          // producer: CSI motion events onto the bus
-  &mod_pcap,         // producer: promiscuous capture → USB-C (exclusive WiFi consumer when armed)
+  &mod_pcap,         // producer: promiscuous capture → microSD (exclusive WiFi consumer when armed)
   &mod_netscan,      // producer: CMD_NETSCAN_START → STA-connect + port scan (mesh suspends)
-  &mod_deauth,       // consumer: CMD_DEAUTH_FIRE → raw-TX burst (hard ethics gate)
   &mod_gossip,       // producer+consumer: bus ↔ swarm (ESP-NOW)
   &mod_vpet,         // consumer: bus → mood/stats (personality + contagion)
   &mod_ble_bridge,   // consumer: bus → phone (Queen link) — starts the shared BLE GATT server
   &mod_ble_scan,     // producer: BLE discoveries — MUST start after ble_bridge (scan brings the
                      // NimBLE host up; starting it before the server registers aborts ble_gatts_start)
-  &mod_usbee,       // consumer: CMD_USBEE_RUN → HID keystroke injection (order-only; the app
-                     // confirms; really types only in Ducky/hid usb.mode, else dry-run)
+  &mod_persist,      // consumer+producer: bus → persistence engine → OBS_SHADOW (shadow detection)
 };
 static const uint8_t s_count = sizeof(s_modules) / sizeof(s_modules[0]);
 

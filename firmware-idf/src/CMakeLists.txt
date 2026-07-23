@@ -7,12 +7,14 @@
 #   main.cpp        -> src/main.cpp                     (app_main instead of setup/loop)
 #   mod/ble_bridge  -> src/mod_idf/ble_bridge_idf.cpp   (IDF NimBLE)   [keeps ble_uuids.h shared]
 #   mod/ble_scan    -> src/mod_idf/ble_scan_idf.cpp     (IDF NimBLE)
-#   mod/usbee       -> src/mod_idf/usbee_idf.cpp        (real esp_tinyusb HID — the payoff)
 # compat/Arduino.h shims the handful of Arduino APIs the shared modules use.
 set(SHARED ${CMAKE_CURRENT_SOURCE_DIR}/../../firmware/src)
 
 # core/, proto/, and the shared modules. main + the NimBLE/USB modules are provided locally
-# (below), not in SHARED, so nothing needs excluding from this glob.
+# (below), not in SHARED, so nothing needs excluding from this glob. NOTE: the glob is evaluated
+# at CMake configure time; a newly-added shared file (e.g. a new mod/) needs a clean/reconfigure
+# (`pio run -t fullclean` or delete .pio/build) to be picked up. CONFIGURE_DEPENDS is NOT usable
+# here — IDF's component-requirements scan runs in script mode, which rejects it.
 file(GLOB_RECURSE shared_srcs ${SHARED}/*.c ${SHARED}/*.cpp)
 
 # Forked/local sources listed EXPLICITLY (not globbed) so the hand-ported files can never be
@@ -23,9 +25,7 @@ set(local_srcs
   ${CMAKE_CURRENT_SOURCE_DIR}/compat/arduino_shim.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/mod_idf/ble_host.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/mod_idf/ble_bridge_idf.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/mod_idf/ble_scan_idf.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/mod_idf/hid_usb.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/mod_idf/usbee_idf.cpp)
+  ${CMAKE_CURRENT_SOURCE_DIR}/mod_idf/ble_scan_idf.cpp)
 
 idf_component_register(
   SRCS ${shared_srcs} ${local_srcs}
@@ -33,7 +33,7 @@ idf_component_register(
   # find #include "core/..." and #include "proto/...".
   INCLUDE_DIRS "." "compat" "${SHARED}"
   REQUIRES nvs_flash esp_wifi esp_event esp_netif esp_timer driver
-           esp_hw_support json mbedtls bt esp_tinyusb
+           esp_hw_support json mbedtls bt
            fatfs sdmmc esp_driver_sdspi   # core/storage: microSD (SPI/FAT)
 )
 

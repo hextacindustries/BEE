@@ -19,6 +19,7 @@ struct persist_dev_t {
   uint8_t  win_mask;     // rolling PERSIST_WINDOWS-window bitmap, bit0 = current window
   uint32_t win_base_ms;  // start time of the current window (bit0)
   int8_t   peak_rssi;
+  uint32_t alerted_ms;   // last time an OBS_SHADOW was emitted for this device (0 = never) — dedup
   bool     used;
 };
 
