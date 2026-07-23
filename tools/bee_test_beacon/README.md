@@ -17,8 +17,15 @@ Signatures are kept in lockstep with `firmware-idf/src/mod_idf/ble_scan_idf.cpp`
 |---|---|---|
 | SKIMMER | complete local name exactly `HC-05` | **CARD SKIMMER** |
 | FLIPPER | manufacturer company ID `0x0FBA` | **FLIPPER ZERO** |
-| AIRTAG  | Apple mfg `0x004C`, payload byte[2] = `0x12` (offline-finding) | **FIND MY TRACKER** |
+| AIRTAG  | Apple mfg `0x004C`, payload byte[2] = `0x12` (offline-finding) | *Find My nearby: N* (ambient) |
 | FLOCK   | XUNTONG mfg `0x09C8`, payload contains `TN` | **FLOCK CAMERA** |
+
+> **AIRTAG is detection-only / ambient, not a threat.** The BEE still detects Apple Find My
+> beacons, but it no longer raises a threat headline for them — it feeds a quiet, approximate
+> "Find My nearby: N" count on the Alerts dashboard instead (addresses rotate, so the count is
+> a rough indicator; the BEE makes no claim to identify a specific tag or tell your own gear
+> from a stranger's). So this beacon exercises **ambient detection**, not a threat alert.
+> SKIMMER / FLIPPER / FLOCK still raise real threat headlines.
 
 By default one board **cycles all four**, ~6 s each. To run several boards as four
 distinct simultaneous "devices," set `#define FIXED_SIG` in `src/main.cpp` to `0..3`
@@ -41,8 +48,9 @@ install **NimBLE-Arduino** (Library Manager, by h2zero, 1.4.x), pick your board,
 
 ## What to watch on the BEE
 
-- **App:** RECON → threats, or SWARM → ACTIVE THREATS / the Alerts dashboard. Each
-  signature should raise its headline above as the beacon cycles.
+- **App:** RECON → threats, or SWARM → ACTIVE THREATS / the Alerts dashboard. Each threat
+  signature (SKIMMER / FLIPPER / FLOCK) should raise its headline above as the beacon cycles;
+  the AIRTAG signature instead bumps the ambient "Find My nearby: N" line on the dashboard.
 - **BEE serial:** `registry: ble_scan {"sniffs":N …}` — the `sniffs` counter ticks up
   when a signature is matched.
 
