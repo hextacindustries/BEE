@@ -112,6 +112,31 @@ class ShadowAlerts {
   static const _serviceChannelId = 'bee_link_service';
   bool _foregroundTaskInitialized = false;
 
+  /// Test seam: is the foreground service currently running. Overridden in tests with a spy
+  /// so start/stop lifecycle logic can be asserted without a platform channel.
+  Future<bool> Function() isRunningService =
+      () => FlutterForegroundTask.isRunningService;
+
+  /// Test seam: start the real foreground service.
+  Future<void> Function({
+    required String notificationTitle,
+    required String notificationText,
+    required void Function() callback,
+  }) startService = ({
+    required notificationTitle,
+    required notificationText,
+    required callback,
+  }) =>
+      FlutterForegroundTask.startService(
+        serviceTypes: const [ForegroundServiceTypes.connectedDevice],
+        notificationTitle: notificationTitle,
+        notificationText: notificationText,
+        callback: callback,
+      );
+
+  /// Test seam: stop the real foreground service.
+  Future<void> Function() stopService = FlutterForegroundTask.stopService;
+
   // FlutterForegroundTask.init() only needs to run once per process (it just stashes the
   // options for the next startService call), so this is separate from ShadowAlerts.init()
   // above and lazily runs the first time a BEE actually connects — a fresh install that
@@ -141,21 +166,31 @@ class ShadowAlerts {
   /// this notification sits in the shade indefinitely, so it must never overclaim what it's
   /// doing. A no-op if the service is already running (e.g. a reconnect).
   Future<void> startBackgroundService() async {
-    _ensureForegroundTaskInitialized();
-    if (await FlutterForegroundTask.isRunningService) return;
-    await FlutterForegroundTask.startService(
-      serviceTypes: const [ForegroundServiceTypes.connectedDevice],
-      notificationTitle: 'BEE',
-      notificationText: 'BEE is watching',
-      callback: _beeLinkServiceStart,
-    );
+    // A plugin failure here must degrade quietly — same posture as onShadow's delivery
+    // plumbing below. Losing the foreground service is a background-delivery regression,
+    // not a reason to crash the app the operator is actively using.
+    try {
+      _ensureForegroundTaskInitialized();
+      if (await isRunningService()) return;
+      await startService(
+        notificationTitle: 'BEE',
+        notificationText: 'BEE is watching',
+        callback: _beeLinkServiceStart,
+      );
+    } catch (_) {
+      // Swallow — see rationale above.
+    }
   }
 
   /// Stop the foreground service. Called by BleService on disconnect — both the operator
   /// tapping disconnect and the link dropping on its own. A no-op if it isn't running.
   Future<void> stopBackgroundService() async {
-    if (!await FlutterForegroundTask.isRunningService) return;
-    await FlutterForegroundTask.stopService();
+    try {
+      if (!await isRunningService()) return;
+      await stopService();
+    } catch (_) {
+      // Swallow — see startBackgroundService rationale.
+    }
   }
 
   Future<void> init() async {

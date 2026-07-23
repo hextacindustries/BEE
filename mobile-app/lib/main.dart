@@ -15,12 +15,20 @@ import 'package:qr_flutter/qr_flutter.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
 import 'services/ble_service.dart';
+import 'services/shadow_alerts.dart';
 import 'protocol/wire.dart';
 import 'protocol/msg.dart';
 import 'models/observation.dart';
 import 'screens/shadow_screen.dart';
 
 void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  // Creates the 'bee_shadow' notification channel and requests POST_NOTIFICATIONS up front —
+  // without this, onShadow's _notificationsPermitted stays defaulted to true and every real
+  // shadow hit attempts show() against a channel that was never created. A failure here (e.g.
+  // permission denied, or a platform quirk) must never stop the app from starting, so it's
+  // fire-and-forget: onShadow already degrades to haptic-only if notifications aren't usable.
+  unawaited(ShadowAlerts.instance.init().catchError((_) {}));
   runApp(const QueenApp());
   bee.loadNicknames(); // restore phone-local BEE names ({remoteId -> nickname})
   bee.loadFriends(); // restore paired-peer cache (nicknames + keys) for directed messaging

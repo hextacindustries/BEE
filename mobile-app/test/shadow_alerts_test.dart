@@ -120,4 +120,57 @@ void main() {
       expect(notified, isEmpty);
     });
   });
+
+  group('background service lifecycle', () {
+    late bool running;
+    late int startCalls;
+    late int stopCalls;
+
+    setUp(() {
+      running = false;
+      startCalls = 0;
+      stopCalls = 0;
+      alerts.isRunningService = () async => running;
+      alerts.startService = ({
+        required notificationTitle,
+        required notificationText,
+        required callback,
+      }) async {
+        startCalls++;
+        running = true;
+      };
+      alerts.stopService = () async {
+        stopCalls++;
+        running = false;
+      };
+    });
+
+    test('start when not running actually starts', () async {
+      await alerts.startBackgroundService();
+
+      expect(startCalls, 1);
+      expect(running, isTrue);
+    });
+
+    test('a second start while running does not double-start', () async {
+      await alerts.startBackgroundService();
+      await alerts.startBackgroundService();
+
+      expect(startCalls, 1, reason: 'already running — must not start again');
+    });
+
+    test('stop when running stops', () async {
+      await alerts.startBackgroundService();
+      await alerts.stopBackgroundService();
+
+      expect(stopCalls, 1);
+      expect(running, isFalse);
+    });
+
+    test('stop when not running is a no-op', () async {
+      await alerts.stopBackgroundService();
+
+      expect(stopCalls, 0);
+    });
+  });
 }
