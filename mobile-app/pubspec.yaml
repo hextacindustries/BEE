@@ -46,6 +46,7 @@ dependencies:
   # open-source giveaway's license posture (same reason flutter_blue_plus is pinned to 1.x).
   qr_flutter: ^4.1.0        # render this BEE's Identity as a pairing QR
   mobile_scanner: ^7.4.0    # scan a peer BEE's Identity QR (camera; needs the perms below)
+  flutter_local_notifications: ^22.1.0
 
 dev_dependencies:
   flutter_test:

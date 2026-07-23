@@ -1,4 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Shadow alerts (ShadowAlerts, services/shadow_alerts.dart): local notification +
+         haptic when the persistence engine flags a device as following the operator. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.VIBRATE"/>
+
     <!-- BLE (flutter_blue_plus). Android 12+ uses the runtime BLUETOOTH_SCAN/CONNECT
          permissions; neverForLocation lets us skip location on 12+ since we don't derive
          location from BLE. The maxSdkVersion legacy perms cover Android 6–11. -->
