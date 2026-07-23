@@ -3,6 +3,7 @@
 // plan append their tests here and add RUN_TEST lines in main().
 #include "unity_shim.h"
 #include "mod/persist/persist_classify.h"
+#include "mod/persist/persist_table.h"
 
 void setUp() {}
 void tearDown() {}
@@ -31,6 +32,34 @@ static void test_ble_rpa_no_tracker_is_random() {
   TEST_ASSERT_EQUAL_UINT8(TIER_RANDOMIZED, persist_classify_ble(a, false));
 }
 
+// ---- Task 2: rolling presence table + persistence math ----------------------
+static persist_dev_t g_slots[8];
+static void reset_table() { persist_table_init(g_slots, 8); }
+
+static void test_touch_inserts_and_counts_one_window() {
+  reset_table();
+  uint8_t m[6] = {1, 2, 3, 4, 5, 6};
+  persist_dev_t* d = persist_table_touch(m, TIER_STABLE, /*loc*/ 0, -40, 1000);
+  TEST_ASSERT_NOT_NULL(d);
+  TEST_ASSERT_EQUAL_UINT8(1, persist_window_count(d, 1000));
+  TEST_ASSERT_EQUAL_UINT8(1, persist_location_count(d)); // loc 0 set
+}
+static void test_distinct_locations_accumulate() {
+  reset_table();
+  uint8_t m[6] = {1, 2, 3, 4, 5, 6};
+  persist_table_touch(m, TIER_STABLE, 0, -40, 1000);
+  persist_dev_t* d = persist_table_touch(m, TIER_STABLE, 3, -40, 2000);
+  TEST_ASSERT_EQUAL_UINT8(2, persist_location_count(d)); // loc 0 and loc 3
+}
+static void test_windows_span_time() {
+  reset_table();
+  uint8_t m[6] = {1, 2, 3, 4, 5, 6};
+  persist_table_touch(m, TIER_STABLE, 0, -40, 0);
+  persist_table_touch(m, TIER_STABLE, 0, -40, 300000);           // +5 min -> 2nd window
+  persist_dev_t* d = persist_table_touch(m, TIER_STABLE, 0, -40, 600000); // +10 min -> 3rd
+  TEST_ASSERT_EQUAL_UINT8(3, persist_window_count(d, 600000));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_harness_alive);
@@ -39,5 +68,8 @@ int main(int, char**) {
   RUN_TEST(test_ble_tracker_beats_random_address);
   RUN_TEST(test_ble_public_is_stable);
   RUN_TEST(test_ble_rpa_no_tracker_is_random);
+  RUN_TEST(test_touch_inserts_and_counts_one_window);
+  RUN_TEST(test_distinct_locations_accumulate);
+  RUN_TEST(test_windows_span_time);
   return UNITY_END();
 }
