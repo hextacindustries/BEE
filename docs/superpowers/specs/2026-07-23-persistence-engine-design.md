@@ -105,8 +105,10 @@ Borrows CYT's proven shape:
 
 - A **headline shadow alert** fires only when a **Tier 1 or Tier 2** device crosses thresholds
   on **both** axes — e.g. **≥3 time windows AND ≥2 distinct locations** (thresholds tunable).
-- **Tier 3** devices accumulate silently into an "ambient" informational list; they never
-  raise a headline (no crying wolf on every passing phone).
+- **Tier 3** devices are never surfaced as a list — a rotating identifier can't be deduplicated
+  or counted meaningfully, so an "ambient device count" would just churn and mislead. Tier 3
+  exists purely to **suppress**: it's the honesty guard that keeps a randomized address from
+  ever raising a headline (no crying wolf on every passing phone).
 - **Standalone BEE** raises the coarse version (Tier 1/2 across ≥2 AP-fingerprints) headless
   and logs it; the **app** does the richer multi-source scoring and the full list.
 
@@ -141,9 +143,10 @@ testing).
   tracked, # shadow hits.
 - **Shadow list**, ranked by persistence score. Each row: device label + **tier badge**
   (STABLE / TRACKER / RANDOMIZED), a score bar, and a one-line summary
-  (`seen 4 windows · 2 locations · peak −41 dBm`). Tier 1/2 on top, colored hot; Tier 3
-  collapsed into a muted "ambient" section (reusing the category-collapse pattern from the
-  Threat Alerts dashboard).
+  (`seen 4 windows · 2 locations · peak −41 dBm`). Only Tier 1/2 headline devices are ever
+  listed. Tier 3 (randomized) devices are **not** shown — rotating identifiers can't be
+  deduplicated or counted meaningfully, so there is no honest "ambient" list to show; Tier 3
+  exists only to keep those devices out of the headline list, not to display them.
 - **Detail view** (tap a row): first/last seen, the distinct locations, the RSSI trail.
 - **Empty state** states the honest scope: *"Flags trackers and stable devices lingering
   across places. A modern phone that randomizes its address may not be caught."*

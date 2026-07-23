@@ -55,12 +55,16 @@ class ShadowScreen extends StatelessWidget {
             );
           }
 
-          // Headline = tier-flagged (stable/tracker) devices, worth surfacing individually.
-          // Everything else is tier-3 ambient noise, collapsed behind one expandable header.
+          // The firmware only ever emits stable/tracker tier shadow records (a randomized
+          // record early-returns before publishing, and rotating identifiers couldn't be
+          // deduped or counted meaningfully as an "ambient" list anyway — see the persistence
+          // engine spec). This filter is therefore belt-and-suspenders, not load-bearing: it's
+          // the honesty guard against a future/corrupt record decoding to the randomized tier
+          // and headlining when it must not. Keep it even though there is no longer an ambient
+          // partition to route the filtered-out devices into.
           final headline = shadows.where((o) => o.shadowIsHeadline).toList()
             ..sort((a, b) => (b.shadowScore ?? 0).compareTo(a.shadowScore ?? 0));
-          final ambient = shadows.where((o) => !o.shadowIsHeadline).toList();
-          final peak = shadows.fold<int>(
+          final peak = headline.fold<int>(
               0, (m, o) => (o.shadowScore ?? 0) > m ? (o.shadowScore ?? 0) : m);
 
           return ListView(
@@ -68,16 +72,13 @@ class ShadowScreen extends StatelessWidget {
             children: [
               Row(
                 children: [
-                  Expanded(child: _summary('TRACKED', '${shadows.length}', _text)),
-                  const SizedBox(width: 10),
-                  Expanded(child: _summary('HEADLINE', '${headline.length}', _red)),
+                  Expanded(child: _summary('TRACKED', '${headline.length}', _text)),
                   const SizedBox(width: 10),
                   Expanded(child: _summary('PEAK', '$peak', _amber)),
                 ],
               ),
               const SizedBox(height: 16),
               for (final o in headline) _ShadowCard(o),
-              if (ambient.isNotEmpty) _AmbientSection(ambient),
             ],
           );
         },
@@ -209,81 +210,4 @@ class _ShadowCard extends StatelessWidget {
             style: TextStyle(
                 fontSize: 8, letterSpacing: 0.8, fontWeight: FontWeight.w700, color: c)),
       );
-}
-
-// Tier-3 (randomized) rows collapsed behind one muted expandable header — reuses the collapse
-// pattern from _AlertsDashboard._categoryCard in main.dart, but this section owns its own tiny
-// bit of expand/collapse state, kept local so ShadowScreen itself can stay a StatelessWidget.
-class _AmbientSection extends StatefulWidget {
-  final List<Observation> ambient;
-  const _AmbientSection(this.ambient);
-
-  @override
-  State<_AmbientSection> createState() => _AmbientSectionState();
-}
-
-class _AmbientSectionState extends State<_AmbientSection> {
-  bool _open = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final entries = widget.ambient;
-    return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      decoration: BoxDecoration(
-        color: _panel,
-        border: Border.all(color: _border),
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          InkWell(
-            onTap: () => setState(() => _open = !_open),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(13, 11, 11, 11),
-              child: Row(
-                children: [
-                  Text('AMBIENT (RANDOMIZED) ×${entries.length}',
-                      style: const TextStyle(
-                          fontSize: 10.5,
-                          letterSpacing: 0.8,
-                          fontWeight: FontWeight.w700,
-                          color: _muted)),
-                  const Spacer(),
-                  Icon(_open ? Icons.expand_less : Icons.expand_more,
-                      size: 18, color: _muted),
-                ],
-              ),
-            ),
-          ),
-          if (_open)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
-              child: Column(
-                children: [
-                  for (final o in entries)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 4),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Text(o.macString,
-                                style: const TextStyle(
-                                    fontSize: 10.5,
-                                    color: _muted,
-                                    fontFeatures: [FontFeature.tabularFigures()])),
-                          ),
-                          Text('${o.rssi} dBm',
-                              style: const TextStyle(fontSize: 10.5, color: _muted)),
-                        ],
-                      ),
-                    ),
-                ],
-              ),
-            ),
-        ],
-      ),
-    );
-  }
 }
