@@ -194,8 +194,9 @@ void main() {
       expect(airtag.anomKind, AnomSubtype.bleAirtag);
       expect(airtag.anomIsBle, isTrue);
       expect(airtag.anomIsFlood, isFalse);
-      expect(airtag.anomHeadline, 'FIND MY TRACKER');
-      expect(airtag.anomIsHot, isFalse); // privacy warning, not a red alert
+      expect(airtag.anomHeadline, 'FIND MY DEVICE'); // ambient, not a tracker threat
+      expect(airtag.anomBadge, 'nearby');
+      expect(airtag.anomIsHot, isFalse); // ambient, never a red alert
 
       expect(bleAnom(6).anomHeadline, 'FLIPPER ZERO');
       expect(bleAnom(6).anomBadge, 'ble gear');

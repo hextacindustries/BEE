@@ -161,7 +161,7 @@ class Observation {
       case AnomSubtype.multiSsid:
         return 'MULTI-SSID / KARMA';
       case AnomSubtype.bleAirtag:
-        return 'FIND MY TRACKER';
+        return 'FIND MY DEVICE'; // ambient presence, not a tracker threat — see anomBadge
       case AnomSubtype.bleFlipper:
         return 'FLIPPER ZERO';
       case AnomSubtype.bleSkimmer:
@@ -187,7 +187,7 @@ class Observation {
       case AnomSubtype.multiSsid:
         return '$anomIntensity ssids';
       case AnomSubtype.bleAirtag:
-        return 'ble tracker';
+        return 'nearby';
       case AnomSubtype.bleFlipper:
         return 'ble gear';
       case AnomSubtype.bleSkimmer:
