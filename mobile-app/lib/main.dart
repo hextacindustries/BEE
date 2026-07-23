@@ -18,6 +18,7 @@ import 'services/ble_service.dart';
 import 'protocol/wire.dart';
 import 'protocol/msg.dart';
 import 'models/observation.dart';
+import 'screens/shadow_screen.dart';
 
 void main() {
   runApp(const QueenApp());
@@ -364,6 +365,7 @@ class _ConnectedShellState extends State<_ConnectedShell> {
     final body = switch (tab) {
       0 => _HiveScreen(onOpenTasks: () => setState(() => _tab = 2)),
       1 => _SwarmScreen(),
+      3 => const ShadowScreen(),
       4 => _ChatScreen(),
       5 => _SettingsScreen(),
       _ => _NetworkScreen(),
@@ -470,6 +472,7 @@ class _BottomNav extends StatelessWidget {
           item('HIVE', 0),
           item('SWARM', 1, live: connected),
           item('RECON', 2, live: connected),
+          item('SHADOW', 3, live: connected),
           item('CHAT', 4, live: connected),
           item('SETTINGS', 5),
         ],
