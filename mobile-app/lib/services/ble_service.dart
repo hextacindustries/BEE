@@ -176,6 +176,24 @@ class BleService extends ChangeNotifier {
     if (_alerts.length > _alertCap) _alerts.removeRange(0, _alerts.length - _alertCap);
   }
 
+  // Apple Find My devices are detection-only/ambient (they rotate their address and can't be
+  // correlated or attributed), so they never enter the threat-alert stream. We keep a short-TTL
+  // map of the addresses seen so the dashboard can show an approximate nearby-count.
+  static const _findMyTtl = Duration(minutes: 2);
+  final Map<String, DateTime> _findMy = {};
+
+  /// Approximate count of Apple Find My devices seen within [_findMyTtl]. Reaps stale entries on
+  /// read. Approximate by nature: a single device rotates its address, so it can be over-counted.
+  int get findMyNearby {
+    final cut = now().subtract(_findMyTtl);
+    _findMy.removeWhere((_, t) => t.isBefore(cut));
+    return _findMy.length;
+  }
+
+  /// Clock seam so presence/TTL are testable without real time. Defaults to wall-clock.
+  @visibleForTesting
+  DateTime Function() now = DateTime.now;
+
   // Swarm members heard through the mesh, attributed by origin_id (TLV_ORIGIN).
   final Map<int, PeerState> _peers = {};
   List<PeerState> get peers =>
@@ -359,6 +377,7 @@ class BleService extends ChangeNotifier {
     _obs.clear();
     _peers.clear();
     _alerts.clear();
+    _findMy.clear();
     _threads.clear(); // conversations are session-scoped (no on-phone history store yet)
     _outbox.clear();
     myIdentity = null;
@@ -455,21 +474,7 @@ class BleService extends ChangeNotifier {
       return;
     }
     for (final o in res.batch.observations) {
-      if (o.kind == ObsKind.shadow) {
-        _shadows[o.macString] = o;
-        ShadowAlerts.instance.onShadow(o);
-        continue; // shadows live in their own table, not the scan tables or alert log
-      }
-      if (o.isPeer) {
-        final p = _peers.putIfAbsent(o.originId, () => PeerState(o.originId));
-        p.obs['${o.kind.name}:${o.macString}'] = o;
-        p.recordCount++;
-        p.lastSeen = DateTime.now();
-      } else {
-        _obs['${o.kind.name}:${o.macString}'] = o;
-      }
-      if (o.kind == ObsKind.anomaly) _logAlert(o); // history survives MAC-dedup (local + peer)
-      if (o.kind == ObsKind.csiEvent) _recordMotion(o); // trip the CSI motion wire
+      ingest(o);
     }
     for (final v in res.batch.vpets) {
       // Peer moods are attributed to their origin; origin-0 (rare here) refreshes the ring.
@@ -482,6 +487,34 @@ class BleService extends ChangeNotifier {
       }
     }
     notifyListeners();
+  }
+
+  /// Route one observation from the scan stream. Exposed for tests; production drives it from
+  /// [_onScanStream]. Shadows go to their own table; Find My anomalies feed the ambient
+  /// nearby-count; every other anomaly lands in the threat-alert log.
+  @visibleForTesting
+  void ingest(Observation o) {
+    if (o.kind == ObsKind.shadow) {
+      _shadows[o.macString] = o;
+      ShadowAlerts.instance.onShadow(o);
+      return; // shadows live in their own table, not the scan tables or alert log
+    }
+    if (o.isPeer) {
+      final p = _peers.putIfAbsent(o.originId, () => PeerState(o.originId));
+      p.obs['${o.kind.name}:${o.macString}'] = o;
+      p.recordCount++;
+      p.lastSeen = DateTime.now();
+    } else {
+      _obs['${o.kind.name}:${o.macString}'] = o;
+    }
+    if (o.kind == ObsKind.anomaly) {
+      if (o.anomKind == AnomSubtype.bleAirtag) {
+        _findMy[o.macString] = now(); // ambient presence, never a threat alert
+      } else {
+        _logAlert(o); // history survives MAC-dedup (local + peer)
+      }
+    }
+    if (o.kind == ObsKind.csiEvent) _recordMotion(o); // trip the CSI motion wire
   }
 
   void _onVpetStats(Uint8List b) {
