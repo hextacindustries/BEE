@@ -15,6 +15,7 @@ import '../protocol/chunk.dart';
 import '../protocol/wire.dart';
 import '../protocol/msg.dart';
 import '../models/observation.dart';
+import 'shadow_alerts.dart';
 
 enum LinkState { idle, scanning, connecting, connected, disconnected }
 
@@ -160,6 +161,15 @@ class BleService extends ChangeNotifier {
   static const _alertCap = 250;
   final List<AlertEntry> _alerts = [];
   List<AlertEntry> get alerts => List.unmodifiable(_alerts);
+
+  // Shadow hits deduped by device MAC — unlike the append-only alert log, a shadowing device
+  // is ONE row whose score/counters climb as it re-alerts. Newest-first on read.
+  final Map<String, Observation> _shadows = {};
+  List<Observation> get shadows {
+    final v = _shadows.values.toList();
+    v.sort((a, b) => (b.shadowScore ?? 0).compareTo(a.shadowScore ?? 0));
+    return List.unmodifiable(v);
+  }
 
   void _logAlert(Observation o) {
     _alerts.add(AlertEntry(o));
@@ -436,6 +446,11 @@ class BleService extends ChangeNotifier {
       return;
     }
     for (final o in res.batch.observations) {
+      if (o.kind == ObsKind.shadow) {
+        _shadows[o.macString] = o;
+        ShadowAlerts.instance.onShadow(o);
+        continue; // shadows live in their own table, not the scan tables or alert log
+      }
       if (o.isPeer) {
         final p = _peers.putIfAbsent(o.originId, () => PeerState(o.originId));
         p.obs['${o.kind.name}:${o.macString}'] = o;
