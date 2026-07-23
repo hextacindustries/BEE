@@ -22,7 +22,6 @@ import 'models/observation.dart';
 void main() {
   runApp(const QueenApp());
   bee.loadNicknames(); // restore phone-local BEE names ({remoteId -> nickname})
-  bee.loadSkipFireConfirm(); // restore the expert "skip fire confirmations" preference
   bee.loadFriends(); // restore paired-peer cache (nicknames + keys) for directed messaging
 }
 
@@ -159,9 +158,7 @@ Future<void> _netscanPicker(BuildContext context, Observation ap) async {
                 style: const TextStyle(fontSize: 10.5, color: Colors.white38)),
             const SizedBox(height: 12),
             const Text(
-              '⚠️ The BEE leaves the swarm to join this network, then scans the LAN. '
-              'The passphrase is sent over the bonded (encrypted) BLE link — still, only '
-              'scan a network you own.',
+              '⚠️ The BEE joins this network to scan it. Only scan a network you own.',
               style: TextStyle(fontSize: 11, color: Colors.white54),
             ),
           ],
@@ -222,74 +219,111 @@ class HomeScreen extends StatelessWidget {
   const HomeScreen({super.key});
   @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: bee,
-      builder: (context, _) {
-        // NOT const: both branches read the mutable global `bee`.
-        return bee.link == LinkState.connected ? _ConnectedShell() : _PreConnect();
-      },
-    );
+    // The shell is always the home now — HIVE (the Queen) is visible with or without a linked
+    // BEE. Picking/scanning happens in the HIVE lower panel (_BeePickerPanel), not a lockout page.
+    return ListenableBuilder(listenable: bee, builder: (context, _) => _ConnectedShell());
   }
 }
 
-// ---- pre-connect: scan for + list discovered BEEs ---------------------------
-class _PreConnect extends StatelessWidget {
-  _PreConnect();
+// ---- BEE picker: the lower-half panel on HIVE when no BEE is linked ----------
+// Auto-scans while disconnected; lists discovered BEEs (tap to connect). Themed for the HIVE
+// backdrop rather than the plain Material list the old pre-connect page used.
+class _BeePickerPanel extends StatelessWidget {
+  _BeePickerPanel();
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: Text('🐝 Queen  ·  ${bee.link.name}'),
-        backgroundColor: Colors.transparent,
+    final scanning = bee.link == LinkState.scanning;
+    final connecting = bee.link == LinkState.connecting;
+    return Container(
+      decoration: const BoxDecoration(
+        color: _panelDark,
+        border: Border(top: BorderSide(color: _border)),
       ),
-      body: _ScanList(),
-      floatingActionButton: FloatingActionButton.extended(
-        backgroundColor: _amber,
-        foregroundColor: _ink,
-        onPressed:
-            bee.link == LinkState.scanning ? bee.stopScan : () => bee.startScan(),
-        label: Text(bee.link == LinkState.scanning ? 'Stop' : 'Scan'),
-        icon: const Icon(Icons.radar),
-      ),
-    );
-  }
-}
-
-class _ScanList extends StatelessWidget {
-  _ScanList();
-  @override
-  Widget build(BuildContext context) {
-    if (bee.found.isEmpty) {
-      return Center(
-        child: Text(
-          bee.link == LinkState.scanning
-              ? 'Scanning for BEEs…'
-              : 'Tap Scan to find BEEs',
-          style: const TextStyle(color: Colors.white54),
-        ),
-      );
-    }
-    return ListView(
-      children: [
-        for (final b in bee.found)
-          ListTile(
-            leading: const Text('🐝', style: TextStyle(fontSize: 24)),
-            title: Text(bee.labelFor(b.id, advName: b.advName)),
-            subtitle: Text(b.id),
-            trailing: Row(
-              mainAxisSize: MainAxisSize.min,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 10, 6),
+            child: Row(
               children: [
-                Text('${b.rssi} dBm'),
-                IconButton(
-                  icon: const Icon(Icons.edit, size: 18),
-                  tooltip: 'Rename',
-                  onPressed: () => _renameBee(context, b.id, bee.nicknameFor(b.id)),
-                ),
+                const Text('SELECT A BEE',
+                    style: TextStyle(
+                        fontSize: 10.5, letterSpacing: 1.5, color: _muted)),
+                const SizedBox(width: 8),
+                if (scanning)
+                  const SizedBox(
+                      width: 11,
+                      height: 11,
+                      child: CircularProgressIndicator(strokeWidth: 1.6, color: _amber)),
+                const Spacer(),
+                if (!connecting)
+                  TextButton.icon(
+                    onPressed: scanning ? bee.stopScan : () => bee.startScan(),
+                    icon: Icon(scanning ? Icons.stop : Icons.radar, size: 16, color: _amber),
+                    label: Text(scanning ? 'Stop' : 'Scan',
+                        style: const TextStyle(color: _amber, fontSize: 12)),
+                  ),
               ],
             ),
-            onTap: () => bee.connect(b.device, advName: b.advName),
           ),
-      ],
+          Expanded(
+            child: connecting
+                ? Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const SizedBox(
+                            width: 26,
+                            height: 26,
+                            child: CircularProgressIndicator(
+                                strokeWidth: 2.2, color: _amber)),
+                        const SizedBox(height: 14),
+                        Text('Connecting to ${bee.connectedLabel}…',
+                            style: const TextStyle(color: _text, fontSize: 13)),
+                        const SizedBox(height: 4),
+                        const Text('bonding on first connect can take a few seconds',
+                            style: TextStyle(color: _muted, fontSize: 10.5)),
+                      ],
+                    ),
+                  )
+                : bee.found.isEmpty
+                    ? Center(
+                        child: Text(
+                          scanning ? 'Scanning for BEEs…' : 'No BEEs found — tap Scan',
+                          style: const TextStyle(color: _muted, fontSize: 12),
+                        ),
+                      )
+                    : ListView(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        children: [
+                          for (final b in bee.found)
+                            ListTile(
+                              leading: const Icon(Icons.hexagon_outlined,
+                                  color: _amber, size: 22),
+                              title: Text(bee.labelFor(b.id, advName: b.advName),
+                                  style: const TextStyle(color: _text, fontSize: 13)),
+                              subtitle: Text(b.id,
+                                  style: const TextStyle(color: _muted, fontSize: 10.5)),
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text('${b.rssi} dBm',
+                                      style: const TextStyle(color: _muted, fontSize: 11)),
+                                  IconButton(
+                                    icon: const Icon(Icons.edit, size: 16, color: _dim),
+                                    tooltip: 'Rename',
+                                    onPressed: () =>
+                                        _renameBee(context, b.id, bee.nicknameFor(b.id)),
+                                  ),
+                                ],
+                              ),
+                              onTap: () => bee.connect(b.device, advName: b.advName),
+                            ),
+                        ],
+                      ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -322,11 +356,16 @@ class _ConnectedShellState extends State<_ConnectedShell> {
 
   @override
   Widget build(BuildContext context) {
-    final body = switch (_tab) {
+    // Without a linked BEE only HIVE (0) + SETTINGS (5) are meaningful; the recon/offensive/chat
+    // tabs need a live device, so they grey out. If we were on one and the BEE dropped, fall back
+    // to HIVE rather than render an empty tab.
+    final connected = bee.link == LinkState.connected;
+    final tab = (!connected && _tab != 0 && _tab != 5) ? 0 : _tab;
+    final body = switch (tab) {
       0 => _HiveScreen(onOpenTasks: () => setState(() => _tab = 2)),
       1 => _SwarmScreen(),
-      3 => _StingerScreen(),
       4 => _ChatScreen(),
+      5 => _SettingsScreen(),
       _ => _NetworkScreen(),
     };
     return Scaffold(
@@ -347,9 +386,10 @@ class _ConnectedShellState extends State<_ConnectedShell> {
               right: 0,
               bottom: 0,
               child: _BottomNav(
-                index: _tab,
+                index: tab,
+                connected: connected,
                 onLive: (i) => setState(() => _tab = i),
-                onOffline: () => _flashToast('MODULE OFFLINE — NOT YET FLASHED'),
+                onOffline: () => _flashToast('CONNECT A BEE FIRST'),
               ),
             ),
           ],
@@ -381,10 +421,14 @@ class _Toast extends StatelessWidget {
 
 class _BottomNav extends StatelessWidget {
   final int index;
+  final bool connected;
   final void Function(int) onLive;
   final VoidCallback onOffline;
   const _BottomNav(
-      {required this.index, required this.onLive, required this.onOffline});
+      {required this.index,
+      required this.connected,
+      required this.onLive,
+      required this.onOffline});
 
   @override
   Widget build(BuildContext context) {
@@ -424,11 +468,10 @@ class _BottomNav extends StatelessWidget {
       child: Row(
         children: [
           item('HIVE', 0),
-          item('SWARM', 1),
-          item('NETWORK', 2),
-          item('STINGER', 3),
-          item('CHAT', 4),
-          item('SETTINGS', 5, live: false),
+          item('SWARM', 1, live: connected),
+          item('RECON', 2, live: connected),
+          item('CHAT', 4, live: connected),
+          item('SETTINGS', 5),
         ],
       ),
     );
@@ -554,77 +597,39 @@ class _HiveScreenState extends State<_HiveScreen>
     super.dispose();
   }
 
+  bool _scanKick = false; // one auto-scan per disconnected session (reset on connect)
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
       listenable: bee,
       builder: (context, _) {
-        final v = bee.vpet;
-        final m = _moodInfo(v?.mood);
-        final peers = bee.peers;
+        final connected = bee.link == LinkState.connected;
+        // No BEE in audience → keep a scan running so the picker populates without a tap. Kick
+        // once per disconnected session; the panel's Scan/Stop button covers manual re-scans.
+        if (!connected) {
+          if (bee.link != LinkState.scanning &&
+              bee.link != LinkState.connecting &&
+              !_scanKick) {
+            _scanKick = true;
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted &&
+                  bee.link != LinkState.connected &&
+                  bee.link != LinkState.scanning &&
+                  bee.link != LinkState.connecting) {
+                bee.startScan().catchError((_) {}); // a scan failure shouldn't bubble
+              }
+            });
+          }
+        } else {
+          _scanKick = false;
+        }
         return Container(
           color: _vpetBg,
           child: Stack(
             children: [
-              // grid-glow backdrop
               const Positioned.fill(child: _VpetBackdrop()),
-              Column(
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 12, 8, 0),
-                    child: _screenHeader(context,
-                        title: 'HIVE',
-                        subtitle:
-                            'QUEEN + ${peers.isEmpty ? "SOLO LINK" : "${peers.length} IN SWARM"}',
-                        renamable: false),
-                  ),
-                  const SizedBox(height: 14),
-                  // 4 stat readouts
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    child: Row(
-                      children: [
-                        _statCell('FORAGE', v?.forage, _green),
-                        _statCell('ALERTNESS', v?.alertness, _amber),
-                        _statCell('BOND', v?.bond, _orange),
-                        _statCell('RESONANCE', v?.resonance, _blue),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  // Queen at centre · linked BEE foreground · mesh peers background
-                  Expanded(
-                    child: AnimatedBuilder(
-                      animation: Listenable.merge([_pulse, _heart]),
-                      builder: (context, _) =>
-                          _hiveScene(m.color, v?.stasis == true, peers, _pulse.value),
-                    ),
-                  ),
-                  // mood label + why
-                  Text(v?.stasis == true ? 'DORMANT' : m.label,
-                      style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: 1,
-                          color: v?.stasis == true ? _slate : m.color)),
-                  const SizedBox(height: 3),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 24),
-                    child: Text(v?.why ?? 'waiting for vpet stats…',
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                            fontSize: 10, color: Color(0xFF8A9578))),
-                  ),
-                  const SizedBox(height: 10),
-                  // care = tap the Queen herself (anti-farmed server-side; this is just a hint)
-                  Text(_petCooling ? 'resting…  ♥' : 'tap the Queen to pet her',
-                      style: TextStyle(
-                          fontSize: 9,
-                          letterSpacing: 0.5,
-                          color: _petCooling ? _orange : const Color(0xFF6E7860))),
-                  const SizedBox(height: 16),
-                ],
-              ),
+              connected ? _connectedColumn(context) : _disconnectedColumn(context),
             ],
           ),
         );
@@ -632,33 +637,163 @@ class _HiveScreenState extends State<_HiveScreen>
     );
   }
 
-  Widget _statCell(String label, int? value, Color color) {
+  // Queen + the linked BEE having its audience + mesh peers below (the original HIVE view).
+  Widget _connectedColumn(BuildContext context) {
+    final v = bee.vpet;
+    final m = _moodInfo(v?.mood);
+    final peers = bee.peers;
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 8, 0),
+          child: _screenHeader(context,
+              title: 'HIVE',
+              subtitle:
+                  'LINKED BEE · ${peers.isEmpty ? "SOLO" : "${peers.length} PEER${peers.length == 1 ? "" : "S"}"}',
+              renamable: false),
+        ),
+        const SizedBox(height: 12),
+        // Queen at centre · linked BEE foreground · mesh peers background — the focal point
+        Expanded(
+          child: AnimatedBuilder(
+            animation: Listenable.merge([_pulse, _heart]),
+            builder: (context, _) =>
+                _hiveScene(m.color, v?.stasis == true, peers, _pulse.value),
+          ),
+        ),
+        const SizedBox(height: 8),
+        // mood label + why (directly under the Queen scene)
+        Text(v?.stasis == true ? 'DORMANT' : m.label,
+            style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w800,
+                letterSpacing: 1,
+                color: v?.stasis == true ? _slate : m.color)),
+        const SizedBox(height: 3),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24),
+          child: Text(v?.why ?? 'waiting for vpet stats…',
+              textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 10, color: Color(0xFF8A9578))),
+        ),
+        const SizedBox(height: 12),
+        // the four stats anchored at the base as a 2×2 meter grid (each maps 1:1 to a driver)
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Column(
+            children: [
+              Row(children: [
+                Expanded(child: _statMeterCell('FORAGE', v?.forage, _green)),
+                Expanded(child: _statMeterCell('ALERT', v?.alertness, _amber)),
+              ]),
+              Row(children: [
+                Expanded(child: _statMeterCell('BOND', v?.bond, _orange)),
+                Expanded(child: _statMeterCell('RESON', v?.resonance, _blue)),
+              ]),
+            ],
+          ),
+        ),
+        const SizedBox(height: 10),
+        // care = tap the Queen herself (anti-farmed server-side; this is just a hint)
+        Text(_petCooling ? 'resting…  ♥' : 'tap the Queen to pet her',
+            style: TextStyle(
+                fontSize: 9,
+                letterSpacing: 0.5,
+                color: _petCooling ? _orange : const Color(0xFF6E7860))),
+        const SizedBox(height: 16),
+      ],
+    );
+  }
+
+  // No BEE linked: the Queen alone on top, the auto-scanning picker filling the lower half.
+  Widget _disconnectedColumn(BuildContext context) {
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 8, 0),
+          child: _screenHeader(context,
+              title: 'HIVE', subtitle: 'NO BEE LINKED', renamable: false),
+        ),
+        Expanded(
+          child: AnimatedBuilder(
+            animation: _pulse,
+            builder: (context, _) => _idleQueen(_pulse.value),
+          ),
+        ),
+        SizedBox(
+          height: MediaQuery.of(context).size.height * 0.42,
+          child: _BeePickerPanel(),
+        ),
+      ],
+    );
+  }
+
+  // The Queen waiting for an audience — dim slate halo, no petting (no linked BEE to bond with).
+  Widget _idleQueen(double pulse) {
+    return Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        Container(
+          width: 176,
+          height: 176,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            gradient: RadialGradient(colors: [
+              _slate.withValues(alpha: 0.20 + 0.10 * pulse),
+              Colors.transparent,
+            ], stops: const [0.1, 1.0]),
+          ),
+          alignment: Alignment.center,
+          child: Image.asset('assets/jooubachi.png',
+              width: 142,
+              height: 142,
+              filterQuality: FilterQuality.none,
+              fit: BoxFit.contain),
+        ),
+        const SizedBox(height: 12),
+        const Text('Pick a BEE to connect to the swarm',
+            style: TextStyle(fontSize: 12, color: Color(0xFF8A9578))),
+      ],
+    );
+  }
+
+  // One stat as a compact horizontal cell — label · value · thin color-coded meter bar —
+  // for the 2×2 grid at the base of the connected HIVE view (spec layout B).
+  Widget _statMeterCell(String label, int? value, Color color) {
     final v = value ?? 0;
-    return Expanded(
-      child: Column(
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+      child: Row(
         children: [
-          Text('$v',
-              style: TextStyle(
-                  fontSize: 18, fontWeight: FontWeight.w800, color: color)),
-          const SizedBox(height: 3),
-          // thin fill bar
-          Container(
-            height: 3,
-            margin: const EdgeInsets.symmetric(horizontal: 6),
-            decoration: BoxDecoration(
-                color: _border, borderRadius: BorderRadius.circular(2)),
-            child: FractionallySizedBox(
-              alignment: Alignment.centerLeft,
-              widthFactor: (v / 100).clamp(0, 1).toDouble(),
-              child: Container(
-                  decoration: BoxDecoration(
-                      color: color, borderRadius: BorderRadius.circular(2))),
+          SizedBox(
+            width: 48,
+            child: Text(label,
+                style: const TextStyle(
+                    fontSize: 8, letterSpacing: 0.5, color: _dim)),
+          ),
+          SizedBox(
+            width: 30, // fits a 3-digit value (100) on one line — do not shrink
+            child: Text('$v',
+                textAlign: TextAlign.right,
+                maxLines: 1,
+                style: TextStyle(
+                    fontSize: 12, fontWeight: FontWeight.w800, color: color)),
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Container(
+              height: 4,
+              decoration: BoxDecoration(
+                  color: _border, borderRadius: BorderRadius.circular(2)),
+              child: FractionallySizedBox(
+                alignment: Alignment.centerLeft,
+                widthFactor: (v / 100).clamp(0, 1).toDouble(),
+                child: Container(
+                    decoration: BoxDecoration(
+                        color: color, borderRadius: BorderRadius.circular(2))),
+              ),
             ),
           ),
-          const SizedBox(height: 4),
-          Text(label,
-              style: const TextStyle(
-                  fontSize: 7.5, letterSpacing: 0.5, color: _dim)),
         ],
       ),
     );
@@ -883,7 +1018,7 @@ class _SwarmScreen extends StatelessWidget {
         ),
         const SizedBox(height: 16),
         _StealthControl(),
-        const SizedBox(height: 18),
+        const SizedBox(height: 16),
         const Text('SWARM NODES',
             style: TextStyle(fontSize: 10.5, letterSpacing: 1, color: _muted)),
         const SizedBox(height: 8),
@@ -1001,6 +1136,8 @@ class _SwarmScreen extends StatelessWidget {
         what = 'CSI motion';
       case ObsKind.anomaly:
         what = '⚠ ${o.anomLabel}${o.channel != 0 ? ' ch${o.channel}' : ''}';
+      case ObsKind.shadow:
+        what = '🎯 ${o.shadowHeadline}';
     }
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),
@@ -1034,8 +1171,17 @@ class _SwarmScreen extends StatelessWidget {
 // scan tables (deduped by MAC), this reads bee.alerts — the append-only history — so a
 // sustained flood shows as the stream of detections it actually is, with the firmware's
 // fingerprint (deauth/disassoc, channel, signal, distinct-source count) per hit.
-class _AlertsDashboard extends StatelessWidget {
+class _AlertsDashboard extends StatefulWidget {
   const _AlertsDashboard();
+  @override
+  State<_AlertsDashboard> createState() => _AlertsDashboardState();
+}
+
+class _AlertsDashboardState extends State<_AlertsDashboard> {
+  // Threat types the operator has expanded to see individual hits. Collapsed by default so a
+  // busy environment reads as a short list of threat *categories*, not an endless scroll of
+  // every repeat — a single nearby MacBook alone fires FIND MY TRACKER nonstop.
+  final Set<AnomSubtype?> _expanded = {};
 
   // Severity tint: rogue APs (Pineapple/KARMA) and band-wide carpet spoofs read hot; a lone
   // pwnagotchi or a single targeted source is cooler.
@@ -1057,21 +1203,37 @@ class _AlertsDashboard extends StatelessWidget {
       body: ListenableBuilder(
         listenable: bee,
         builder: (context, _) {
-          final alerts = bee.alerts.reversed.toList(); // newest first
+          final alerts = bee.alerts;
           if (alerts.isEmpty) {
             return const Center(
               child: Padding(
                 padding: EdgeInsets.all(32),
                 child: Text(
-                  'No threats detected.\n\nThe BEE flags deauth/disassoc floods and sniffs for '
-                  'other gear — pwnagotchis, Pineapples, KARMA/evil-twin APs — automatically '
-                  'as it channel-hops. Alerts land here the moment one is seen.',
+                  'No threats detected.\n\nDeauth floods and rogue gear land here automatically.',
                   textAlign: TextAlign.center,
                   style: TextStyle(fontSize: 11.5, height: 1.6, color: _muted),
                 ),
               ),
             );
           }
+          // Collapse the append-only history into one bucket per threat type, each sorted
+          // newest-first. The dashboard then shows a handful of category cards instead of the
+          // raw stream; tap a card to expand its individual detections.
+          final groups = <AnomSubtype?, List<AlertEntry>>{};
+          for (final a in alerts) {
+            (groups[a.obs.anomKind] ??= []).add(a);
+          }
+          final cats = groups.entries.toList();
+          for (final e in cats) {
+            e.value.sort((x, y) => x.ageSeconds.compareTo(y.ageSeconds));
+          }
+          // Hottest categories on top, then whichever fired most recently.
+          cats.sort((a, b) {
+            final ah = a.value.first.obs.anomIsHot, bh = b.value.first.obs.anomIsHot;
+            if (ah != bh) return ah ? -1 : 1;
+            return a.value.first.ageSeconds.compareTo(b.value.first.ageSeconds);
+          });
+
           final channels = alerts.map((a) => a.obs.channel).toSet()
             ..removeWhere((c) => c == 0);
           // Rogue gear sniffed nearby (pwnagotchi/pineapple/karma) vs deauth-style floods.
@@ -1091,13 +1253,110 @@ class _AlertsDashboard extends StatelessWidget {
                 ],
               ),
               const SizedBox(height: 16),
-              for (final a in alerts) _alertCard(a),
+              for (final e in cats) _categoryCard(e.key, e.value),
             ],
           );
         },
       ),
     );
   }
+
+  // One collapsed row per threat type: count, freshest hit, distinct devices (or channels for
+  // floods), and peak signal — expanding in place to the individual detections. Keeps the
+  // dashboard to a few rows even when one chatty device spams a category.
+  Widget _categoryCard(AnomSubtype? kind, List<AlertEntry> entries) {
+    final rep = entries.first.obs; // most recent hit — representative of the category
+    final tint = _tint(rep);
+    final open = _expanded.contains(kind);
+    final count = entries.length;
+    final distinct = entries.map((e) => e.obs.macString).toSet().length;
+    // Peak = closest (least-negative) non-zero RSSI across the category.
+    int? peak;
+    for (final e in entries) {
+      final r = e.obs.rssi;
+      if (r != 0 && (peak == null || r > peak)) peak = r;
+    }
+    final chans = entries.map((e) => e.obs.channel).toSet()..removeWhere((c) => c == 0);
+    final sub = <String>[
+      'latest ${_age(entries.first.ageSeconds)}',
+      if (rep.anomIsFlood)
+        (chans.isEmpty ? 'flood' : 'ch ${chans.join(' ')}')
+      else
+        '$distinct device${distinct == 1 ? '' : 's'}',
+      if (peak != null) 'peak $peak dBm',
+    ].join('  ·  ');
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      decoration: BoxDecoration(
+        color: _panel,
+        border: Border(left: BorderSide(color: tint, width: 3)),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          InkWell(
+            onTap: () => setState(
+                () => open ? _expanded.remove(kind) : _expanded.add(kind)),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(13, 11, 11, 11),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Text('⚠', style: TextStyle(fontSize: 13)),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(rep.anomHeadline,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: 0.5,
+                                color: tint)),
+                      ),
+                      const SizedBox(width: 7),
+                      _badge(rep.anomBadge, rep.anomIsHot),
+                      const SizedBox(width: 7),
+                      _countPill(count, tint),
+                      const Spacer(),
+                      Icon(open ? Icons.expand_less : Icons.expand_more,
+                          size: 18, color: _muted),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text(sub,
+                      style: const TextStyle(
+                          fontSize: 9.5,
+                          letterSpacing: 0.3,
+                          color: _muted,
+                          fontFeatures: [FontFeature.tabularFigures()])),
+                ],
+              ),
+            ),
+          ),
+          if (open)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 0, 10, 6),
+              child: Column(children: [for (final a in entries) _alertCard(a)]),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _countPill(int n, Color c) => Container(
+        decoration: BoxDecoration(
+          color: c.withValues(alpha: 0.16),
+          borderRadius: BorderRadius.circular(4),
+        ),
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+        child: Text('×$n',
+            style: TextStyle(
+                fontSize: 10, fontWeight: FontWeight.w800, color: c)),
+      );
 
   Widget _summary(String label, String value, Color c) => Container(
         decoration: BoxDecoration(
@@ -1233,12 +1492,17 @@ class _AlertsDashboard extends StatelessWidget {
       );
 }
 
-// Stealth Mode: named beacon-cadence presets. Writes CFG_BEACON_MS (benign, non-gated).
+// Beacon Cadence: named beacon-cadence presets. Writes CFG_BEACON_MS (benign, non-gated).
+// The BEE exposes no cadence readback, so until the operator sets one this reflects the firmware
+// default (Normal, 15 s) — highlighted but NOT written to the BEE on connect (it's already the
+// default; see bee.beaconPreset staying null until a real set).
 class _StealthControl extends StatelessWidget {
   _StealthControl();
   @override
   Widget build(BuildContext context) {
-    final current = bee.beaconPreset;
+    // Display/highlight fall back to Normal when we haven't set (or read) a cadence yet — never
+    // a phantom "default". This is UI-only: no write happens until the operator taps a chip.
+    final effective = bee.beaconPreset ?? StealthPreset.normal;
     return Container(
       decoration: BoxDecoration(
         color: _panel,
@@ -1251,18 +1515,15 @@ class _StealthControl extends StatelessWidget {
         children: [
           Row(
             children: [
-              const Text('STEALTH MODE',
+              const Text('BEACON CADENCE',
                   style:
                       TextStyle(fontSize: 9.5, letterSpacing: 1, color: _muted)),
               const Spacer(),
-              Text(
-                  current == null
-                      ? 'BEACON: default'
-                      : 'BEACON: ${current.label.toUpperCase()}',
+              Text('BEACON: ${effective.label.toUpperCase()}',
                   style: TextStyle(
                       fontSize: 9.5,
                       fontWeight: FontWeight.w700,
-                      color: current == StealthPreset.dark ? _red : _green)),
+                      color: effective == StealthPreset.dark ? _red : _green)),
             ],
           ),
           const SizedBox(height: 8),
@@ -1271,13 +1532,11 @@ class _StealthControl extends StatelessWidget {
             runSpacing: 8,
             children: [
               for (final p in StealthPreset.values)
-                _presetChip(context, p, p == current),
+                _presetChip(context, p, p == effective),
             ],
           ),
           const SizedBox(height: 8),
-          Text(
-              current?.blurb ??
-                  'How often this BEE beacons its presence/mood to the swarm.',
+          Text(effective.blurb,
               style: const TextStyle(fontSize: 9.5, color: _muted, height: 1.4)),
         ],
       ),
@@ -1338,20 +1597,20 @@ class _NetworkScreen extends StatelessWidget {
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 12, 8, 0),
           child: _screenHeader(context,
-              title: 'NETWORK', subtitle: 'THIS BEE // SCANS + CONTROL'),
+              title: 'RECON', subtitle: 'THIS BEE // SCANS + SENSORS'),
         ),
         const SizedBox(height: 8),
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 0, 12, 0),
           child: Column(
             children: [
-              _TelemetryCard(),
-              const SizedBox(height: 8),
               _ControlCard(),
               if (bee.netscanStatus != null) ...[
                 const SizedBox(height: 8),
                 _NetscanStatusCard(),
               ],
+              const SizedBox(height: 8),
+              _SensorsCard(),
             ],
           ),
         ),
@@ -1442,9 +1701,7 @@ class _HostResults extends StatelessWidget {
         child: Padding(
           padding: EdgeInsets.all(28),
           child: Text(
-            'No scan results yet.\n\nPick a WiFi network on the WiFi tab and choose a scan type '
-            '(Full, Ping, or a single-service sweep like HTTP/SSH/RDP) — the BEE joins the '
-            'network, sweeps the LAN, and results land here grouped by host.',
+            'No scan results yet.\n\nPick a WiFi network and run a scan.',
             textAlign: TextAlign.center,
             style: TextStyle(fontSize: 11.5, height: 1.6, color: Colors.white38),
           ),
@@ -1637,132 +1894,117 @@ String _netscanReasonText(NetscanReason r) {
   }
 }
 
-class _TelemetryCard extends StatelessWidget {
-  _TelemetryCard();
+// Thin RECON status line: the live scan/radio channel + a hint pointing at the AP-tap
+// netscan flow (tapping an AP in the WiFi list joins + port-scans it — see _ObsTile /
+// _netscanPicker). A netscan in progress surfaces its own _NetscanStatusCard with a Stop.
+// NOT const (reads the mutable global `bee`; see the file-header note).
+class _ControlCard extends StatelessWidget {
+  _ControlCard();
   @override
   Widget build(BuildContext context) {
-    final m = bee.metrics;
-    final r = bee.radioStatus;
+    final ch = bee.radioStatus?.channel;
     return Card(
       child: Padding(
-        padding: const EdgeInsets.all(12),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         child: Row(
-          mainAxisAlignment: MainAxisAlignment.spaceAround,
           children: [
-            _stat('uptime', m == null ? '—' : '${m.uptimeS}s'),
-            _stat('heap', m == null ? '—' : '${(m.freeHeap / 1024).round()}k'),
-            _stat('drops', m == null ? '—' : '${m.busDrops}'),
-            _stat('radio ch', r == null ? '—' : '${r.channel}'),
-            _stat('crc err', '${bee.chunkCrcErrors}'),
+            const Icon(Icons.wifi_tethering, size: 16, color: _amber),
+            const SizedBox(width: 8),
+            Text('radio ch ${ch?.toString() ?? '—'}',
+                style: const TextStyle(
+                    color: _text, fontSize: 12, fontWeight: FontWeight.w600)),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                'Tap an AP in the list to join + port-scan it.',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(color: _dim),
+              ),
+            ),
           ],
         ),
       ),
     );
   }
-
-  Widget _stat(String label, String value) => Column(
-        children: [
-          Text(value, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
-          Text(label, style: const TextStyle(fontSize: 11, color: Colors.white54)),
-        ],
-      );
 }
 
-// Each action is a single button that toggles start/stop, not an action + a separate
-// stop. NOT const (reads the mutable global `bee`; see the file-header note).
-class _ControlCard extends StatefulWidget {
-  _ControlCard();
-  @override
-  State<_ControlCard> createState() => _ControlCardState();
-}
-
-class _ControlCardState extends State<_ControlCard> {
-  // Netscan run-state is authoritative from the BEE (netscanStatus notifications). The
-  // offensive controls (Deauth / USBEE) moved to their own STINGER tab, behind the arm gate.
+// Recon sensors block (lives on RECON, under the scan status line): PCAP capture arm/disarm,
+// CSI motion tripwire arm/disarm, and the pcap channel picker. Same toggles/commands as before —
+// only the home tab moved (was in Settings). NOT const (reads the mutable global `bee`).
+class _SensorsCard extends StatelessWidget {
+  _SensorsCard();
   @override
   Widget build(BuildContext context) {
-    final scanning = bee.netscanStatus?.inProgress ?? false;
     final capturing = bee.pcapOn;
     final motionArmed = bee.csiOn;
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                _toggle(
-                  running: scanning,
-                  idleLabel: 'Netscan',
-                  runningLabel: 'Stop scan',
-                  idleIcon: Icons.travel_explore,
-                  onTap: () => bee.sendCommand(
-                      scanning ? BeeCommand.netscanStop : BeeCommand.netscanStart),
-                ),
-                _toggle(
-                  running: capturing,
-                  idleLabel: 'Capture',
-                  runningLabel: 'Stop capture',
-                  idleIcon: Icons.fiber_manual_record,
-                  onTap: () => bee.setPcapCapture(!capturing),
-                ),
-                _toggle(
-                  running: motionArmed,
-                  idleLabel: 'Motion',
-                  runningLabel: 'Disarm',
-                  idleIcon: Icons.sensors,
-                  onTap: () => bee.setCsiCapture(!motionArmed),
-                ),
-                _channelPicker(),
-              ],
-            ),
-            const SizedBox(height: 8),
-            if (motionArmed) _MotionBanner(),
-            Text(
-              'PCAP writes a .pcap to the BEE\'s microSD (/pcaps), openable in Wireshark. '
+    return Container(
+      decoration: BoxDecoration(
+        color: _panel,
+        border: Border.all(color: _border),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              _sensorToggle(
+                running: capturing,
+                idleLabel: 'Capture',
+                runningLabel: 'Stop capture',
+                idleIcon: Icons.fiber_manual_record,
+                onTap: () => bee.setPcapCapture(!capturing),
+              ),
+              _sensorToggle(
+                running: motionArmed,
+                idleLabel: 'Motion',
+                runningLabel: 'Disarm',
+                idleIcon: Icons.sensors,
+                onTap: () => bee.setCsiCapture(!motionArmed),
+              ),
+              _channelPicker(),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (motionArmed) _MotionBanner(),
+          const Text(
+              'PCAP writes a .pcap to the BEE’s microSD (/pcaps), openable in Wireshark. '
               'Motion arms the CSI tripwire — passive WiFi motion sensing off nearby beacons.',
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(color: _dim),
-            ),
-          ],
-        ),
+              style: TextStyle(color: _dim, fontSize: 10.5, height: 1.3)),
+        ],
       ),
     );
   }
 
   // Channel to tap. 0 = follow the radio's home channel; 1-13 pin a specific channel.
-  Widget _channelPicker() {
-    return DropdownButton<int>(
-      value: bee.pcapChannel,
-      onChanged: (v) => v == null ? null : bee.setPcapChannel(v),
-      items: [
-        const DropdownMenuItem(value: 0, child: Text('Ch: home')),
-        for (var c = 1; c <= 13; c++)
-          DropdownMenuItem(value: c, child: Text('Ch $c')),
-      ],
-    );
-  }
+  Widget _channelPicker() => DropdownButton<int>(
+        value: bee.pcapChannel,
+        onChanged: (v) => v == null ? null : bee.setPcapChannel(v),
+        items: [
+          const DropdownMenuItem(value: 0, child: Text('Ch: home')),
+          for (var c = 1; c <= 13; c++)
+            DropdownMenuItem(value: c, child: Text('Ch $c')),
+        ],
+      );
 
-  // Idle → filled accent (start); running → red "stop" affordance.
-  Widget _toggle({
+  Widget _sensorToggle({
     required bool running,
     required String idleLabel,
     required String runningLabel,
     required IconData idleIcon,
     required VoidCallback onTap,
-  }) {
-    return FilledButton.icon(
-      style: running
-          ? FilledButton.styleFrom(backgroundColor: _red, foregroundColor: _ink)
-          : null,
-      onPressed: onTap,
-      icon: Icon(running ? Icons.stop : idleIcon, size: 18),
-      label: Text(running ? runningLabel : idleLabel),
-    );
-  }
+  }) =>
+      FilledButton.icon(
+        style: running
+            ? FilledButton.styleFrom(backgroundColor: _red, foregroundColor: _ink)
+            : null,
+        onPressed: onTap,
+        icon: Icon(running ? Icons.stop : idleIcon, size: 18),
+        label: Text(running ? runningLabel : idleLabel),
+      );
 }
 
 // CSI tripwire status line, shown under the controls while Motion is armed. Calm ("armed —
@@ -1805,472 +2047,6 @@ class _MotionBanner extends StatelessWidget {
       ),
     );
   }
-}
-
-// ---- STINGER screen ---------------------------------------------------------
-// The offensive surface: Deauth (real 802.11 TX) + USBEE (HID injection). Both ride BLE as
-// explicit FIRE/RUN orders; the operator is the safety. Before an order goes out the app warns
-// and confirms (unless the operator turned confirmations off on this screen). USBEE only really
-// types when the BEE is in Ducky (hid) USB mode — a deliberate mode switch from this screen that
-// reboots the BEE; in PCAP mode a RUN is an audited dry-run.
-const _broadcastMac = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
-
-class _StingerScreen extends StatefulWidget {
-  _StingerScreen();
-  @override
-  State<_StingerScreen> createState() => _StingerScreenState();
-}
-
-class _StingerScreenState extends State<_StingerScreen> {
-  Observation? _target; // chosen deauth target AP (from the scan tables)
-  int _count = 8; // frames per burst; the firmware hard-caps at 8
-  bool _usbeeRunning = false; // optimistic local toggle (usbee has no status char)
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 8, 0),
-          child: _screenHeader(context,
-              title: 'STINGER', subtitle: 'OFFENSIVE // OPERATOR-ARMED'),
-        ),
-        const SizedBox(height: 8),
-        Expanded(
-          child: ListView(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 20),
-            children: [
-              _usbModeBanner(context),
-              const SizedBox(height: 10),
-              _deauthCard(context),
-              const SizedBox(height: 10),
-              _usbeeCard(context),
-              const SizedBox(height: 12),
-              _confirmToggle(),
-              const SizedBox(height: 12),
-              _footerNote(),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-
-  // ---- USB-mode banner: pick the port personality (PCAP/console vs Ducky/hid) --------
-  // usb.mode is modal and latches at boot, so switching reboots the BEE (link drops, the bonded
-  // BEE reconnects a few seconds later in the new mode). Ducky mode is what makes a RUN type.
-  Widget _usbModeBanner(BuildContext context) {
-    final known = bee.reportsCaps;
-    final ducky = bee.duckyLive;
-    final c = !known ? _muted : (ducky ? _red : _amber);
-    final head = !known
-        ? 'USB MODE UNKNOWN'
-        : (ducky ? 'DUCKY MODE — HID LIVE' : 'PCAP MODE — CAPTURE/CONSOLE');
-    final sub = !known
-        ? "This BEE's firmware doesn't report USB mode."
-        : (ducky
-            ? 'The BEE is a USB keyboard. A RUN below injects real keystrokes into the host it’s plugged into.'
-            : 'USB is capture/console. A RUN below is an audited dry-run (logged, not typed). Switch to Ducky to inject.');
-    return Container(
-      decoration: BoxDecoration(
-        color: c.withValues(alpha: 0.08),
-        border: Border.all(color: c.withValues(alpha: 0.55)),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      padding: const EdgeInsets.fromLTRB(14, 12, 10, 10),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(ducky ? Icons.keyboard : Icons.cable, color: c, size: 22),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(head,
-                        style: TextStyle(
-                            color: c,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: 1.2,
-                            fontSize: 12.5)),
-                    const SizedBox(height: 3),
-                    Text(sub,
-                        style: const TextStyle(
-                            color: _muted, fontSize: 11, height: 1.35)),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.end,
-            children: [
-              Text(ducky ? 'Ducky (HID)' : 'PCAP (CDC)',
-                  style: const TextStyle(color: _dim, fontSize: 11, letterSpacing: 0.5)),
-              Switch(
-                value: ducky,
-                activeColor: _red,
-                onChanged: known ? (v) => _switchUsbMode(context, v) : null,
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _switchUsbMode(BuildContext context, bool ducky) async {
-    final messenger = ScaffoldMessenger.of(context);
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(ducky ? 'Switch to Ducky (HID) mode?' : 'Switch to PCAP mode?'),
-        content: Text(ducky
-            ? 'The BEE will reboot and re-enumerate as a USB keyboard. The BLE link drops and '
-                'reconnects in a few seconds. While plugged into a host, a RUN then injects real '
-                'keystrokes.'
-            : 'The BEE will reboot back to USB capture/console. The BLE link drops and reconnects '
-                'in a few seconds. USBEE RUNs become audited dry-runs again.'),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-          FilledButton(
-              style: FilledButton.styleFrom(
-                  backgroundColor: ducky ? _red : _amber, foregroundColor: _ink),
-              onPressed: () => Navigator.pop(ctx, true),
-              child: Text(ducky ? 'Switch + reboot' : 'Switch')),
-        ],
-      ),
-    );
-    if (ok != true) return;
-    await bee.setUsbMode(ducky: ducky);
-    messenger.showSnackBar(SnackBar(
-        content: Text(ducky
-            ? 'Ducky mode set — BEE rebooting, will reconnect…'
-            : 'PCAP mode set — BEE rebooting, will reconnect…')));
-  }
-
-  // ---- Deauth ---------------------------------------------------------------
-  Widget _deauthCard(BuildContext context) {
-    final t = _target;
-    final canFire = t != null;
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _cardTitle('📡  DEAUTH', 'Disassociate a client from an AP (PoC)'),
-            const SizedBox(height: 12),
-            // target picker
-            InkWell(
-              onTap: () => _pickTarget(context),
-              borderRadius: BorderRadius.circular(8),
-              child: Container(
-                width: double.infinity,
-                decoration: BoxDecoration(
-                  border: Border.all(color: _border),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                child: Row(
-                  children: [
-                    const Icon(Icons.wifi_tethering, size: 18, color: _amber),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: t == null
-                          ? const Text('Choose target AP…',
-                              style: TextStyle(color: _muted, fontSize: 13))
-                          : Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                    (t.ssid?.isNotEmpty ?? false)
-                                        ? t.ssid!
-                                        : '‹hidden network›',
-                                    style: const TextStyle(
-                                        color: _text,
-                                        fontSize: 13,
-                                        fontWeight: FontWeight.w600)),
-                                Text('${t.macString} · ch${t.channel}',
-                                    style: const TextStyle(
-                                        color: _muted, fontSize: 10.5)),
-                              ],
-                            ),
-                    ),
-                    const Icon(Icons.expand_more, size: 18, color: _muted),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(height: 12),
-            // client (broadcast — MVP) + burst size
-            Row(
-              children: [
-                const Text('CLIENT',
-                    style: TextStyle(color: _dim, fontSize: 10, letterSpacing: 1)),
-                const SizedBox(width: 8),
-                const Text('broadcast (all)',
-                    style: TextStyle(color: _muted, fontSize: 11.5)),
-                const Spacer(),
-                const Text('BURST',
-                    style: TextStyle(color: _dim, fontSize: 10, letterSpacing: 1)),
-                const SizedBox(width: 4),
-                Text('$_count',
-                    style: const TextStyle(
-                        color: _text, fontSize: 13, fontWeight: FontWeight.w700)),
-              ],
-            ),
-            Slider(
-              value: _count.toDouble(),
-              min: 1,
-              max: 8,
-              divisions: 7,
-              activeColor: _red,
-              label: '$_count frames',
-              onChanged: (v) => setState(() => _count = v.round()),
-            ),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton.icon(
-                style: FilledButton.styleFrom(
-                    backgroundColor: canFire ? _red : _panel,
-                    foregroundColor: canFire ? _ink : _muted),
-                onPressed: canFire ? () => _fire(context) : null,
-                icon: const Icon(Icons.bolt, size: 18),
-                label: Text(canFire ? 'FIRE' : 'Pick a target'),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Future<void> _pickTarget(BuildContext context) async {
-    final aps = bee.observations
-        .where((o) => o.kind == ObsKind.wifiAp)
-        .toList()
-      ..sort((a, b) => b.rssi.compareTo(a.rssi));
-    if (aps.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text('No APs discovered yet — run a scan on the NETWORK tab.')));
-      return;
-    }
-    final chosen = await showModalBottomSheet<Observation>(
-      context: context,
-      backgroundColor: _panel,
-      shape: const RoundedRectangleBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(16))),
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Padding(
-              padding: EdgeInsets.fromLTRB(16, 14, 16, 6),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text('TARGET AP',
-                    style: TextStyle(
-                        color: _dim, fontSize: 11, letterSpacing: 1.5)),
-              ),
-            ),
-            Flexible(
-              child: ListView(
-                shrinkWrap: true,
-                children: [
-                  for (final o in aps)
-                    ListTile(
-                      dense: true,
-                      leading: const Text('📶'),
-                      title: Text(
-                          (o.ssid?.isNotEmpty ?? false)
-                              ? o.ssid!
-                              : '‹hidden network›',
-                          style: const TextStyle(color: _text, fontSize: 13)),
-                      subtitle: Text('${o.macString} · ch${o.channel}',
-                          style: const TextStyle(color: _muted, fontSize: 10.5)),
-                      trailing: Text('${o.rssi}',
-                          style: const TextStyle(color: _muted)),
-                      onTap: () => Navigator.pop(ctx, o),
-                    ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (chosen != null) setState(() => _target = chosen);
-  }
-
-  Future<void> _fire(BuildContext context) async {
-    final t = _target;
-    if (t == null) return;
-    final messenger = ScaffoldMessenger.of(context);
-    final ssid = (t.ssid?.isNotEmpty ?? false) ? t.ssid! : '‹hidden›';
-    if (!bee.skipFireConfirm) {
-      final ok = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('Fire deauth?'),
-          content: Text(
-              'Send $_count deauth frame(s) to all clients of "$ssid" '
-              '(${t.macString}) on channel ${t.channel}.\n\n'
-              'This is a real RF transmission. Only against networks you are authorised to test.'),
-          actions: [
-            TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('Cancel')),
-            FilledButton(
-                style: FilledButton.styleFrom(backgroundColor: _red, foregroundColor: _ink),
-                onPressed: () => Navigator.pop(ctx, true),
-                child: const Text('FIRE')),
-          ],
-        ),
-      );
-      if (ok != true) return;
-    }
-    await bee.sendDeauthFire(
-      bssid: t.mac,
-      client: _broadcastMac,
-      channel: t.channel,
-      count: _count,
-    );
-    messenger.showSnackBar(SnackBar(
-        content: Text('Deauth order sent → $ssid ch${t.channel} ×$_count')));
-  }
-
-  // ---- USBEE ---------------------------------------------------------------
-  Widget _usbeeCard(BuildContext context) {
-    final live = bee.duckyLive; // Ducky/hid mode → keystrokes really type
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _cardTitle('⌨️  USBEE', 'Run the on-device DuckyScript payload'),
-            const SizedBox(height: 6),
-            Text(
-                live
-                    ? 'Ducky mode is LIVE — a RUN injects real keystrokes into the plugged-in host.'
-                    : 'PCAP mode — a RUN is an audited dry-run (keystrokes logged, not typed). '
-                        'Flip the switch above to Ducky to inject for real.',
-                style: const TextStyle(color: _muted, fontSize: 11, height: 1.35)),
-            const SizedBox(height: 12),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton.icon(
-                style: FilledButton.styleFrom(
-                    backgroundColor: _usbeeRunning ? _red : (live ? _red : _amber),
-                    foregroundColor: _ink),
-                onPressed: () {
-                  if (_usbeeRunning) {
-                    bee.sendCommand(BeeCommand.usbeeStop);
-                    setState(() => _usbeeRunning = false);
-                  } else {
-                    _runUsbee(context);
-                  }
-                },
-                icon: Icon(_usbeeRunning ? Icons.stop : Icons.play_arrow, size: 18),
-                label: Text(_usbeeRunning
-                    ? 'Stop payload'
-                    : (live ? 'RUN payload (live)' : 'RUN payload (dry-run)')),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Future<void> _runUsbee(BuildContext context) async {
-    final live = bee.duckyLive;
-    final messenger = ScaffoldMessenger.of(context);
-    if (!bee.skipFireConfirm) {
-      final ok = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: Text(live ? 'Run payload (LIVE)?' : 'Run payload (dry-run)?'),
-          content: Text(live
-              ? 'The BEE is in Ducky mode. This injects the on-device DuckyScript as real '
-                  'keystrokes into the host it’s plugged into. Only on machines you are authorised to test.'
-              : 'The BEE is in PCAP mode, so this is an audited dry-run — keystrokes are logged, '
-                  'not typed. Switch to Ducky mode to inject for real.'),
-          actions: [
-            TextButton(
-                onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-            FilledButton(
-                style: FilledButton.styleFrom(
-                    backgroundColor: live ? _red : _amber, foregroundColor: _ink),
-                onPressed: () => Navigator.pop(ctx, true),
-                child: Text(live ? 'RUN (live)' : 'RUN (dry-run)')),
-          ],
-        ),
-      );
-      if (ok != true) return;
-    }
-    bee.sendCommand(BeeCommand.usbeeRun);
-    setState(() => _usbeeRunning = true);
-    messenger.showSnackBar(SnackBar(
-        content: Text(live ? 'Payload running (live injection)…' : 'Payload running (dry-run)…')));
-  }
-
-  Widget _cardTitle(String title, String sub) => Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(title,
-              style: const TextStyle(
-                  color: _text,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: 1,
-                  fontSize: 14)),
-          const SizedBox(height: 2),
-          Text(sub, style: const TextStyle(color: _muted, fontSize: 11)),
-        ],
-      );
-
-  // Expert setting: skip the pre-fire confirmation dialogs. Off by default (we warn once).
-  Widget _confirmToggle() => Container(
-        decoration: BoxDecoration(
-          border: Border.all(color: _border),
-          borderRadius: BorderRadius.circular(10),
-        ),
-        padding: const EdgeInsets.fromLTRB(14, 2, 8, 2),
-        child: Row(
-          children: [
-            const Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('Skip fire confirmations',
-                      style: TextStyle(color: _text, fontSize: 12.5, fontWeight: FontWeight.w600)),
-                  Text('Expert: fire deauth / run payloads without the confirm dialog.',
-                      style: TextStyle(color: _muted, fontSize: 10.5, height: 1.3)),
-                ],
-              ),
-            ),
-            Switch(
-              value: bee.skipFireConfirm,
-              activeColor: _red,
-              onChanged: (v) => bee.setSkipFireConfirm(v),
-            ),
-          ],
-        ),
-      );
-
-  Widget _footerNote() => const Padding(
-        padding: EdgeInsets.symmetric(horizontal: 4),
-        child: Text(
-            'You are the safety. Every FIRE/RUN is a deliberate, confirmed order (turn '
-            'confirmations off above once you know the drill). Use only where you have '
-            'authorisation — DEFCON Goons monitor the venue.',
-            style: TextStyle(color: _dim, fontSize: 10.5, height: 1.4)),
-      );
 }
 
 class _ObsTile extends StatelessWidget {
@@ -2316,6 +2092,8 @@ class _ObsTile extends StatelessWidget {
         return '🌊';
       case ObsKind.anomaly:
         return '⚠️';
+      case ObsKind.shadow:
+        return '🎯';
     }
   }
 }
@@ -2324,6 +2102,61 @@ class _ObsTile extends StatelessWidget {
 // Pair two BEEs by QR: each BEE shows its Identity (node_id + X25519 pubkey) as a QR; scanning a
 // peer's QR writes AddFriend to the *connected* BEE so it can derive the pairwise key. The M5 phase
 // turns these friend rows into live conversations; here we establish + list the pairings.
+// This BEE's pairing QR (+ copyable code). Shared by CHAT (pair a peer) and SETTINGS (device card).
+Future<void> _showMyQrDialog(BuildContext context, BeeIdentity id) async {
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      backgroundColor: _panel,
+      title: Text('BEE-${id.nodeId.toRadixString(16).padLeft(4, '0').toUpperCase()}',
+          style: const TextStyle(color: _text, fontSize: 16)),
+      content: SizedBox(
+        width: 280,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            // Hard-bounded white box (QrImageView needs explicit pixel bounds, and the light
+            // quiet-zone lets scanners read it against the dark theme).
+            Container(
+              width: 248,
+              height: 248,
+              alignment: Alignment.center,
+              color: Colors.white,
+              child: QrImageView(
+                data: id.qrEncode(),
+                version: QrVersions.auto,
+                size: 224,
+                gapless: true,
+                backgroundColor: Colors.white,
+                eyeStyle: const QrEyeStyle(eyeShape: QrEyeShape.square, color: Color(0xFF000000)),
+                dataModuleStyle: const QrDataModuleStyle(
+                    dataModuleShape: QrDataModuleShape.square, color: Color(0xFF000000)),
+                errorStateBuilder: (ctx, err) => const Center(
+                  child: Text('QR render failed', style: TextStyle(color: Colors.red, fontSize: 12)),
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            const Text('Have another operator scan this to pair their BEE with this one.',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: _muted, fontSize: 11, height: 1.4)),
+            const SizedBox(height: 8),
+            // Fallback if the camera scan is awkward: the pairing code as copyable text.
+            SelectableText(
+              id.qrEncode(),
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: _dim, fontSize: 10, fontFamily: 'monospace'),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+      ],
+    ),
+  );
+}
+
 class _ChatScreen extends StatelessWidget {
   _ChatScreen();
 
@@ -2395,7 +2228,7 @@ class _ChatScreen extends StatelessWidget {
             ),
           ),
           TextButton.icon(
-            onPressed: id == null ? null : () => _showMyQr(context, id),
+            onPressed: id == null ? null : () => _showMyQrDialog(context, id),
             icon: const Icon(Icons.visibility, size: 18),
             label: const Text('Show QR'),
             style: TextButton.styleFrom(foregroundColor: _amber),
@@ -2523,60 +2356,6 @@ class _ChatScreen extends StatelessWidget {
           : 'Removed ${f.label} · BEE offline, it keeps the key until reconnected'),
     ));
     return true;
-  }
-
-  Future<void> _showMyQr(BuildContext context, BeeIdentity id) async {
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: _panel,
-        title: Text('BEE-${id.nodeId.toRadixString(16).padLeft(4, '0').toUpperCase()}',
-            style: const TextStyle(color: _text, fontSize: 16)),
-        content: SizedBox(
-          width: 280,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              // Hard-bounded white box (QrImageView needs explicit pixel bounds, and the light
-              // quiet-zone lets scanners read it against the dark theme).
-              Container(
-                width: 248,
-                height: 248,
-                alignment: Alignment.center,
-                color: Colors.white,
-                child: QrImageView(
-                  data: id.qrEncode(),
-                  version: QrVersions.auto,
-                  size: 224,
-                  gapless: true,
-                  backgroundColor: Colors.white,
-                  eyeStyle: const QrEyeStyle(eyeShape: QrEyeShape.square, color: Color(0xFF000000)),
-                  dataModuleStyle: const QrDataModuleStyle(
-                      dataModuleShape: QrDataModuleShape.square, color: Color(0xFF000000)),
-                  errorStateBuilder: (ctx, err) => const Center(
-                    child: Text('QR render failed', style: TextStyle(color: Colors.red, fontSize: 12)),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 12),
-              const Text('Have another operator scan this to pair their BEE with this one.',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: _muted, fontSize: 11, height: 1.4)),
-              const SizedBox(height: 8),
-              // Fallback if the camera scan is awkward: the pairing code as copyable text.
-              SelectableText(
-                id.qrEncode(),
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: _dim, fontSize: 10, fontFamily: 'monospace'),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
-        ],
-      ),
-    );
   }
 
   Future<void> _scanAndPair(BuildContext context) async {
@@ -2873,5 +2652,224 @@ class _ConversationPageState extends State<_ConversationPage> {
         ],
       ),
     );
+  }
+}
+
+// ---- SETTINGS screen --------------------------------------------------------
+// App/device meta only: device info + connection, an About readout, and a danger zone. The BEE
+// config knobs moved to where they belong — beacon cadence → SWARM, recon sensors → RECON.
+// NOT const (reads the mutable global `bee`).
+const kAppVersion = '1.0.0'; // keep in sync with pubspec `version:`
+
+class _SettingsScreen extends StatefulWidget {
+  _SettingsScreen();
+  @override
+  State<_SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<_SettingsScreen> {
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: bee,
+      builder: (context, _) => Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 8, 0),
+            child: _screenHeader(context,
+                title: 'SETTINGS', subtitle: 'DEVICE // CONFIG // APP'),
+          ),
+          const SizedBox(height: 8),
+          Expanded(
+            child: ListView(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 24),
+              children: [
+                _sectionLabel('DEVICE & CONNECTION'),
+                _deviceCard(context),
+                const SizedBox(height: 18),
+                _sectionLabel('ABOUT & DIAGNOSTICS'),
+                _aboutCard(),
+                const SizedBox(height: 18),
+                _sectionLabel('DANGER ZONE'),
+                _dangerCard(context),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _sectionLabel(String s) => Padding(
+        padding: const EdgeInsets.only(left: 4, bottom: 8),
+        child: Text(s,
+            style: const TextStyle(
+                fontSize: 10.5, letterSpacing: 1.5, color: _muted)),
+      );
+
+  Widget _card(Widget child) => Container(
+        decoration: BoxDecoration(
+          color: _panel,
+          border: Border.all(color: _border),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        padding: const EdgeInsets.all(14),
+        child: child,
+      );
+
+  // ---- §1 Device & connection ----------------------------------------------
+  Widget _deviceCard(BuildContext context) {
+    final id = bee.myIdentity;
+    final nodeHex = id == null
+        ? '—'
+        : 'BEE-${id.nodeId.toRadixString(16).padLeft(4, '0').toUpperCase()}';
+    final batt = bee.batteryPct;
+    return _card(Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(bee.connectedLabel,
+                      style: const TextStyle(
+                          color: _text, fontSize: 14, fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 2),
+                  Text('$nodeHex${batt == null ? '' : ' · battery $batt%'}',
+                      style: const TextStyle(color: _muted, fontSize: 11)),
+                ],
+              ),
+            ),
+            TextButton.icon(
+              onPressed: bee.connectedId == null
+                  ? null
+                  : () => _renameBee(context, bee.connectedId!,
+                      bee.nicknameFor(bee.connectedId!)),
+              icon: const Icon(Icons.edit, size: 15, color: _amber),
+              label: const Text('Rename',
+                  style: TextStyle(color: _amber, fontSize: 12)),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: id == null ? null : () => _showMyQrDialog(context, id),
+                icon: const Icon(Icons.qr_code_2, size: 18),
+                label: const Text('Show my QR'),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(foregroundColor: _red),
+                onPressed: bee.disconnect,
+                icon: const Icon(Icons.bluetooth_disabled, size: 18),
+                label: const Text('Disconnect'),
+              ),
+            ),
+          ],
+        ),
+      ],
+    ));
+  }
+
+  // ---- §2 About & diagnostics ----------------------------------------------
+  Widget _aboutCard() {
+    const fw = 'pure-IDF · recon';
+    final m = bee.metrics;
+    return _card(Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _aboutRow('App version', kAppVersion),
+        _aboutRow('Firmware', fw),
+        _aboutRow('BLE stack', 'flutter_blue_plus 1.x · BSD'),
+        _aboutRow('Uptime', m == null ? '—' : '${m.uptimeS}s'),
+        _aboutRow('Free heap', m == null ? '—' : '${(m.freeHeap / 1024).round()} KB'),
+        const SizedBox(height: 8),
+        const Text(
+            'Firmware version string isn’t exposed over BLE yet.',
+            style: TextStyle(color: _dim, fontSize: 10, height: 1.4)),
+        const SizedBox(height: 4),
+        const SelectableText('github.com/hextacindustries/BEE',
+            style: TextStyle(color: _dim, fontSize: 10, fontFamily: 'monospace')),
+      ],
+    ));
+  }
+
+  Widget _aboutRow(String k, String v) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 3),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(k, style: const TextStyle(color: _muted, fontSize: 11.5)),
+            Flexible(
+              child: Text(v,
+                  textAlign: TextAlign.right,
+                  style: const TextStyle(color: _text, fontSize: 11.5)),
+            ),
+          ],
+        ),
+      );
+
+  // ---- §3 Danger zone -------------------------------------------------------
+  Widget _dangerCard(BuildContext context) {
+    final n = bee.friends.length;
+    return _card(Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          width: double.infinity,
+          child: OutlinedButton.icon(
+            style: OutlinedButton.styleFrom(
+                foregroundColor: _red, side: const BorderSide(color: _red)),
+            onPressed: n == 0 ? null : () => _confirmUnpairAll(context),
+            icon: const Icon(Icons.link_off, size: 18),
+            label: Text(
+                n == 0 ? 'No swarm friends paired' : 'Unpair all swarm friends ($n)'),
+          ),
+        ),
+        const SizedBox(height: 10),
+        const Text(
+            'Forget BLE bond: this app can’t remove the OS pairing. To fully re-pair, forget '
+            '“BEE-XXXX” in the phone’s Bluetooth settings, then reconnect here.',
+            style: TextStyle(color: _dim, fontSize: 10.5, height: 1.4)),
+      ],
+    ));
+  }
+
+  Future<void> _confirmUnpairAll(BuildContext context) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final friends = List.of(bee.friends);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: _panel,
+        title: const Text('Unpair all friends?',
+            style: TextStyle(color: _text, fontSize: 16)),
+        content: Text(
+            'Removes all ${friends.length} paired BEE(s) from this phone and tells the connected '
+            'BEE to forget their keys. Re-pair anytime by scanning a QR.',
+            style: const TextStyle(color: _muted, fontSize: 13)),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(
+              style: FilledButton.styleFrom(
+                  backgroundColor: _red, foregroundColor: _ink),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('UNPAIR ALL')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    for (final f in friends) {
+      await bee.unpairFriend(f.nodeId);
+    }
+    messenger.showSnackBar(const SnackBar(content: Text('Unpaired all friends')));
   }
 }
