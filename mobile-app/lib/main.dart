@@ -46,7 +46,12 @@ void main() async {
   // shadow hit attempts show() against a channel that was never created. A failure here (e.g.
   // permission denied, or a platform quirk) must never stop the app from starting, so it's
   // fire-and-forget: onShadow already degrades to haptic-only if notifications aren't usable.
-  unawaited(ShadowAlerts.instance.init().catchError((_) {}));
+  // CYT ROLLBACK (DEFCON): the shadow notification channel + POST_NOTIFICATIONS prompt only
+  // exist to serve shadow alerts, which are hidden. The foreground service is independent
+  // (BleService starts it directly) and is unaffected.
+  if (kShadowEnabled) {
+    unawaited(ShadowAlerts.instance.init().catchError((_) {}));
+  }
   // Restore the discreet-alerts posture *before* runApp so the SETTINGS switch (and every real
   // shadow hit) reflects the operator's saved choice from the first frame, not the loud default.
   await restoreDiscreetPreference();
@@ -1248,7 +1253,9 @@ class _AlertsDashboardState extends State<_AlertsDashboard> {
         listenable: bee,
         builder: (context, _) {
           final alerts = bee.alerts;
-          final findMy = _findMyLine(bee.findMyNearby);
+          // CYT ROLLBACK (DEFCON): ambient Find My readout hidden behind kShadowEnabled.
+          final Widget findMy =
+              kShadowEnabled ? _findMyLine(bee.findMyNearby) : const SizedBox.shrink();
           if (alerts.isEmpty) {
             return ListView(
               padding: const EdgeInsets.fromLTRB(14, 12, 14, 20),
@@ -2755,9 +2762,13 @@ class _SettingsScreenState extends State<_SettingsScreen> {
                 _sectionLabel('DEVICE & CONNECTION'),
                 _deviceCard(context),
                 const SizedBox(height: 18),
-                _sectionLabel('ALERTS'),
-                _alertsCard(),
-                const SizedBox(height: 18),
+                // CYT ROLLBACK (DEFCON): the DISCREET ALERTS toggle only gates shadow alert
+                // delivery, which is hidden — so the whole ALERTS section is hidden with it.
+                if (kShadowEnabled) ...[
+                  _sectionLabel('ALERTS'),
+                  _alertsCard(),
+                  const SizedBox(height: 18),
+                ],
                 _sectionLabel('ABOUT & DIAGNOSTICS'),
                 _aboutCard(),
                 const SizedBox(height: 18),
