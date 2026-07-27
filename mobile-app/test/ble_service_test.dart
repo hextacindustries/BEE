@@ -1,9 +1,13 @@
-// Coverage for the Find My ambient-demotion routing in BleService:
-//  - a Find My (bleAirtag) sighting is NOT added to the threat-alert stream;
-//  - it IS counted by findMyNearby;
-//  - a non-Find-My anomaly (Flipper) still lands in the alert stream;
-//  - presence entries older than the TTL drop out of the count.
+// Coverage for BleService.ingest under the DEFCON launch build (kShadowEnabled off):
+//  - a shadow observation is dropped — not stored, no alert;
+//  - a Find My (bleAirtag) sighting is dropped — not counted, and crucially NOT logged as a
+//    threat (it must not fall through to the alert stream);
+//  - a non-Find-My anomaly (Flipper) still lands in the threat stream (flag-independent).
 // Uses the injectable `now` seam and the `ingest` test hook so nothing touches BLE.
+//
+// The Find My "counted ambiently" cases these replaced only hold when kShadowEnabled is true;
+// with the flag a compile-time const false for launch, the shipped contract is that Find My is
+// dropped. See docs/superpowers/specs/2026-07-27-cyt-rollback-defcon-design.md.
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -26,6 +30,22 @@ Observation bleAnom(int subtype) => decodeTlv(
       0,
     ).obs!;
 
+// Build a decoded TLV_SHADOW Observation (type=0x07): mac[6], rssi, tier, windows, locations,
+// score, first_ms(LE u32). tier=2 is tracker (a headline-eligible tier).
+Observation shadowHit() => decodeTlv(
+      Uint8List.fromList([
+        0x07, 15,
+        0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, // mac
+        0xD7, // rssi -41
+        2, // tier = tracker
+        4, // windows
+        2, // locations
+        200, // score
+        0x40, 0xE2, 0x01, 0x00, // first_ms = 123456
+      ]),
+      0,
+    ).obs!;
+
 void main() {
   late BleService bee;
   late DateTime clock;
@@ -36,22 +56,23 @@ void main() {
     bee.now = () => clock;
   });
 
-  test('Find My sighting is counted ambiently, not added to the threat stream', () {
-    bee.ingest(bleAnom(5)); // airtag
-    expect(bee.alerts, isEmpty);
-    expect(bee.findMyNearby, 1);
+  group('CYT rollback: ingest gating (kShadowEnabled off)', () {
+    test('a shadow observation is dropped — not stored, no alert', () {
+      bee.ingest(shadowHit());
+      expect(bee.shadows, isEmpty);
+      expect(bee.alerts, isEmpty);
+    });
+
+    test('a Find My anomaly is dropped — not counted, not logged as a threat', () {
+      bee.ingest(bleAnom(5)); // airtag
+      expect(bee.findMyNearby, 0);
+      expect(bee.alerts, isEmpty);
+    });
   });
 
   test('a non-Find-My anomaly still lands in the threat stream', () {
     bee.ingest(bleAnom(6)); // flipper
     expect(bee.alerts.length, 1);
-    expect(bee.findMyNearby, 0);
-  });
-
-  test('presence entries expire from the count after the TTL', () {
-    bee.ingest(bleAnom(5));
-    expect(bee.findMyNearby, 1);
-    clock = clock.add(const Duration(minutes: 3)); // past the 2-minute TTL
     expect(bee.findMyNearby, 0);
   });
 }

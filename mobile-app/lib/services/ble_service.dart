@@ -16,6 +16,7 @@ import '../protocol/wire.dart';
 import '../protocol/msg.dart';
 import '../models/observation.dart';
 import 'shadow_alerts.dart';
+import '../feature_flags.dart';
 
 enum LinkState { idle, scanning, connecting, connected, disconnected }
 
@@ -241,17 +242,6 @@ class BleService extends ChangeNotifier {
   ({int mode, int channel})? radioStatus;
   int chunkCrcErrors = 0;
 
-  /// Capability/mode flags, read (never set) from the Status characteristic byte 2 (see
-  /// _onStatus): whether deauth is present, and whether the BEE is in Ducky (hid) USB mode so a
-  /// USBEE RUN will really type (else it's an audited dry-run). Firing is authorized by the
-  /// app's confirm dialog, not a flag set here. Null until the first Status notify.
-  ({bool deauthAvail, bool duckyLive})? caps;
-  bool get deauthAvail => caps?.deauthAvail ?? false;
-  /// True when the connected BEE is in Ducky (hid) USB mode — a RUN will inject real keystrokes.
-  bool get duckyLive => caps?.duckyLive ?? false;
-  /// True once the connected firmware reports the 3-byte Status frame (mode flags present).
-  bool get reportsCaps => caps != null;
-
   /// Latest netscan run state/outcome pushed by the BEE (null until the first run,
   /// or after [clearNetscanStatus]). Drives the scan-progress banner in the UI.
   NetscanStatus? netscanStatus;
@@ -306,6 +296,12 @@ class BleService extends ChangeNotifier {
 
   // ---- connect / discover ---------------------------------------------------
   Future<void> connect(BluetoothDevice device, {String advName = ''}) async {
+    // Reflect 'connecting' the instant a BEE is tapped — BEFORE the async stopScan/teardown below —
+    // so the picker shows feedback immediately (no "did my tap do anything?" dead time) and taps
+    // during the attempt are ignored.
+    _device = device;
+    _connectedAdvName = advName;
+    _setLink(LinkState.connecting);
     await stopScan();
 
     // Tear down any prior connection's notification listeners BEFORE re-wiring. flutter_blue_plus'
@@ -321,49 +317,115 @@ class BleService extends ChangeNotifier {
     _command = _config = _netscanTarget = _vpetInteract = null;
     _identity = _addFriend = _removeFriend = _sendMsg = null;
 
-    _device = device;
-    _connectedAdvName = advName;
-    _setLink(LinkState.connecting);
-
+    // Drop any prior drop-detector; we attach the new one ONLY after a confirmed connect (below).
+    // _establish retries the whole bring-up and calls device.disconnect() between attempts; those
+    // transient 'disconnected' events must NOT be observed, or a late one delivered after we reach
+    // 'connected' would bounce the UI straight back to the picker ("connects then shows the connect
+    // screen again").
     _connSub?.cancel();
-    _connSub = device.connectionState.listen((s) {
-      if (s == BluetoothConnectionState.disconnected) {
-        _setLink(LinkState.disconnected);
-        // Background delivery: stop holding connected-device foreground-service priority once
-        // the link is actually gone, whether it dropped on its own or the operator disconnected.
-        unawaited(ShadowAlerts.instance.stopBackgroundService());
-      }
-    });
+    _connSub = null;
 
     try {
-      await device.connect(timeout: const Duration(seconds: 12));
-      // Larger MTU = fewer chunks per scan batch (firmware asks for 247).
-      if (defaultTargetPlatform == TargetPlatform.android) {
-        await device.requestMtu(247);
-        // The BEE gates every control write behind an ENCRYPTED link (WRITE_ENC). Bond up
-        // front so commands/config/WiFi creds never attempt a plaintext write. "Just Works"
-        // pairing is silent (no PIN) for a NoInputNoOutput peripheral; bonds persist both
-        // sides, so this is a no-op on reconnect. iOS bonds transparently on first gated op.
-        try {
-          if (await device.bondState.first != BluetoothBondState.bonded) {
-            await device.createBond();
-          }
-        } catch (e) {
-          debugPrint('bond: $e'); // already bonding / vendor quirk — the write will still elevate
-        }
-      }
-      final services = await device.discoverServices();
-      await _wireNotifications(services);
+      await _establish(device);
       _setLink(LinkState.connected);
       // Background delivery: a shadow alert only reaches the operator if Android hasn't
       // deprioritized the app, which it will within minutes of backgrounding unless a
       // foreground service holds connected-device priority. Start it now that the link is
-      // genuinely up; stopped in the drop-detector above and in disconnect() below.
+      // genuinely up; stopped below (dropped) and in disconnect() (user-initiated).
       unawaited(ShadowAlerts.instance.startBackgroundService());
+      // Now that we're genuinely up, watch for a real drop. A fresh listener replays the CURRENT
+      // state ('connected') first, so it won't self-trip; only a later transition to disconnected
+      // fires. Any stale churn from _establish went to no listener and is gone.
+      _connSub = device.connectionState.listen((s) {
+        if (s == BluetoothConnectionState.disconnected && _link == LinkState.connected) {
+          _setLink(LinkState.disconnected);
+          unawaited(ShadowAlerts.instance.stopBackgroundService());
+        }
+      });
     } catch (e) {
       debugPrint('connect failed: $e');
-      _setLink(LinkState.disconnected);
+      if (_link == LinkState.connecting) _setLink(LinkState.disconnected);
     }
+  }
+
+  // Bring the link up, ENSURE it's bonded/encrypted, then discover + wire. Throws on failure so
+  // connect() lands 'disconnected' honestly instead of a half-open link.
+  Future<void> _establish(BluetoothDevice device) async {
+    // Android commonly fails the FIRST post-idle connection (GATT status 133) or drops the ACL
+    // mid-bond — and the failure usually lands AFTER the raw connect(), in requestMtu/discoverServices.
+    // The old code retried only device.connect(), so a single hiccup in those later steps aborted the
+    // whole tap with no retry — the "first tap fails, second works" symptom. Retry the ENTIRE bring-up,
+    // and disconnect() between attempts so Android hands us a fresh GATT client rather than the stale
+    // 133 one. The labelled boundary stays in the final error so the picker banner names what failed.
+    Object? lastErr;
+    for (int attempt = 1; attempt <= 3; attempt++) {
+      try {
+        await device.connect(timeout: const Duration(seconds: 15));
+        // Larger MTU = fewer chunks per scan batch (firmware asks for 247).
+        if (defaultTargetPlatform == TargetPlatform.android) {
+          try {
+            await device.requestMtu(247);
+          } catch (e) {
+            throw Exception('requestMtu: $e');
+          }
+          await _ensureBonded(device); // throws its own labelled message on failure
+        }
+        final List<BluetoothService> services;
+        try {
+          services = await device.discoverServices();
+        } catch (e) {
+          throw Exception('discoverServices: $e');
+        }
+        await _wireNotifications(services);
+        return; // link fully up
+      } catch (e) {
+        lastErr = e;
+        debugPrint('establish attempt $attempt: $e');
+        // Tear down any half-wired listeners and close the GATT before the next attempt so we don't
+        // stack duplicate subscriptions or reuse the failed client.
+        for (final s in _subs) {
+          s.cancel();
+        }
+        _subs.clear();
+        try {
+          await device.disconnect();
+        } catch (_) {}
+        if (attempt < 3) await Future.delayed(const Duration(milliseconds: 800));
+      }
+    }
+    throw Exception('establish failed after 3 attempts: $lastErr');
+  }
+
+  // The BEE gates EVERY control write behind WRITE_ENC, so the link must be genuinely bonded/
+  // encrypted or config/command writes are silently refused (reads + notifications still work,
+  // which is exactly why an unbonded link *looks* connected — live stats arrive, but nothing you
+  // set takes). We must NOT pretend success on timeout: land a real bond or throw. Repeated app
+  // reinstalls clear the phone's bond while the BEE keeps its keys → a stale mismatch that connects
+  // but can't encrypt; so if bonding won't complete, drop the phone-side bond and pair fresh.
+  Future<void> _ensureBonded(BluetoothDevice device) async {
+    if (await device.bondState.first == BluetoothBondState.bonded) return;
+    for (var attempt = 0; attempt < 2; attempt++) {
+      try {
+        await device.createBond(); // silent Just Works; may surface an OS "Pair?" prompt
+      } catch (e) {
+        debugPrint('createBond: $e'); // already bonding / racing — the wait below decides
+      }
+      final st = await device.bondState
+          .where((b) =>
+              b == BluetoothBondState.bonded || b == BluetoothBondState.none)
+          .first
+          .timeout(const Duration(seconds: 25),
+              onTimeout: () => BluetoothBondState.none);
+      if (st == BluetoothBondState.bonded) return;
+      // Bond failed / was refused (often a stale mismatch): clear it and pair fresh once more.
+      try {
+        await device.removeBond();
+      } catch (e) {
+        debugPrint('removeBond: $e');
+      }
+      await Future.delayed(const Duration(milliseconds: 500));
+    }
+    throw Exception('link not bonded — control writes need an encrypted link');
   }
 
   Future<void> disconnect() async {
@@ -384,7 +446,6 @@ class BleService extends ChangeNotifier {
     _identity = _addFriend = _removeFriend = _sendMsg = null;
     vpet = null;
     beaconPreset = null;
-    caps = null;
     _pcapOn = false;
     _setLink(LinkState.idle);
   }
@@ -495,8 +556,12 @@ class BleService extends ChangeNotifier {
   @visibleForTesting
   void ingest(Observation o) {
     if (o.kind == ObsKind.shadow) {
-      _shadows[o.macString] = o;
-      ShadowAlerts.instance.onShadow(o);
+      // CYT ROLLBACK (DEFCON): shadow detection hidden behind kShadowEnabled. Firmware no
+      // longer emits OBS_SHADOW, but drop defensively so a stray record never surfaces.
+      if (kShadowEnabled) {
+        _shadows[o.macString] = o;
+        ShadowAlerts.instance.onShadow(o);
+      }
       return; // shadows live in their own table, not the scan tables or alert log
     }
     if (o.isPeer) {
@@ -509,7 +574,9 @@ class BleService extends ChangeNotifier {
     }
     if (o.kind == ObsKind.anomaly) {
       if (o.anomKind == AnomSubtype.bleAirtag) {
-        _findMy[o.macString] = now(); // ambient presence, never a threat alert
+        // CYT ROLLBACK (DEFCON): ambient Find My hidden behind kShadowEnabled. When off, drop
+        // it entirely — it must NOT fall through to _logAlert and reappear as a threat.
+        if (kShadowEnabled) _findMy[o.macString] = now();
       } else {
         _logAlert(o); // history survives MAC-dedup (local + peer)
       }
@@ -547,11 +614,6 @@ class BleService extends ChangeNotifier {
   void _onStatus(Uint8List b) {
     if (b.length < 2) return;
     radioStatus = (mode: b[0], channel: b[1]);
-    // Byte 2 (newer firmware) carries capability/mode flags: bit0 deauth present, bit1 Ducky
-    // (hid) mode live — a USBEE RUN will really type when set, else it's a dry-run.
-    if (b.length >= 3) {
-      caps = (deauthAvail: (b[2] & 0x01) != 0, duckyLive: (b[2] & 0x02) != 0);
-    }
     notifyListeners();
   }
 
@@ -594,32 +656,21 @@ class BleService extends ChangeNotifier {
     await _command?.write(buildCommand(cmd, a: a, b: b), withoutResponse: false);
   }
 
-  Future<void> sendDeauthFire({
-    required List<int> bssid,
-    required List<int> client,
-    required int channel,
-    required int count,
-  }) async {
-    await _command?.write(
-      buildDeauthFire(bssid: bssid, client: client, channel: channel, count: count),
-      withoutResponse: false,
-    );
-  }
-
-  /// Write a config key. Rejects the firing gates locally too — ble_bridge would refuse
-  /// them anyway, so we fail fast. usb.mode is NOT a firing gate: it's the modal port selector.
+  /// Write a config key. Rejects any gated key locally too — ble_bridge would refuse it
+  /// anyway, so we fail fast.
   Future<bool> sendConfig(BeeConfigKey key, int value) async {
     if (key.isGatedOverBle) return false;
-    await _config?.write(buildConfig(key, value), withoutResponse: false);
-    return true;
+    final c = _config;
+    if (c == null) return false;
+    try {
+      await c.write(buildConfig(key, value), withoutResponse: false);
+      return true;
+    } catch (e) {
+      // A WRITE_ENC write is refused on an unencrypted link — don't report a phantom success.
+      debugPrint('config write ${key.name}: $e');
+      return false;
+    }
   }
-
-  /// Switch the BEE's USB personality: PCAP/console (cdc) <-> Ducky (hid). This is a modal
-  /// port selector, not a weapon — but it's latched at boot, so the firmware persists it and
-  /// REBOOTS to re-enumerate USB. Expect the link to drop and the bonded BEE to reconnect a few
-  /// seconds later in the new mode. Being in Ducky mode is what makes a USBEE RUN really type.
-  Future<bool> setUsbMode({required bool ducky}) =>
-      sendConfig(BeeConfigKey.usbMode, ducky ? 1 : 0);
 
   // ---- PCAP capture control (writes to the BEE's microSD, not BLE) ------------
   // The BEE writes the capture to a .pcap on its microSD (/pcaps); the phone can't see the frames,
@@ -672,26 +723,6 @@ class BleService extends ChangeNotifier {
     _lastMotionAt = DateTime.now();
     motionCount++;
     lastMotion = o;
-  }
-
-  // ---- expert setting: suppress the pre-fire confirmation dialog --------------
-  // Off by default: the app warns/confirms before every deauth FIRE and USBEE RUN (the ethical
-  // duty to warn). An experienced operator can turn it off to skip the nag on repeated use.
-  static const _skipConfirmKey = 'skipFireConfirm';
-  bool _skipFireConfirm = false;
-  bool get skipFireConfirm => _skipFireConfirm;
-
-  Future<void> loadSkipFireConfirm() async {
-    final prefs = await SharedPreferences.getInstance();
-    _skipFireConfirm = prefs.getBool(_skipConfirmKey) ?? false;
-    notifyListeners();
-  }
-
-  Future<void> setSkipFireConfirm(bool v) async {
-    _skipFireConfirm = v;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(_skipConfirmKey, v);
-    notifyListeners();
   }
 
   /// Whether the connected BEE exposes the netscan-target characteristic (newer firmware).
