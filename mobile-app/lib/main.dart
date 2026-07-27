@@ -21,6 +21,7 @@ import 'protocol/wire.dart';
 import 'protocol/msg.dart';
 import 'models/observation.dart';
 import 'screens/shadow_screen.dart';
+import 'feature_flags.dart';
 
 // Phone-local prefs key for the SETTINGS "DISCREET ALERTS" toggle. Read at startup (below) and
 // written in _SettingsScreenState so the operator's chosen posture survives an app restart
@@ -449,6 +450,18 @@ class _Toast extends StatelessWidget {
   }
 }
 
+// Bottom-nav entries for the current build. SHADOW appears only when the shadow feature is
+// enabled (kShadowEnabled); it is hidden for the DEFCON launch build. The remaining entries
+// keep their original fixed indices so the body switch and re-enabling stay stable.
+List<({String label, int index, bool needsLink})> bottomNavItems() => [
+      (label: 'HIVE', index: 0, needsLink: false),
+      (label: 'SWARM', index: 1, needsLink: true),
+      (label: 'RECON', index: 2, needsLink: true),
+      if (kShadowEnabled) (label: 'SHADOW', index: 3, needsLink: true),
+      (label: 'CHAT', index: 4, needsLink: true),
+      (label: 'SETTINGS', index: 5, needsLink: false),
+    ];
+
 class _BottomNav extends StatelessWidget {
   final int index;
   final bool connected;
@@ -497,12 +510,8 @@ class _BottomNav extends StatelessWidget {
       ),
       child: Row(
         children: [
-          item('HIVE', 0),
-          item('SWARM', 1, live: connected),
-          item('RECON', 2, live: connected),
-          item('SHADOW', 3, live: connected),
-          item('CHAT', 4, live: connected),
-          item('SETTINGS', 5),
+          for (final e in bottomNavItems())
+            item(e.label, e.index, live: e.needsLink ? connected : true),
         ],
       ),
     );
