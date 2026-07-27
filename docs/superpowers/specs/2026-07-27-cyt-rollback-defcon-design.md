@@ -39,10 +39,12 @@ them to the UI later, so this is a *hide behind a flag*, not an excision.
 - The shadow-specific half of `ShadowAlerts` (`onShadow`, notification channel, discreet
   logic) and all shadow-related Dart tests.
 
-**Note — NOT part of this rollback:** the deauth / HID / USBee removal that shares commit
-`dbe8bd6` in history is a *separate* recon-only-surface effort and stays removed. This spec
-does not touch it. (Flagged here because a naive `git revert` of the CYT commits would
-resurrect that code — do not do that.)
+**Note — NOT part of this rollback:** the deauth / HID / USBee removal happens to share
+commit `dbe8bd6` in history, but it is unrelated to CYT — it was stripped under time
+pressure to unblock progress, not as a principled decision, and this spec neither restores
+nor re-removes it. It stays as-is for now. (Flagged only for the mechanical trap: a naive
+`git revert` of the CYT commits would also resurrect that code — so roll back CYT by the
+flag mechanism above, not by reverting `dbe8bd6`.)
 
 ---
 
