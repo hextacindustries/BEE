@@ -157,6 +157,11 @@ class BleService extends ChangeNotifier {
   final Map<String, Observation> _obs = {}; // this BEE's own scans, keyed "kind:mac"
   List<Observation> get observations => _obs.values.toList();
 
+  // Wall-clock last-seen per local observation, keyed "kind:mac" (same key as [_obs]).
+  // Display-only — dedup/ordering on the wire use per-origin seq, never this.
+  final Map<String, DateTime> _seenAt = {};
+  DateTime? seenAt(String key) => _seenAt[key];
+
   // Append-only alert history for the Alerts dashboard (see AlertEntry). Capped ring so a
   // sustained flood can't grow it without bound; newest last.
   static const _alertCap = 250;
@@ -211,6 +216,68 @@ class BleService extends ChangeNotifier {
   BleService() {
     _peerReaper =
         Timer.periodic(const Duration(seconds: 3), (_) => _reapPeers());
+    unawaited(_loadPins());
+  }
+
+  // ---- phone-local pin store (survives Clear History, persisted across reconnect) -----
+  static const _pinsPrefsKey = 'recon_pins_v1';
+  final Map<String, PinnedObs> _pins = {};
+
+  Future<void> _loadPins() async {
+    final p = await SharedPreferences.getInstance();
+    final raw = p.getString(_pinsPrefsKey);
+    if (raw == null) return;
+    for (final e in (jsonDecode(raw) as List)) {
+      final po = PinnedObs.fromJson(e as Map<String, dynamic>);
+      _pins[po.key] = po;
+    }
+    notifyListeners();
+  }
+
+  Future<void> _savePins() async {
+    final p = await SharedPreferences.getInstance();
+    await p.setString(_pinsPrefsKey, jsonEncode(_pins.values.map((e) => e.toJson()).toList()));
+  }
+
+  bool isPinned(String key) => _pins.containsKey(key);
+  List<PinnedObs> pinnedFor(ObsKind k) =>
+      _pins.values.where((p) => p.kindIndex == k.index).toList();
+
+  Future<void> pin(Observation o) async {
+    final key = '${o.kind.name}:${o.macString}';
+    final label = o.ssid?.isNotEmpty == true ? o.ssid! : (o.name ?? o.macString);
+    final seen = _seenAt[key] ?? now();
+    _pins[key] = PinnedObs(
+        key, o.kind.index, label, o.rssi, now().millisecondsSinceEpoch, seen.millisecondsSinceEpoch);
+    await _savePins();
+    notifyListeners();
+  }
+
+  Future<void> unpin(String key) async {
+    _pins.remove(key);
+    await _savePins();
+    notifyListeners();
+  }
+
+  // ---- clear-history commands -------------------------------------------------
+  /// Tell the BEE to clear its AP/STA history, then drop the live wifi entries. A pinned
+  /// entry's metadata survives independently in the pin store ([isPinned]/[pinnedFor]) —
+  /// this only clears the working scan-table view.
+  Future<void> clearWifiHistory() async {
+    await sendCommand(BeeCommand.clearAps);
+    _obs.removeWhere((k, o) => o.kind == ObsKind.wifiAp || o.kind == ObsKind.wifiSta);
+    _seenAt.removeWhere((k, _) => k.startsWith('wifiAp:') || k.startsWith('wifiSta:'));
+    notifyListeners();
+  }
+
+  /// Tell the BEE to clear its BLE device history, then drop the live BLE entries. A pinned
+  /// entry's metadata survives independently in the pin store ([isPinned]/[pinnedFor]) —
+  /// this only clears the working scan-table view.
+  Future<void> clearBleHistory() async {
+    await sendCommand(BeeCommand.clearBle);
+    _obs.removeWhere((k, o) => o.kind == ObsKind.bleDev);
+    _seenAt.removeWhere((k, _) => k.startsWith('bleDev:'));
+    notifyListeners();
   }
 
   /// Drop peers gone silent past [peerExpiry]. Runs on a timer because a BEE going
@@ -437,6 +504,7 @@ class BleService extends ChangeNotifier {
     await _device?.disconnect();
     _device = null;
     _obs.clear();
+    _seenAt.clear();
     _peers.clear();
     _alerts.clear();
     _findMy.clear();
@@ -570,7 +638,9 @@ class BleService extends ChangeNotifier {
       p.recordCount++;
       p.lastSeen = DateTime.now();
     } else {
-      _obs['${o.kind.name}:${o.macString}'] = o;
+      final key = '${o.kind.name}:${o.macString}';
+      _obs[key] = o;
+      _seenAt[key] = now().subtract(Duration(seconds: o.ageSeconds));
     }
     if (o.kind == ObsKind.anomaly) {
       if (o.anomKind == AnomSubtype.bleAirtag) {

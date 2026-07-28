@@ -11,6 +11,7 @@
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:bee_queen/models/observation.dart';
 import 'package:bee_queen/protocol/tlv.dart';
 import 'package:bee_queen/services/ble_service.dart';
@@ -51,6 +52,7 @@ void main() {
   late DateTime clock;
 
   setUp(() {
+    SharedPreferences.setMockInitialValues({});
     bee = BleService();
     clock = DateTime(2026, 1, 1, 12, 0, 0);
     bee.now = () => clock;
@@ -74,5 +76,27 @@ void main() {
     bee.ingest(bleAnom(6)); // flipper
     expect(bee.alerts.length, 1);
     expect(bee.findMyNearby, 0);
+  });
+
+  test('ingest records last-seen from ageSeconds', () {
+    final o = Observation(kind: ObsKind.wifiAp, mac: Uint8List.fromList([1, 2, 3, 4, 5, 6]),
+        rssi: -40, ssid: 'x', ageSeconds: 30, active: false);
+    bee.ingest(o);
+    final seen = bee.seenAt('wifiAp:01:02:03:04:05:06')!;
+    expect(clock.difference(seen).inSeconds, greaterThanOrEqualTo(29));
+  });
+
+  test('clearWifiHistory drops non-pinned wifi, keeps pinned + ble', () async {
+    final ap = Observation(kind: ObsKind.wifiAp, mac: Uint8List.fromList([1, 2, 3, 4, 5, 6]), ssid: 'a');
+    final ap2 = Observation(kind: ObsKind.wifiAp, mac: Uint8List.fromList([7, 7, 7, 7, 7, 7]), ssid: 'b');
+    final ble = Observation(kind: ObsKind.bleDev, mac: Uint8List.fromList([9, 9, 9, 9, 9, 9]));
+    bee.ingest(ap);
+    bee.ingest(ap2);
+    bee.ingest(ble);
+    await bee.pin(ap);
+    await bee.clearWifiHistory();
+    expect(bee.observations.where((o) => o.kind == ObsKind.wifiAp).length, 0);
+    expect(bee.isPinned('wifiAp:01:02:03:04:05:06'), true);
+    expect(bee.observations.any((o) => o.kind == ObsKind.bleDev), true);
   });
 }

@@ -277,6 +277,22 @@ class Observation {
   }
 }
 
+/// A phone-local "pinned" observation: survives Clear History regardless of kind. Persisted
+/// to shared_preferences by BleService (recon_pins_v1), not part of the wire protocol.
+class PinnedObs {
+  final String key;
+  final int kindIndex;
+  final String label;
+  final int rssi;
+  final int pinnedAtMs;
+  final int lastSeenAtMs;
+  PinnedObs(this.key, this.kindIndex, this.label, this.rssi, this.pinnedAtMs, this.lastSeenAtMs);
+  Map<String, dynamic> toJson() =>
+      {'k': key, 'ki': kindIndex, 'l': label, 'r': rssi, 'p': pinnedAtMs, 's': lastSeenAtMs};
+  static PinnedObs fromJson(Map<String, dynamic> j) =>
+      PinnedObs(j['k'], j['ki'], j['l'], j['r'], j['p'], j['s']);
+}
+
 /// VPet mood/stats — mirror of vpet_evt_t (evt.h), carried as a TLV_MOOD record.
 /// The 4 stats each map 1:1 to a real driver (firmware mod/vpet):
 ///   forage←discoveries · alertness←danger · bond←operator care · resonance←swarm proximity.
