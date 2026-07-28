@@ -59,6 +59,10 @@ class Observation {
   final int? shadowScore;     // shadow: 0..255 persistence score
   final int? shadowFirstMs;   // shadow: device's first-seen timestamp (firmware ms)
 
+  final int ageSeconds; // seconds since last seen (0 when absent/live)
+  final bool active;    // firmware presence verdict (true when absent)
+  final String? name;   // bleDev advertised name (null/empty when none)
+
   const Observation({
     required this.kind,
     required this.mac,
@@ -78,6 +82,9 @@ class Observation {
     this.shadowLocations,
     this.shadowScore,
     this.shadowFirstMs,
+    this.ageSeconds = 0,
+    this.active = true,
+    this.name,
   });
 
   bool get isPeer => originId != 0;

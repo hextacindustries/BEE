@@ -306,6 +306,33 @@ void main() {
       expect(r.obs, isNull);
     });
 
+    test('TLV_AP decodes trailing age_s + active', () {
+      // mac(6) rssi ch flags ssid_len 'wifi'(4) age=120(LE) active=0
+      final v = <int>[1, 2, 3, 4, 5, 6, (-40) & 0xFF, 6, 0x02, 4, 119,105,102,105, 120,0, 0];
+      final buf = Uint8List.fromList([0x01, v.length, ...v]);
+      final r = decodeTlv(buf, 0);
+      expect(r.obs!.ssid, 'wifi');
+      expect(r.obs!.ageSeconds, 120);
+      expect(r.obs!.active, false);
+    });
+
+    test('TLV_AP without trailing bytes defaults active/age', () {
+      final v = <int>[1,2,3,4,5,6, (-40)&0xFF, 6, 0x02, 4, 119,105,102,105];
+      final buf = Uint8List.fromList([0x01, v.length, ...v]);
+      final r = decodeTlv(buf, 0);
+      expect(r.obs!.ageSeconds, 0);
+      expect(r.obs!.active, true);
+    });
+
+    test('TLV_BLE decodes name + age + active', () {
+      // mac(6) rssi appearance(2) name_len 'HC-05'(5) age=0 active=1
+      final v = <int>[10,11,12,13,14,15, (-55)&0xFF, 0x41,0x02, 5, 72,67,45,48,53, 0,0, 1];
+      final buf = Uint8List.fromList([0x03, v.length, ...v]);
+      final r = decodeTlv(buf, 0);
+      expect(r.obs!.name, 'HC-05');
+      expect(r.obs!.active, true);
+    });
+
     test('an unknown tier byte degrades to randomized, never headlines', () {
       // A corrupt/future tier (9) must not clamp up into `tracker` and manufacture an alarm.
       final buf = Uint8List.fromList([

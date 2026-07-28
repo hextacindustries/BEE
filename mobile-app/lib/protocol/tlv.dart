@@ -64,6 +64,10 @@ TlvRecord decodeTlv(Uint8List buf, int off, {int origin = 0}) {
       if (sl > 32) sl = 32;
       if (10 + sl > len) return TlvRecord(total);
       final ssid = String.fromCharCodes(buf, v + 10, v + 10 + sl);
+      final hasAge = 10 + sl + 3 <= len;
+      final ageBase = v + 10 + sl;
+      final ageSeconds = hasAge ? (buf[ageBase] | (buf[ageBase + 1] << 8)) : 0;
+      final active = hasAge ? buf[ageBase + 2] != 0 : true;
       return TlvRecord(total,
           obs: Observation(
             kind: ObsKind.wifiAp,
@@ -73,6 +77,8 @@ TlvRecord decodeTlv(Uint8List buf, int off, {int origin = 0}) {
             flags: flags,
             ssid: ssid,
             originId: origin,
+            ageSeconds: ageSeconds,
+            active: active,
           ));
     case TlvType.sta:
       if (len < 8) return TlvRecord(total);
@@ -86,12 +92,30 @@ TlvRecord decodeTlv(Uint8List buf, int off, {int origin = 0}) {
           ));
     case TlvType.ble:
       if (len < 9) return TlvRecord(total);
+      final rssi = _i8(buf[v + 6]);
+      final appearance = _u16(buf, v + 7);
+      var off2 = 9;
+      String? name;
+      if (off2 < len) {
+        final nl = buf[v + off2];
+        off2 += 1;
+        if (off2 + nl <= len) {
+          name = String.fromCharCodes(buf, v + off2, v + off2 + nl);
+          off2 += nl;
+        }
+      }
+      final hasAge = off2 + 3 <= len;
+      final ageSeconds = hasAge ? (buf[v + off2] | (buf[v + off2 + 1] << 8)) : 0;
+      final active = hasAge ? buf[v + off2 + 2] != 0 : true;
       return TlvRecord(total,
           obs: Observation(
             kind: ObsKind.bleDev,
             mac: mac6(),
-            rssi: _i8(buf[v + 6]),
-            appearance: _u16(buf, v + 7),
+            rssi: rssi,
+            appearance: appearance,
+            name: (name?.isEmpty ?? true) ? null : name,
+            ageSeconds: ageSeconds,
+            active: active,
             originId: origin,
           ));
     case TlvType.port:
