@@ -10,6 +10,7 @@
 // ignore_for_file: prefer_const_constructors_in_immutables, prefer_const_constructors
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
@@ -1700,6 +1701,11 @@ class _NetworkScreen extends StatelessWidget {
                   isScrollable: true,
                   tabAlignment: TabAlignment.center,
                   tabs: [
+                    // Counts stay "total live items" (pinned + active + seen among what's
+                    // currently in bee.observations) — matches the pre-sections behavior of
+                    // wifi.length/ble.length. A pin whose device has aged out of the live
+                    // table (shown only in the Pinned section from the pin store) isn't
+                    // counted here, same as before sections existed.
                     Tab(text: '📶 WiFi (${wifi.length})'),
                     Tab(text: '🅱️ BLE (${ble.length})'),
                     Tab(text: '🔌 Hosts ($hostCount)'),
@@ -1708,8 +1714,22 @@ class _NetworkScreen extends StatelessWidget {
                 Expanded(
                   child: TabBarView(
                     children: [
-                      _ObsList(wifi, empty: 'No WiFi findings yet.'),
-                      _ObsList(ble, empty: 'No BLE devices yet.'),
+                      SectionedObsList(
+                        items: wifi,
+                        pinKind: ObsKind.wifiAp,
+                        empty: 'No WiFi findings yet.',
+                        clearTitle: 'Clear seen WiFi networks?',
+                        clearBody: 'Pinned networks are kept.',
+                        onClear: bee.clearWifiHistory,
+                      ),
+                      SectionedObsList(
+                        items: ble,
+                        pinKind: ObsKind.bleDev,
+                        empty: 'No BLE devices yet.',
+                        clearTitle: 'Clear seen BLE devices?',
+                        clearBody: 'Pinned devices are kept.',
+                        onClear: bee.clearBleHistory,
+                      ),
                       _HostResults(ports),
                     ],
                   ),
@@ -1728,22 +1748,145 @@ class _NetworkScreen extends StatelessWidget {
           : b.rssi.compareTo(a.rssi));
 }
 
-class _ObsList extends StatelessWidget {
+// RECON WiFi/BLE tab body: buckets one tab's items into 📌 Pinned / ● Active / ○ Seen
+// sections. Public (not `_`-prefixed) so widget_test.dart can pump it directly for the
+// section-routing test — same seam as QueenApp/findMyReadout elsewhere in this file.
+//
+// [pinKind] selects which pin-store bucket backs the Pinned section (ObsKind.wifiAp for the
+// WiFi tab, ObsKind.bleDev for BLE) — per the resolved model, WiFi STAs are never shown as
+// pinned even if somehow pinned, only APs.
+class SectionedObsList extends StatelessWidget {
   final List<Observation> items;
+  final ObsKind pinKind;
   final String empty;
-  const _ObsList(this.items, {required this.empty});
-  @override
-  Widget build(BuildContext context) {
-    if (items.isEmpty) {
-      return Center(
-        child: Text(empty, style: const TextStyle(color: Colors.white38)),
-      );
-    }
-    return ListView(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      children: [for (final o in items) _ObsTile(o)],
+  final String clearTitle;
+  final String clearBody;
+  final Future<void> Function() onClear;
+  const SectionedObsList({
+    super.key,
+    required this.items,
+    required this.pinKind,
+    required this.empty,
+    required this.clearTitle,
+    required this.clearBody,
+    required this.onClear,
+  });
+
+  static String _key(Observation o) => '${o.kind.name}:${o.macString}';
+
+  // Reconstruct a display-only Observation from a pin-store snapshot for a pinned entry
+  // whose device isn't currently in the live scan table (aged out / not seen this session).
+  static Observation _fromPinned(PinnedObs p) {
+    final sep = p.key.indexOf(':');
+    final kindName = p.key.substring(0, sep);
+    final macStr = p.key.substring(sep + 1);
+    final kind = ObsKind.values.firstWhere((k) => k.name == kindName,
+        orElse: () => ObsKind.values[p.kindIndex]);
+    final mac = Uint8List.fromList(
+        macStr.split(':').map((h) => int.parse(h, radix: 16)).toList());
+    return Observation(
+      kind: kind,
+      mac: mac,
+      rssi: p.rssi,
+      active: false,
+      ssid: kind == ObsKind.wifiAp ? p.label : null,
+      name: kind == ObsKind.bleDev ? p.label : null,
     );
   }
+
+  @override
+  Widget build(BuildContext context) {
+    final pins = bee.pinnedFor(pinKind);
+    final pinnedKeys = pins.map((p) => p.key).toSet();
+    final byKey = {for (final o in items) _key(o): o};
+
+    final active = items.where((o) => o.active && !pinnedKeys.contains(_key(o))).toList()
+      ..sort((a, b) => b.rssi.compareTo(a.rssi));
+    final seenEpoch = DateTime.fromMillisecondsSinceEpoch(0);
+    final seen = items.where((o) => !o.active && !pinnedKeys.contains(_key(o))).toList()
+      ..sort((a, b) => (bee.seenAt(_key(b)) ?? seenEpoch).compareTo(bee.seenAt(_key(a)) ?? seenEpoch));
+
+    final body = (pins.isEmpty && active.isEmpty && seen.isEmpty)
+        ? Center(child: Text(empty, style: const TextStyle(color: Colors.white38)))
+        : ListView(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            children: [
+              if (pins.isNotEmpty) ...[
+                _sectionHeader('📌 PINNED'),
+                for (final p in pins)
+                  _ObsTile(
+                    byKey[p.key] ?? _fromPinned(p),
+                    pinned: true,
+                    active: byKey[p.key]?.active ?? false,
+                    lastSeen: byKey.containsKey(p.key)
+                        ? bee.seenAt(p.key)
+                        : DateTime.fromMillisecondsSinceEpoch(p.lastSeenAtMs),
+                  ),
+              ],
+              if (active.isNotEmpty) ...[
+                _sectionHeader('● ACTIVE'),
+                for (final o in active)
+                  _ObsTile(o, pinned: false, active: true, lastSeen: bee.seenAt(_key(o))),
+              ],
+              if (seen.isNotEmpty) ...[
+                _sectionHeader('○ SEEN'),
+                for (final o in seen)
+                  _ObsTile(o, pinned: false, active: false, lastSeen: bee.seenAt(_key(o))),
+              ],
+            ],
+          );
+
+    return Column(
+      children: [
+        Align(
+          alignment: Alignment.centerRight,
+          child: IconButton(
+            icon: const Icon(Icons.delete_sweep, size: 20, color: _muted),
+            tooltip: clearTitle,
+            onPressed: () => _confirmClearObs(context, clearTitle, clearBody, onClear),
+          ),
+        ),
+        Expanded(child: body),
+      ],
+    );
+  }
+}
+
+Widget _sectionHeader(String label) => Padding(
+      padding: const EdgeInsets.fromLTRB(14, 10, 14, 4),
+      child: Text(label,
+          style: const TextStyle(
+              fontSize: 11, fontWeight: FontWeight.w700, letterSpacing: 0.6, color: _muted)),
+    );
+
+Future<void> _confirmClearObs(
+    BuildContext context, String title, String body, Future<void> Function() onClear) async {
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      backgroundColor: _panel,
+      title: Text(title, style: const TextStyle(color: _text, fontSize: 16)),
+      content: Text(body, style: const TextStyle(color: _muted, fontSize: 13)),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+        FilledButton(
+          style: FilledButton.styleFrom(backgroundColor: _red, foregroundColor: _ink),
+          onPressed: () => Navigator.pop(ctx, true),
+          child: const Text('CLEAR'),
+        ),
+      ],
+    ),
+  );
+  if (ok == true) await onClear();
+}
+
+/// Relative "last seen" label for the Seen section ("just now" / "3m ago" / "2h ago" / "1d ago").
+String _ago(DateTime t) {
+  final d = DateTime.now().difference(t);
+  if (d.inSeconds < 60) return 'just now';
+  if (d.inMinutes < 60) return '${d.inMinutes}m ago';
+  if (d.inHours < 24) return '${d.inHours}h ago';
+  return '${d.inDays}d ago';
 }
 
 // ---- Scan results: OBS_PORT records grouped by host --------------------------
@@ -2126,29 +2269,51 @@ class _MotionBanner extends StatelessWidget {
 
 class _ObsTile extends StatelessWidget {
   final Observation o;
-  const _ObsTile(this.o);
+  final bool pinned;
+  final bool active;
+  final DateTime? lastSeen;
+  const _ObsTile(this.o, {this.pinned = false, this.active = true, this.lastSeen});
   @override
   Widget build(BuildContext context) {
-    final named = o.ssid?.isNotEmpty ?? false;
+    final named =
+        o.kind == ObsKind.bleDev ? (o.name?.isNotEmpty ?? false) : (o.ssid?.isNotEmpty ?? false);
     final tappable = o.kind == ObsKind.wifiAp;
     final title = named
-        ? o.ssid!
+        ? (o.kind == ObsKind.bleDev ? o.name! : o.ssid!)
         : (o.kind == ObsKind.wifiAp ? '‹hidden network›' : o.macString);
+    final key = '${o.kind.name}:${o.macString}';
+    final subtitle = (!active && lastSeen != null)
+        ? '${o.toString()} · last seen ${_ago(lastSeen!)}'
+        : o.toString();
     return ListTile(
       dense: true,
-      leading: Text(_kindEmoji(o.kind)),
+      leading: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.circle, size: 8, color: active ? _amber : Colors.white24),
+          const SizedBox(width: 6),
+          Text(_kindEmoji(o.kind)),
+        ],
+      ),
       title: Text(title),
-      subtitle: Text(o.toString()),
-      trailing: tappable
-          ? Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (o.rssi != 0) Text('${o.rssi}'),
-                const SizedBox(width: 6),
-                const Icon(Icons.travel_explore, size: 18, color: _amber),
-              ],
-            )
-          : (o.rssi != 0 ? Text('${o.rssi}') : null),
+      subtitle: Text(subtitle),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (o.rssi != 0) Text('${o.rssi}'),
+          const SizedBox(width: 4),
+          if (tappable) ...[
+            const SizedBox(width: 2),
+            const Icon(Icons.travel_explore, size: 18, color: _amber),
+          ],
+          IconButton(
+            icon: Icon(pinned ? Icons.push_pin : Icons.push_pin_outlined,
+                size: 18, color: pinned ? _amber : Colors.white38),
+            tooltip: pinned ? 'Unpin' : 'Pin',
+            onPressed: () => pinned ? bee.unpin(key) : bee.pin(o),
+          ),
+        ],
+      ),
       onTap: tappable ? () => _netscanPicker(context, o) : null,
     );
   }
