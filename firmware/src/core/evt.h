@@ -64,7 +64,7 @@ typedef struct {
   union {                                          // largest arm = ssid[33]
     struct { char ssid[33]; }                 wifi_ap;
     struct { uint16_t port; uint8_t proto; }  port;
-    struct { uint16_t appearance; }           ble;
+    struct { uint16_t appearance; char name[30]; } ble;  // name: NUL-term, ≤29 chars (arm ≤33)
     struct { int16_t doppler_cq; }            csi;   // compact CSI-derived metric
     // OBS_ANOMALY: attack fingerprint. channel/rssi/flags(=intensity) are the shared
     // top-level fields; these two classify it. sources = distinct spoofed transmitter
