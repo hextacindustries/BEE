@@ -96,7 +96,7 @@ static void test_shadow_tlv_roundtrip() {
   o.shadow.score = 200;
   o.shadow.first_ms = 123456;
   uint8_t buf[64];
-  uint16_t n = tlv_encode_obs(&o, buf, sizeof(buf));
+  uint16_t n = tlv_encode_obs(&o, buf, sizeof(buf), 0);
   TEST_ASSERT_GREATER_THAN_UINT16(0, n);
   bee_observation_t r;
   memset(&r, 0, sizeof(r));

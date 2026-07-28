@@ -169,8 +169,8 @@ static void ensure_origin(uint16_t origin) {
 static void add_obs(uint16_t origin, const bee_observation_t* o) {
   ensure_origin(origin);
   uint16_t room = tlv_room();
-  uint16_t w = tlv_encode_obs(o, s_payload + s_plen, room - s_plen);
-  if (w == 0) { flush_chunk(); ensure_origin(origin); w = tlv_encode_obs(o, s_payload + s_plen, room - s_plen); }
+  uint16_t w = tlv_encode_obs(o, s_payload + s_plen, room - s_plen, now_ms());
+  if (w == 0) { flush_chunk(); ensure_origin(origin); w = tlv_encode_obs(o, s_payload + s_plen, room - s_plen, now_ms()); }
   s_plen += w;
 }
 static void add_vpet(uint16_t origin, const vpet_evt_t* v) {

@@ -12,7 +12,22 @@ static uint16_t put(uint8_t* b, uint16_t cap, uint8_t type, const uint8_t* val, 
   return need;
 }
 
-uint16_t tlv_encode_obs(const bee_observation_t* o, uint8_t* buf, uint16_t cap) {
+#define ACTIVE_TTL_S 90
+// Appends age_s(u16 LE) + active(u8) at v[n..]. now_ms==0 is the "no clock" sentinel:
+// age_s=0, active=1 (see tlv.h doc on tlv_encode_obs).
+static uint8_t put_age(uint8_t* v, uint8_t n, uint32_t ts_ms, uint32_t now_ms) {
+  uint32_t age = 0;
+  if (now_ms != 0 && now_ms >= ts_ms) age = (now_ms - ts_ms) / 1000;
+  if (age > 65535u) age = 65535u;
+  uint8_t active = (now_ms == 0) ? 1 : (age < ACTIVE_TTL_S ? 1 : 0);
+  v[n++] = (uint8_t)(age & 0xFF);
+  v[n++] = (uint8_t)(age >> 8);
+  v[n++] = active;
+  return n;
+}
+
+uint16_t tlv_encode_obs(const bee_observation_t* o, uint8_t* buf, uint16_t cap,
+                        uint32_t now_ms) {
   uint8_t v[48];
   uint8_t n = 0;
   switch (o->kind) {
@@ -24,6 +39,7 @@ uint16_t tlv_encode_obs(const bee_observation_t* o, uint8_t* buf, uint16_t cap) 
       uint8_t sl = (uint8_t)strnlen(o->wifi_ap.ssid, 32);
       v[n++] = sl;
       memcpy(v + n, o->wifi_ap.ssid, sl); n += sl;
+      n = put_age(v, n, o->ts_ms, now_ms);
       return put(buf, cap, TLV_AP, v, n);
     }
     case OBS_WIFI_STA:
@@ -31,12 +47,16 @@ uint16_t tlv_encode_obs(const bee_observation_t* o, uint8_t* buf, uint16_t cap) 
       v[n++] = (uint8_t)o->rssi;
       v[n++] = o->channel;
       return put(buf, cap, TLV_STA, v, n);
-    case OBS_BLE_DEV:
+    case OBS_BLE_DEV: {
       memcpy(v, o->mac, 6); n = 6;
       v[n++] = (uint8_t)o->rssi;
       v[n++] = o->ble.appearance & 0xFF;
       v[n++] = o->ble.appearance >> 8;
+      uint8_t nl = (uint8_t)strnlen(o->ble.name, 29);
+      v[n++] = nl; memcpy(v + n, o->ble.name, nl); n += nl;
+      n = put_age(v, n, o->ts_ms, now_ms);
       return put(buf, cap, TLV_BLE, v, n);
+    }
     case OBS_PORT:
       memcpy(v, o->mac, 6); n = 6;
       v[n++] = o->port.port & 0xFF;

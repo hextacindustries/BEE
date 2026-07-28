@@ -21,8 +21,18 @@ PURE=$(ls "$SRC"/mod/persist/*.cpp 2>/dev/null | grep -v '/persist\.cpp$' || tru
 [ -f "$SRC/proto/tlv.cpp" ] && PURE="$PURE $SRC/proto/tlv.cpp"
 
 echo "using: $GXX"
+STATUS=0
+
 "$GXX" -std=gnu++17 -Wall -Wextra -I "$SRC" -I "$HERE" \
   "$HERE/test_persist.cpp" $PURE \
   -o "$HERE/test_persist.exe"
+"$HERE/test_persist.exe" || STATUS=1
 
-"$HERE/test_persist.exe"
+if [ -f "$HERE/test_tlv_recon.cpp" ]; then
+  "$GXX" -std=gnu++17 -Wall -Wextra -I "$SRC" -I "$HERE" \
+    "$HERE/test_tlv_recon.cpp" $PURE \
+    -o "$HERE/test_tlv_recon.exe"
+  "$HERE/test_tlv_recon.exe" || STATUS=1
+fi
+
+exit $STATUS

@@ -127,7 +127,7 @@ static void queue_bytes(const uint8_t* rec, uint16_t n) {
 }
 static void queue_local(const bee_observation_t* o) {
   uint8_t rec[64];
-  queue_bytes(rec, tlv_encode_obs(o, rec, sizeof(rec)));
+  queue_bytes(rec, tlv_encode_obs(o, rec, sizeof(rec), 0));
 }
 static void queue_local_vpet(const vpet_evt_t* v) {
   uint8_t rec[8];

@@ -11,9 +11,9 @@
 
 // Record types mirror obs_kind_t (§2.1) plus vpet MOOD/STAT (wired in step 4).
 typedef enum : uint8_t {
-  TLV_AP   = 0x01,  // mac[6] rssi(i8) ch(u8) flags(u8) ssid_len(u8) ssid[ssid_len]
+  TLV_AP   = 0x01,  // mac[6] rssi ch flags ssid_len ssid[..] age_s(u16) active(u8)
   TLV_STA  = 0x02,  // mac[6] rssi(i8) ch(u8)
-  TLV_BLE  = 0x03,  // mac[6] rssi(i8) appearance(u16)
+  TLV_BLE  = 0x03,  // mac[6] rssi appearance(u16) name_len name[..] age_s(u16) active(u8)
   TLV_PORT = 0x04,  // mac[6] port(u16) proto(u8)
   TLV_CSI  = 0x05,  // mac[6] doppler_cq(i16)
   TLV_ANOM = 0x06,  // mac[6] flags(u16) ch(u8) rssi(i8) subtype(u8) sources(u8)
@@ -32,7 +32,11 @@ typedef enum : uint8_t {
 
 // Append one observation as a TLV record at buf (cap = bytes free there). Returns
 // bytes written, or 0 if it would not fit (caller flushes its chunk and retries).
-uint16_t tlv_encode_obs(const bee_observation_t* o, uint8_t* buf, uint16_t cap);
+// now_ms: current time for TLV_AP/TLV_BLE age_s/active trailing fields (ts_ms is the
+// observation's own timestamp). now_ms==0 is a sentinel meaning "no clock available"
+// -> encodes age_s=0, active=1 (gossip's internal re-encode path uses this).
+uint16_t tlv_encode_obs(const bee_observation_t* o, uint8_t* buf, uint16_t cap,
+                        uint32_t now_ms);
 
 // Decode one TLV record at buf (avail bytes there) — the inverse used by gossip on RX.
 // Returns bytes consumed so the caller can advance its cursor; 0 means truncated/garbage
