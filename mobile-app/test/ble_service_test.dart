@@ -99,4 +99,36 @@ void main() {
     expect(bee.isPinned('wifiAp:01:02:03:04:05:06'), true);
     expect(bee.observations.any((o) => o.kind == ObsKind.bleDev), true);
   });
+
+  // Defect regression guard: sendCommand's write is unguarded and _command is never nulled
+  // on disconnect, so on a dead/disconnected link the write can throw. clearWifiHistory must
+  // still clear the local view — "Clear while disconnected: command send no-ops on the wire;
+  // the phone still clears its non-pinned view" (spec). No connected characteristic is set up
+  // in this test (bee._command stays null throughout, same as every other test here), so this
+  // exercises the no-connection path end to end.
+  test('clearWifiHistory still clears local view when there is no connected characteristic',
+      () async {
+    final ap = Observation(kind: ObsKind.wifiAp, mac: Uint8List.fromList([1, 2, 3, 4, 5, 6]), ssid: 'a');
+    bee.ingest(ap);
+    await expectLater(bee.clearWifiHistory(), completes);
+    expect(bee.observations.where((o) => o.kind == ObsKind.wifiAp).length, 0);
+  });
+
+  test('a pin survives a simulated app restart (shared_preferences round-trip)', () async {
+    final ap = Observation(kind: ObsKind.wifiAp, mac: Uint8List.fromList([1, 2, 3, 4, 5, 6]), ssid: 'a');
+    bee.ingest(ap);
+    await bee.pin(ap);
+
+    // Simulate an app restart: a fresh BleService reads the SAME mocked SharedPreferences
+    // store. Its constructor fires _loadPins() without awaiting it, so drain the event queue
+    // (microtasks + the mock platform-channel round trip) until that fire-and-forget load
+    // has actually completed before asserting on it.
+    final restarted = BleService();
+    await pumpEventQueue();
+
+    expect(restarted.isPinned('wifiAp:01:02:03:04:05:06'), true);
+    final pins = restarted.pinnedFor(ObsKind.wifiAp);
+    expect(pins.length, 1);
+    expect(pins.single.key, 'wifiAp:01:02:03:04:05:06');
+  });
 }

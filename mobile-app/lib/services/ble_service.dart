@@ -264,7 +264,13 @@ class BleService extends ChangeNotifier {
   /// entry's metadata survives independently in the pin store ([isPinned]/[pinnedFor]) —
   /// this only clears the working scan-table view.
   Future<void> clearWifiHistory() async {
-    await sendCommand(BeeCommand.clearAps);
+    try {
+      await sendCommand(BeeCommand.clearAps);
+    } catch (e) {
+      // No connected characteristic (e.g. disconnected) — the wire write no-ops,
+      // but the local view still clears below.
+      debugPrint('clearWifiHistory command write: $e');
+    }
     _obs.removeWhere((k, o) => o.kind == ObsKind.wifiAp || o.kind == ObsKind.wifiSta);
     _seenAt.removeWhere((k, _) => k.startsWith('wifiAp:') || k.startsWith('wifiSta:'));
     notifyListeners();
@@ -274,7 +280,13 @@ class BleService extends ChangeNotifier {
   /// entry's metadata survives independently in the pin store ([isPinned]/[pinnedFor]) —
   /// this only clears the working scan-table view.
   Future<void> clearBleHistory() async {
-    await sendCommand(BeeCommand.clearBle);
+    try {
+      await sendCommand(BeeCommand.clearBle);
+    } catch (e) {
+      // No connected characteristic (e.g. disconnected) — the wire write no-ops,
+      // but the local view still clears below.
+      debugPrint('clearBleHistory command write: $e');
+    }
     _obs.removeWhere((k, o) => o.kind == ObsKind.bleDev);
     _seenAt.removeWhere((k, _) => k.startsWith('bleDev:'));
     notifyListeners();
