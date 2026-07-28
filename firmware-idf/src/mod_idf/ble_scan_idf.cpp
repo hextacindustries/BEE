@@ -10,6 +10,7 @@
 #include "host/ble_gap.h"
 #include "host/ble_hs_adv.h"
 #include "mod_idf/ble_host.h"
+#include "mod_idf/ble_scan.h"
 #include "core/module.h"
 #include "core/bus.h"
 #include "core/swarm_roster.h"
@@ -28,6 +29,8 @@ static inline uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1
 typedef struct { bool used; uint8_t mac[6]; uint32_t last_ms; } dev_ent_t;
 static dev_ent_t* s_tab;
 static uint32_t s_seen, s_pub;
+static volatile bool s_clear_req;
+void ble_scan_request_clear(void) { s_clear_req = true; }
 
 static uint32_t machash(const uint8_t* m) {
   uint32_t h = 2166136261u;
@@ -141,6 +144,7 @@ static void classify_ble(const struct ble_hs_adv_fields* f, const uint8_t* mac, 
 }
 
 static void handle_report(const struct ble_gap_disc_desc* d) {
+  if (s_clear_req) { if (s_tab) memset(s_tab, 0, sizeof(dev_ent_t) * DEV_CAP); s_clear_req = false; }
   s_seen++;
   // ble_addr_t.val is little-endian (LSB first); reverse to human MSB-first to match the
   // on-air MAC ordering wifi_enum uses.
@@ -160,6 +164,10 @@ static void handle_report(const struct ble_gap_disc_desc* d) {
   memcpy(o.mac, mac, 6);
   o.rssi = rssi; o.channel = 0; o.ts_ms = now_ms();
   o.ble.appearance = f.appearance_is_present ? f.appearance : 0;
+  if (f.name && f.name_len) {
+    uint8_t nl = f.name_len > 29 ? 29 : f.name_len;
+    memcpy(o.ble.name, f.name, nl); o.ble.name[nl] = 0;
+  }
   evt_t e = {}; e.topic = TOPIC_OBSERVATION; e.u.obs = o;
   bus_publish(TOPIC_OBSERVATION, &e);
   s_pub++;
