@@ -12,7 +12,9 @@ import 'dart:typed_data';
 enum BeeCommand {
   vpetInteract(0x0010),
   netscanStart(0x0030),
-  netscanStop(0x0031);
+  netscanStop(0x0031),
+  clearAps(0x0050),
+  clearBle(0x0051);
 
   const BeeCommand(this.op);
   final int op;

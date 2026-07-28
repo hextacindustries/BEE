@@ -88,6 +88,8 @@ typedef enum : uint16_t {
   CMD_VPET_INTERACT = 0x0010,   // user tapped/pet the bee (ble_bridge → vpet)
   CMD_NETSCAN_START = 0x0030,   // connect to target + port scan (gated by netscan_en)
   CMD_NETSCAN_STOP  = 0x0031,   // abort an in-progress scan, disconnect, resume mesh
+  CMD_CLEAR_APS     = 0x0050,   // wipe WiFi history (bridge AP cache + wifi_enum table)
+  CMD_CLEAR_BLE     = 0x0051,   // wipe BLE history (bridge BLE cache + ble_scan table)
 } command_op_t;
 
 // ---- Netscan status (mod/netscan → ble_bridge → phone) ----------------------
