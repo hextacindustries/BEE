@@ -20,6 +20,9 @@ giveaway). State is a `ChangeNotifier` service for now; migrates to Riverpod as 
       1:1 chat (BEE seals under the pairwise DM key); on-hardware two-device round-trip pending
 - [ ] VPet sprite animation
 - [ ] Multi-BEE swarm aggregation (currently single-link)
+- [ ] Shadow Detection (SHADOW tab) + ambient Find My readout — built, **disabled for the
+      DEFCON launch build** behind `kShadowEnabled` in `lib/feature_flags.dart`
+      (see [`docs/superpowers/specs/2026-07-27-cyt-rollback-defcon-design.md`](../docs/superpowers/specs/2026-07-27-cyt-rollback-defcon-design.md))
 
 ## Build & Run
 
