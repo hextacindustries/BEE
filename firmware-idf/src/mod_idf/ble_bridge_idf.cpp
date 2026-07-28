@@ -111,6 +111,10 @@ static bool obs_same(const cache_ent_t* e, uint16_t origin, const bee_observatio
   return true;
 }
 static void cache_wipe(cache_ent_t* tab, uint32_t cap) { if (tab) memset(tab, 0, sizeof(cache_ent_t) * cap); }
+// Deferred wipe flags: gatt_access runs on the NimBLE host task, but the caches are
+// owned by ble_task (core 1). Set here, wiped there — same pattern as *_request_clear().
+static volatile bool s_wipe_ap_req = false;
+static volatile bool s_wipe_ble_req = false;
 static void cache_into(cache_ent_t* tab, uint32_t cap, uint16_t origin, const bee_observation_t* o) {
   if (!tab) return;
   uint32_t start = obs_hash(origin, o) & (cap - 1);
@@ -493,8 +497,8 @@ static int gatt_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt
     case A_COMMAND: {
       if (vlen < 2) return 0;
       uint16_t op = v[0] | ((uint16_t)v[1] << 8);
-      if (op == CMD_CLEAR_APS) { cache_wipe(s_cache_ap, CACHE_AP_CAP); wifi_enum_request_clear(); return 0; }
-      if (op == CMD_CLEAR_BLE) { cache_wipe(s_cache_ble, CACHE_BLE_CAP); ble_scan_request_clear(); return 0; }
+      if (op == CMD_CLEAR_APS) { s_wipe_ap_req = true; wifi_enum_request_clear(); return 0; }
+      if (op == CMD_CLEAR_BLE) { s_wipe_ble_req = true; ble_scan_request_clear(); return 0; }
       evt_t e = {}; e.topic = TOPIC_COMMAND;
       e.u.command.op = op;
       if (vlen >= 6)  memcpy(&e.u.command.a, v + 2, 4);
@@ -827,6 +831,9 @@ static void ble_task(void*) {
   evt_t e;
   uint32_t last_flush = 0, last_tel = 0;
   for (;;) {
+    if (s_wipe_ap_req)  { cache_wipe(s_cache_ap, CACHE_AP_CAP);   s_wipe_ap_req = false; }
+    if (s_wipe_ble_req) { cache_wipe(s_cache_ble, CACHE_BLE_CAP); s_wipe_ble_req = false; }
+
     if (xQueueReceive(s_sub, &e, pdMS_TO_TICKS(100)) == pdTRUE) {
       if (e.topic & TOPIC_OBSERVATION) { cache_put(e.origin_id, &e.u.obs); add_obs(e.origin_id, &e.u.obs); }
       else if (e.topic & TOPIC_VPET)   { if (e.origin_id == 0) notify_vpet(&e.u.vpet); else add_vpet(e.origin_id, &e.u.vpet); }
