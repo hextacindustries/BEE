@@ -131,6 +131,8 @@ offensive-capability removal; those values are left unused so the wire vocabular
 | `CMD_VPET_INTERACT` | `0x0010` | — | Pet the bee (stat bump). Same as VPet Interact char. | — |
 | `CMD_NETSCAN_START` | `0x0030` | — | Connect to a target + port scan. Target = the operator's picked network (NetscanTarget char) if set, else the strongest OPEN AP (auto). | `netscan_en` must be on |
 | `CMD_NETSCAN_STOP`  | `0x0031` | — | Abort an in-progress scan, disconnect, resume mesh. | — |
+| `CMD_CLEAR_APS` | `0x0050` | — | Clear WiFi history (TLV_AP records). | — |
+| `CMD_CLEAR_BLE` | `0x0051` | — | Clear BLE history (TLV_BLE records). | — |
 
 ### Config characteristic — `BEE00102` (read/write)
 
@@ -171,7 +173,7 @@ future gated key.
 
 | Characteristic | UUID | Payload |
 |----------------|------|---------|
-| ScanStream | `BEE00201` | Chunked TLV scan records (`§7.2`: 6-byte header + TLV area). Peer records carry a `TLV_ORIGIN` (0x20) attribution marker + peer MOOD records; local records default to origin 0 |
+| ScanStream | `BEE00201` | Chunked TLV scan records (`§7.2`: 6-byte header + TLV area). Peer records carry a `TLV_ORIGIN` (0x20) attribution marker + peer MOOD records; local records default to origin 0. **TLV_AP and TLV_BLE now carry trailing age/active fields:** `TLV_AP` ends with `age_s(u16 LE) active(u8)`; `TLV_BLE` ends with `name_len(u8) name[name_len] age_s(u16 LE) active(u8)`. **Forward-compatible:** a decoder that stops at the old length defaults `age_s=0, active=1, name=∅`. **Encoder sentinel:** `now_ms==0` encodes `age_s=0, active=1` (gossip uses this; phone-link passes real clock). |
 | Status | `BEE00103` | `{mode:u8, channel:u8}` |
 | NetscanStatus | `BEE00105` | `{state:u8, reason:u8, hosts:u16, ports:u16, ip[4], ssid_len:u8, ssid}` — netscan run progress/outcome (connecting→scanning→done/failed) so the phone can show whether a scan joined and what it found |
 | Metrics | `BEE00302` | `{uptime_s:u32, free_heap:u32, bus_drops:u32}` |
