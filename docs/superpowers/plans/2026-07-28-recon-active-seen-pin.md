@@ -81,7 +81,7 @@ static void test_ap_age_active() {
   const uint8_t* v = buf + 2;
   uint16_t age = v[17] | (v[18] << 8);
   assert(age == 60);
-  assert(v[19] == 0); // 60 >= 90? no → wait TTL 90 → active=1
+  assert(v[19] == 1); // 60 s < ACTIVE_TTL_S (90) → active
 }
 
 static void test_ble_name_and_active() {
@@ -329,16 +329,17 @@ git commit -m "feat(app): decode age_s/active + BLE name from scan stream"
 
 **Files:**
 - Modify: `firmware/README.md` (Command char table ~line 129; ScanStream notes)
-- Modify: `docs/ARCHITECTURE.md`, `docs/PROTOCOL.md` (TLV_AP/TLV_BLE record layouts, §7.2)
 
-- [ ] **Step 1: Update the docs**
+Note: `docs/ARCHITECTURE.md` and `docs/PROTOCOL.md` were deleted from the tree in a prior doc restructure — do **not** recreate them. `firmware/README.md` is the surviving authoritative C2 surface doc; update only it.
 
-Add `CMD_CLEAR_APS 0x0050` / `CMD_CLEAR_BLE 0x0051` to the `firmware/README.md` Command characteristic table. Update the TLV_AP / TLV_BLE record definitions in `docs/ARCHITECTURE.md` + `docs/PROTOCOL.md` to include the trailing `age_s(u16) active(u8)` (both) and `name_len name[..]` (BLE). Note the `now_ms==0` sentinel and forward-compat trailing rule.
+- [ ] **Step 1: Update the README**
+
+Add `CMD_CLEAR_APS 0x0050` / `CMD_CLEAR_BLE 0x0051` to the `firmware/README.md` Command characteristic table. In the ScanStream / TLV notes there, document that `TLV_AP` and `TLV_BLE` now carry trailing `age_s(u16) active(u8)` (and `TLV_BLE` a `name_len name[..]`), that these are forward-compatible trailing fields (a decoder stopping early defaults `age_s=0, active=1, name=∅`), and the `now_ms==0` encoder sentinel.
 
 - [ ] **Step 2: Commit**
 
 ```bash
-git add firmware/README.md docs/ARCHITECTURE.md docs/PROTOCOL.md
+git add firmware/README.md
 git commit -m "docs(proto): document age/active/name wire fields + clear ops"
 ```
 
