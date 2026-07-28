@@ -84,9 +84,13 @@ static uint8_t     s_delivered_head;
 static volatile bool s_sdq_drain;   // set on phone connect → flush the SD queue to MsgStream
 
 // ---- Replay cache (late-connect blindness fix; see dual-stack original) ------
-#define CACHE_CAP 512
+#define CACHE_AP_CAP   2048
+#define CACHE_BLE_CAP  512
+#define CACHE_MISC_CAP 512
 typedef struct { bool used; uint16_t origin; bee_observation_t obs; } cache_ent_t;
-static cache_ent_t*      s_cache;
+static cache_ent_t* s_cache_ap;
+static cache_ent_t* s_cache_ble;
+static cache_ent_t* s_cache_misc;
 static volatile bool     s_resync;
 static uint32_t          s_resync_cur, s_resync_total;
 
@@ -104,13 +108,20 @@ static bool obs_same(const cache_ent_t* e, uint16_t origin, const bee_observatio
   if (o->kind == OBS_PORT && e->obs.port.port != o->port.port) return false;
   return true;
 }
-static void cache_put(uint16_t origin, const bee_observation_t* o) {
-  if (!s_cache) return;
-  uint32_t start = obs_hash(origin, o) & (CACHE_CAP - 1);
-  for (uint32_t i = 0; i < CACHE_CAP; i++) {
-    cache_ent_t* e = &s_cache[(start + i) & (CACHE_CAP - 1)];
+static void cache_into(cache_ent_t* tab, uint32_t cap, uint16_t origin, const bee_observation_t* o) {
+  if (!tab) return;
+  uint32_t start = obs_hash(origin, o) & (cap - 1);
+  for (uint32_t i = 0; i < cap; i++) {
+    cache_ent_t* e = &tab[(start + i) & (cap - 1)];
     if (!e->used)               { e->used = true; e->origin = origin; e->obs = *o; return; }
     if (obs_same(e, origin, o)) { e->obs = *o; return; }
+  }
+}
+static void cache_put(uint16_t origin, const bee_observation_t* o) {
+  switch (o->kind) {
+    case OBS_WIFI_AP: case OBS_WIFI_STA: cache_into(s_cache_ap,  CACHE_AP_CAP,  origin, o); break;
+    case OBS_BLE_DEV:                    cache_into(s_cache_ble, CACHE_BLE_CAP, origin, o); break;
+    default:                             cache_into(s_cache_misc, CACHE_MISC_CAP, origin, o); break;
   }
 }
 
@@ -779,6 +790,33 @@ static int gap_event(struct ble_gap_event* event, void* arg) {
   }
 }
 
+struct cache_view { cache_ent_t* tab; uint32_t cap; };
+static void resync_step(void) {
+  const cache_view views[3] = {
+    { s_cache_ap, CACHE_AP_CAP }, { s_cache_ble, CACHE_BLE_CAP }, { s_cache_misc, CACHE_MISC_CAP },
+  };
+  uint32_t emitted = 0, base = 0;
+  for (int vi = 0; vi < 3; vi++) {
+    cache_ent_t* tab = views[vi].tab; uint32_t cap = views[vi].cap;
+    if (s_resync_cur < base + cap) {
+      uint32_t local = s_resync_cur - base;
+      while (local < cap && emitted < 48) {
+        cache_ent_t* c = tab ? &tab[local] : nullptr;
+        if (c && c->used) { add_obs(c->origin, &c->obs); emitted++; s_resync_total++; }
+        local++; s_resync_cur++;
+      }
+      if (emitted >= 48) { flush_chunk(); return; }
+    }
+    base += cap;
+  }
+  flush_chunk();
+  if (s_resync_cur >= CACHE_AP_CAP + CACHE_BLE_CAP + CACHE_MISC_CAP) {
+    s_resync = false;
+    ESP_LOGI(TAG, "resync replay complete: %u obs (mtu=%u)", s_resync_total, s_conn_mtu);
+    s_resync_total = 0;
+  }
+}
+
 // ---- worker task (identical pacing to the dual-stack build) ------------------
 static void ble_task(void*) {
   evt_t e;
@@ -806,19 +844,7 @@ static void ble_task(void*) {
         (s_conn_mtu != 0 || (now - s_conn_ms) > 3000)) {
       s_resync_started = true; s_resync = true; s_resync_cur = 0;
     }
-    if (s_resync && s_connected && s_cache) {
-      uint32_t emitted = 0;
-      while (s_resync_cur < CACHE_CAP && emitted < 48) {
-        cache_ent_t* c = &s_cache[s_resync_cur++];
-        if (c->used) { add_obs(c->origin, &c->obs); emitted++; s_resync_total++; }
-      }
-      flush_chunk();
-      if (s_resync_cur >= CACHE_CAP) {
-        s_resync = false;
-        ESP_LOGI(TAG, "resync replay complete: %u obs (mtu=%u)", s_resync_total, s_conn_mtu);
-        s_resync_total = 0;
-      }
-    }
+    if (s_resync && s_connected) resync_step();
     if (now - last_flush > 200) { flush_chunk(); last_flush = now; }
     if (now - last_tel  > 2000) { notify_telemetry(); last_tel = now; }
   }
@@ -831,8 +857,10 @@ static bool ble_init(void) {
   s_sub = bus_subscribe(TOPIC_OBSERVATION | TOPIC_VPET | TOPIC_STATUS, 64);
   if (!s_sub) { ESP_LOGE(TAG, "bus_subscribe failed"); return false; }
 
-  s_cache = (cache_ent_t*)heap_caps_calloc(CACHE_CAP, sizeof(cache_ent_t), MALLOC_CAP_SPIRAM);
-  if (!s_cache) ESP_LOGW(TAG, "replay cache alloc failed — late-connect replay disabled");
+  s_cache_ap   = (cache_ent_t*)heap_caps_calloc(CACHE_AP_CAP,   sizeof(cache_ent_t), MALLOC_CAP_SPIRAM);
+  s_cache_ble  = (cache_ent_t*)heap_caps_calloc(CACHE_BLE_CAP,  sizeof(cache_ent_t), MALLOC_CAP_SPIRAM);
+  s_cache_misc = (cache_ent_t*)heap_caps_calloc(CACHE_MISC_CAP, sizeof(cache_ent_t), MALLOC_CAP_SPIRAM);
+  if (!s_cache_ap || !s_cache_ble || !s_cache_misc) ESP_LOGW(TAG, "a replay cache alloc failed — partial late-connect replay");
 
   if (!ble_host_ensure_init()) { ESP_LOGE(TAG, "nimble host init failed"); return false; }
 
