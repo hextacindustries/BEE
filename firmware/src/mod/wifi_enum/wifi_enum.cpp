@@ -18,6 +18,7 @@
 #include "core/bus.h"
 #include "core/radio.h"
 #include "core/rx.h"
+#include "mod/wifi_enum/wifi_enum.h"
 #include <string.h>
 
 static const char* TAG = "wifi_enum";
@@ -50,6 +51,8 @@ typedef struct {
 static ap_ent_t* s_tab;
 static uint32_t  s_ap_count;
 static uint32_t  s_pub_count;
+static volatile bool s_clear_req;
+void wifi_enum_request_clear(void) { s_clear_req = true; }
 
 static uint32_t machash(const uint8_t* m) {
   uint32_t h = 2166136261u;
@@ -301,7 +304,11 @@ static void enum_task(void*) {
   QueueHandle_t q = rx_ring();
   rx_frame_t f;
   for (;;) {
-    if (xQueueReceive(q, &f, portMAX_DELAY) != pdTRUE) continue;
+    if (s_clear_req) {
+      if (s_tab) memset(s_tab, 0, sizeof(ap_ent_t) * AP_CAP);
+      s_ap_count = 0; s_clear_req = false;
+    }
+    if (xQueueReceive(q, &f, pdMS_TO_TICKS(250)) != pdTRUE) continue;
     deauth_watch(&f);                                    // flag deauth/disassoc floods
     bee_observation_t o;
     if (!parse_beacon(&f, &o)) continue;
