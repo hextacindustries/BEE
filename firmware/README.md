@@ -6,8 +6,8 @@ Modular C++ firmware for ESP32 S3. Each feature is a self-contained subsystem wi
 > build was **retired 2026-07-21**. `firmware/src/` (core/, proto/, and the trivial
 > modules) is now the **shared source tree** that the pure-ESP-IDF build in
 > **[`../firmware-idf/`](../firmware-idf/)** compiles directly (see
-> `firmware-idf/src/CMakeLists.txt`). `main.cpp` and the NimBLE/USB modules
-> (`ble_bridge`, `ble_scan`, `usbee`) are forked under `firmware-idf/src/` — only
+> `firmware-idf/src/CMakeLists.txt`). `main.cpp` and the NimBLE modules
+> (`ble_bridge`, `ble_scan`) are forked under `firmware-idf/src/` — only
 > `mod/ble_bridge/ble_uuids.h` remains shared here.
 
 ## Build & Flash
@@ -51,7 +51,7 @@ firmware/
 │   ├── mod/               # Feature modules — each deletable in isolation
 │   │   ├── wifi_enum/     #   promiscuous hop → PSRAM dedup → bus  (step 2)
 │   │   └── ble_bridge/    #   NimBLE GATT peripheral, Queen link   (step 2)
-│   │       └── ...        #   gossip, vpet, pcap, csi, deauth land here next
+│   │       └── ...        #   gossip, vpet, pcap, csi land here next
 │   └── ...
 ├── platformio.ini         # Build config (dual arduino+espidf)
 ├── sdkconfig.defaults      # IDF config deltas (PSRAM, coexist, partitions)
@@ -79,26 +79,25 @@ This allows:
 - [x] WiFi enumeration (SSID, MAC, RSSI) — promiscuous hop → PSRAM dedup → bus (step 2)
 - [x] BLE GATT server (phone control) — NimBLE peripheral, TLV ScanStream (step 2)
 - [x] Network scanning (nmap-like)
-- [x] Deauth frame injection (PoC)
+- [x] Threat detection — deauth/disassoc flood + rogue-device sniffing (anomaly records)
 - [x] BLE scanning
 - [x] PCAP capture → microSD — promiscuous capture → `/pcaps/*.pcap` (step 5)
 - [x] CSI motion detection (step 5)
 - [x] ESP-NOW gossip mesh — seen-cache dedup, TTL relay, batched TLV frames (step 3)
 - [x] Lightweight encryption — swarm-key AES-128-GCM sealed gossip (step 3)
 - [x] VPet system (step 4)
-- [x] USBEE / DuckyScript injection (PoC, dry-run in CDC build; real HID mode v1.1)
+- [ ] Persistence engine (`mod/persist`, "Shadow Detection") — built, **de-registered for the
+      DEFCON launch build** (commented out in `src/core/registry.cpp`; re-enable by uncommenting)
+      (see [`docs/superpowers/specs/2026-07-27-cyt-rollback-defcon-design.md`](../docs/superpowers/specs/2026-07-27-cyt-rollback-defcon-design.md))
 
 ### Post-Launch (v1.1+)
 - [ ] DNS sniffing
 - [ ] Device fingerprinting
 - [ ] Rogue AP detection
-- [ ] Probe request injection
 - [ ] MQTT/CoAP scanning
 - [ ] Geolocation
 - [ ] Packet-level statistics
-- [ ] Bluetooth fuzzing
 - [ ] OTA firmware updates
-- [ ] Seamless USB CDC↔HID modal switching (MVP switches via reboot/re-enumeration)
 - [ ] HelTec board support
 
 ## Configuration
@@ -122,17 +121,16 @@ All multi-byte fields are **little-endian**. UUIDs are defined authoritatively i
 
 ### Command characteristic — `BEE00101` (write)
 
-Layout `{op: u16, a: i32, b: i32}` (a/b optional; min 2 bytes). `CMD_DEAUTH_FIRE`
-is the one exception — it carries a 16-byte target struct instead of `a`/`b`.
+Layout `{op: u16, a: i32, b: i32}` (a/b optional; min 2 bytes).
+
+Op values `0x0020` (deauth fire) and `0x0040`/`0x0041` (USBEE run/stop) were retired with the
+offensive-capability removal; those values are left unused so the wire vocabulary stays stable.
 
 | Op | Value | Extra bytes | Effect | Gate |
 |----|-------|-------------|--------|------|
 | `CMD_VPET_INTERACT` | `0x0010` | — | Pet the bee (stat bump). Same as VPet Interact char. | — |
-| `CMD_DEAUTH_FIRE`   | `0x0020` | `bssid[6] client[6] channel:u8 count:u8` | Send a bounded deauth burst at an explicit target. | `deauth.test_mode` must be on |
 | `CMD_NETSCAN_START` | `0x0030` | — | Connect to a target + port scan. Target = the operator's picked network (NetscanTarget char) if set, else the strongest OPEN AP (auto). | `netscan_en` must be on |
 | `CMD_NETSCAN_STOP`  | `0x0031` | — | Abort an in-progress scan, disconnect, resume mesh. | — |
-| `CMD_USBEE_RUN`    | `0x0040` | — | Run the loaded DuckyScript payload. | `usbee_arm` + HID build (else dry-run log) |
-| `CMD_USBEE_STOP`   | `0x0041` | — | Abort an in-progress payload. | — |
 
 ### Config characteristic — `BEE00102` (read/write)
 
@@ -144,8 +142,7 @@ Layout `{key: u16, value: i32}` (6 bytes). A write persists to NVS and publishes
 | `CFG_HOME_CHANNEL` | 1 | Mesh rendezvous channel (1/6/11) |
 | `CFG_POWER_MODE` | 2 | 0=active 1=patrol 2=dormant |
 | `CFG_SCAN_INTENSITY` | 3 | 0..3 |
-| `CFG_DEAUTH_TEST_MODE` | 4 | 🔒 refused over BLE (legacy key; gates nothing now — kept for wire-key stability) |
-| `CFG_USB_MODE` | 5 | 0=cdc 1=hid — modal **port selector**, settable over BLE (persists + reboots to re-enumerate) |
+| _(4, 5 retired)_ | 4, 5 | Former deauth test-mode / USB mode keys — retired with the offensive-capability removal; ids left unused |
 | `CFG_MAX_RELAY_DEPTH` | 6 | Gossip hop bound (default 3) |
 | `CFG_VPET_STATS` | 7 | Packed `forage \| alert<<8 \| bond<<16 \| reson<<24` (byte order unchanged) |
 | `CFG_CSI_ENABLED` | 8 | CSI motion tripwire 0/1 (default off) |
@@ -153,17 +150,14 @@ Layout `{key: u16, value: i32}` (6 bytes). A write persists to NVS and publishes
 | `CFG_PCAP_CHANNEL` | 10 | Channel pcap dwells on (0 = home channel) |
 | `CFG_NETSCAN_ENABLED` | 11 | netscan connect+scan 0/1 (default off) |
 | `CFG_NETSCAN_OPEN_ONLY` | 12 | 1 = only auto-connect to OPEN APs (default 1, safety rail) |
-| `CFG_USBEE_ARMED` | 13 | 🔒 refused over BLE (legacy key; gates nothing now — kept for wire-key stability) |
+| _(13 retired)_ | 13 | Former USBEE arm key — retired with the offensive-capability removal; id left unused |
 | `CFG_BEACON_MS` | 14 | Stealth beacon cadence (ms): Lively 5000 / Normal 15000 / Stealth 60000 / Dark 0. Not gated |
 
-🔒 **Operator-armed model (the operator is the safety).** There is no separate arm
-flag anymore — `CFG_DEAUTH_TEST_MODE` and `CFG_USBEE_ARMED` remain in the config enum
-only for wire-key stability and gate nothing; `ble_bridge` still refuses them over BLE
-as a courtesy. The active modules fire only on an explicit, app-confirmed `FIRE`/`RUN`
-order; the honest engineering rails stay (deauth's ≤8-frame burst + rate-limit + audit;
-USBEE really types only in `hid` USB mode, else an audited dry-run). `CFG_USB_MODE` is a
-modal **port selector**, not a fire control, so it *is* settable over BLE (a write persists
-and reboots to re-enumerate); the bonded phone reconnects in the new mode.
+**Recon-only build.** The offensive capabilities (deauth transmit and USBEE HID keystroke
+injection) have been removed; the device only senses. Their config ids (4, 5, 13) and command
+ops (`0x0020`, `0x0040`, `0x0041`) are retired but left unassigned so the wire vocabulary stays
+stable. No config key is gated over BLE today; `cfg_key_is_gated()` remains as the hook for any
+future gated key.
 
 ### Other writable characteristics
 

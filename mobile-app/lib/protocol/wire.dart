@@ -1,33 +1,31 @@
-// Command & config wire vocabulary — MIRRORS firmware/src/core/evt.h (command_op_t,
-// deauth_cmd_t) and firmware/src/core/config.h (config_key_t). AUTHORITATIVE on the
-// firmware side. All multi-byte fields are little-endian.
+// Command & config wire vocabulary — MIRRORS firmware/src/core/evt.h (command_op_t) and
+// firmware/src/core/config.h (config_key_t). AUTHORITATIVE on the firmware side. All
+// multi-byte fields are little-endian.
 //
 // These builders produce the exact bytes ble_bridge's CmdCb/CfgCb expect. See the
 // command table in firmware/README.md.
 import 'dart:convert';
 import 'dart:typed_data';
 
-/// Control ops written to BeeGatt.chrCommand (command_op_t in evt.h).
+/// Control ops written to BeeGatt.chrCommand (command_op_t in evt.h). Ops 0x0020 (deauth fire)
+/// and 0x0040/0x0041 (USBEE run/stop) were retired with the offensive-capability removal.
 enum BeeCommand {
   vpetInteract(0x0010),
-  deauthFire(0x0020),
   netscanStart(0x0030),
-  netscanStop(0x0031),
-  usbeeRun(0x0040),
-  usbeeStop(0x0041);
+  netscanStop(0x0031);
 
   const BeeCommand(this.op);
   final int op;
 }
 
-/// Config keys written to BeeGatt.chrConfig (config_key_t in config.h). The numeric
-/// value is what rides the wire — keep aligned with the enum ORDER in config.h.
+/// Config keys written to BeeGatt.chrConfig (config_key_t in config.h). The numeric value is
+/// what rides the wire — keep aligned with the ids in config.h. Ids 4 (deauth test-mode), 5
+/// (USB mode) and 13 (USBEE arm) were retired with the offensive-capability removal; their ids
+/// are left unused so the wire vocabulary stays stable.
 enum BeeConfigKey {
   homeChannel(1),
   powerMode(2),
   scanIntensity(3),
-  deauthTestMode(4), // gated: ble_bridge REFUSES this over BLE
-  usbMode(5), //         modal USB selector (0=cdc console/PCAP, 1=hid Ducky); BLE-settable, reboots
   maxRelayDepth(6),
   vpetStats(7),
   csiEnabled(8),
@@ -35,18 +33,14 @@ enum BeeConfigKey {
   pcapChannel(10),
   netscanEnabled(11),
   netscanOpenOnly(12),
-  usbeeArmed(13), //    gated
   beaconMs(14); //       Stealth Mode beacon cadence (ms); 0 = Dark. NOT gated (benign).
 
   const BeeConfigKey(this.key);
   final int key;
 
-  /// The firing gates the firmware refuses to set over BLE (they must be armed by a
-  /// physically-present operator). The app should not offer these as BLE writes — the write
-  /// would be silently dropped by ble_bridge's cfg_key_is_gated(). usbMode is NOT here: it's
-  /// a modal port selector (PCAP vs Ducky), not a trigger, so the app drives it directly.
-  bool get isGatedOverBle =>
-      this == deauthTestMode || this == usbeeArmed;
+  /// The firing gates the firmware refuses to set over BLE. None remain after the
+  /// offensive-capability removal, so no config key is gated today.
+  bool get isGatedOverBle => false;
 }
 
 /// Stealth Mode beacon-cadence presets — mirror the CFG_BEACON_MS values in config.h.
@@ -104,8 +98,7 @@ enum ScanPreset {
 }
 
 /// Build the Command-characteristic payload for a simple op with optional i32 operands.
-/// Layout {op:u16, a:i32, b:i32} — a/b omitted when null (firmware reads them only if
-/// present). Do NOT use this for deauthFire — use [buildDeauthFire].
+/// Layout {op:u16, a:i32, b:i32} — a/b omitted when null (firmware reads them only if present).
 Uint8List buildCommand(BeeCommand cmd, {int? a, int? b}) {
   final bd = BytesBuilder();
   final head = ByteData(2)..setUint16(0, cmd.op, Endian.little);
@@ -120,26 +113,6 @@ Uint8List buildCommand(BeeCommand cmd, {int? a, int? b}) {
     bd.add(d.buffer.asUint8List());
   }
   return bd.toBytes();
-}
-
-/// Build the 16-byte deauth order. MUST match deauth_cmd_t byte-for-byte:
-/// op(u16) bssid[6] client[6] channel(u8) count(u8). [bssid]/[client] are 6 bytes each;
-/// client FF:FF:FF:FF:FF:FF = broadcast deauth.
-Uint8List buildDeauthFire({
-  required List<int> bssid,
-  required List<int> client,
-  required int channel,
-  required int count,
-}) {
-  assert(bssid.length == 6 && client.length == 6);
-  final b = Uint8List(16);
-  final bd = ByteData.view(b.buffer);
-  bd.setUint16(0, BeeCommand.deauthFire.op, Endian.little);
-  b.setRange(2, 8, bssid);
-  b.setRange(8, 14, client);
-  b[14] = channel & 0xFF;
-  b[15] = count & 0xFF;
-  return b;
 }
 
 /// Build the NetscanTarget payload for BeeGatt.chrNetscanTarget:

@@ -20,7 +20,9 @@ static const char* TAG = "storage";
 #define SD_PIN_SCK    7    // D8
 #define SD_PIN_MISO   8    // D9
 #define SD_PIN_MOSI   9    // D10
-#define SD_PIN_CS     3    // D2 — Seeed XIAO Expansion Board Base wires the SD CS here
+#define SD_PIN_CS     44   // D7 — groups CS with SCK/MISO/MOSI (D7-D10) on the one board edge.
+                           // GPIO44 is UART0 RX by default, but the console is on USB-Serial-JTAG,
+                           // so it's a free GPIO here. (Was D2/GPIO3, the Expansion Board's CS.)
 
 static bool s_ready;
 static sdmmc_card_t* s_card;
@@ -76,7 +78,7 @@ void storage_init(void) {
   }
 
   // Auto-prep the folder structure.
-  bool ok = ensure_dir(STORAGE_PCAP_DIR) & ensure_dir(STORAGE_SCRIPT_DIR);
+  bool ok = ensure_dir(STORAGE_PCAP_DIR);
   if (!ok) {
     ESP_LOGW(TAG, "card mounted but folder prep failed — running without SD storage");
     esp_vfs_fat_sdcard_unmount(STORAGE_MOUNT_POINT, s_card);
@@ -86,9 +88,9 @@ void storage_init(void) {
   }
 
   s_ready = true;
-  ESP_LOGI(TAG, "SD ready: %s (%llu MB), %s + %s prepped",
+  ESP_LOGI(TAG, "SD ready: %s (%llu MB), %s prepped",
            s_card->cid.name, ((uint64_t)s_card->csd.capacity * s_card->csd.sector_size) >> 20,
-           STORAGE_PCAP_DIR, STORAGE_SCRIPT_DIR);
+           STORAGE_PCAP_DIR);
 }
 
 bool storage_ready(void) { return s_ready; }

@@ -31,7 +31,7 @@ extern "C" void app_main(void) {
   netscan_target_init();   // RAM-only STA target store (netscan picker); no NVS
   radio_init(config_home_channel());
   swarm_roster_init();     // seed our own MAC so sensing modules never report ourselves
-  storage_init();          // mount + auto-prep the microSD (/pcaps, /scripts); degrades if absent
+  storage_init();          // mount + auto-prep the microSD (/pcaps); degrades if absent
   registry_init_all();     // init() each feature; false = disabled cleanly
   radio_start();           // superframe task begins on Core 0
   registry_start_all();

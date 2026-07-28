@@ -11,7 +11,8 @@ A modular, open-source security/recon tool disguised as a gamified "bee waifu" v
 ### MVP (Launch)
 - 🔍 **WiFi enumeration** — SSID discovery, MAC collection, RSSI mapping
 - 🌐 **Network scanning** — nmap-like port enumeration, alive scans
-- 📡 **Deauthentication PoC** — proof-of-concept frame injection
+- 🚨 **Threat detection** — deauth/disassoc flood + rogue-device (Pineapple/KARMA/pwnagotchi/Flipper/skimmer) sniffing
+- 🔎 **Find My presence (ambient)** — detects Apple Find My devices nearby and shows an approximate count (not a threat alert; no per-tag attribution)
 - 🔵 **BLE scanning** — device discovery and advertisement sniffing
 - 📊 **PCAP streaming** — real-time packet capture via USB-C to phone
 - 🕸️ **CSI motion detection** — WiFi tripwire using AP beacon signals
@@ -21,7 +22,7 @@ A modular, open-source security/recon tool disguised as a gamified "bee waifu" v
 - 📱 **Mobile app** — BLE Queen Bee controller with network visualization and swarm status
 
 ### Post-Launch (v1.1+)
-- DNS sniffing, device fingerprinting, rogue AP detection, probe injection, MQTT scanning, geolocation, packet-level anomaly detection, BLE fuzzing, raid boss encounter, OTA firmware updates
+- DNS sniffing, device fingerprinting, rogue AP detection, MQTT scanning, geolocation, packet-level anomaly detection, raid boss encounter, OTA firmware updates
 
 ---
 

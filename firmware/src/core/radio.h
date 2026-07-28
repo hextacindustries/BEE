@@ -1,6 +1,6 @@
 // core/radio.h — the sole owner of the radio (ARCHITECTURE §0.A / §1.2).
-// No other code calls esp_wifi_set_mode / esp_wifi_set_channel / promiscuous-enable
-// / raw-TX. Modules REQUEST a mode+channel and act only inside their granted slice
+// No other code calls esp_wifi_set_mode / esp_wifi_set_channel / promiscuous-enable.
+// Modules REQUEST a mode+channel and act only inside their granted slice
 // callback. MVP is modal, not concurrent: one WiFi consumer per superframe cycle,
 // bracketed by mesh rendezvous windows pinned to the home channel so channel-hopping
 // scans never silently kill the swarm (§8.2). The real-time scheduler is v1.1.
@@ -13,7 +13,6 @@ typedef enum : uint8_t {
   RADIO_MESH,          // home channel, ESP-NOW TX/RX rendezvous window
   RADIO_WIFI_PROMISC,  // sniff: wifi_enum hop / pcap dwell / csi lock
   RADIO_WIFI_STA,      // netscan, connected
-  RADIO_WIFI_RAWTX,    // deauth burst
 } radio_mode_t;
 
 typedef int16_t lease_id_t;              // -1 == invalid

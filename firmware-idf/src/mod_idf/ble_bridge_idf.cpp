@@ -17,6 +17,7 @@
 #include "host/ble_hs.h"
 #include "host/ble_gap.h"
 #include "host/ble_gatt.h"
+#include "host/ble_store.h"   // ble_store_util_delete_peer (repeat-pairing recovery)
 #include "services/gap/ble_svc_gap.h"
 #include "os/os_mbuf.h"
 #include "mod_idf/ble_host.h"
@@ -212,15 +213,11 @@ static void notify_telemetry(void) {
   s_battery_buf[0] = 100;
   notify_raw(h_battery, s_battery_buf, 1);
   radio_mode_t rm; uint8_t ch; radio_current(&rm, &ch);
-  // Byte 2 = capability/mode flags (READ-ONLY): bit0 deauth present (order-only, always fireable),
-  // bit1 Ducky (hid) mode live — set means a USBEE RUN will really type, clear means dry-run.
-  // The app reads these to drive the STINGER tab; firing is authorized by the app's confirm, not
-  // by a flag the phone sets here.
-  uint8_t caps = 0x01
-               | (config_get_u32(CFG_USB_MODE, 0) == 1 ? 0x02 : 0);
-  uint8_t st[3] = { (uint8_t)rm, ch, caps };
-  memcpy(s_status_buf, st, 3); s_status_len = 3;
-  notify_raw(h_status, st, 3);
+  // Status = {radio mode, channel}. (The former byte 2 capability flags — deauth present / Ducky
+  // HID live — went away with the offensive-capability removal.)
+  uint8_t st[2] = { (uint8_t)rm, ch };
+  memcpy(s_status_buf, st, 2); s_status_len = 2;
+  notify_raw(h_status, st, 2);
 }
 
 // ---- Directed messaging (MVP #8 + M6 reliable delivery) ----------------------
@@ -431,23 +428,12 @@ static int write_flat(struct ble_gatt_access_ctxt* ctxt, uint8_t* dst, uint16_t 
   return rc == 0 ? 0 : BLE_ATT_ERR_UNLIKELY;
 }
 
-// Config keys that are firing gates: NEVER settable over BLE (open-air arming vector).
-// CFG_USB_MODE is NOT here — it's a modal *port selector* (cdc console/PCAP <-> hid Ducky),
-// not a trigger. Selecting hid mode injects nothing; RUN + CFG_USBEE_ARMED still gate that.
-// The phone owns the selector so a sealed case needs no BOOT-button gymnastics to pick a mode.
+// Config keys that are firing gates: NEVER settable over BLE (open-air arming vector). The former
+// gated keys (deauth test-mode, USBEE arm) were retired with the offensive-capability removal, so
+// no key is gated today. Retained as the hook for any future gated key.
 static bool cfg_key_is_gated(uint16_t key) {
-  return key == CFG_DEAUTH_TEST_MODE || key == CFG_USBEE_ARMED;
-}
-
-// usb.mode is modal: cdc<->hid swaps which controller owns the shared USB PHY (GPIO19/20),
-// which only re-binds at boot. So a mode change persists to NVS then reboots to re-enumerate.
-// Deferred ~400 ms so the ATT write response flushes first; the phone reconnects (bonded).
-static void usbmode_reboot_cb(void*) { esp_restart(); }
-static void schedule_usbmode_reboot(void) {
-  static esp_timer_handle_t t = nullptr;
-  if (t) return;                                    // one-shot; ignore repeat writes mid-reboot
-  const esp_timer_create_args_t a = { .callback = &usbmode_reboot_cb, .name = "usbmode" };
-  if (esp_timer_create(&a, &t) == 0) esp_timer_start_once(t, 400 * 1000);
+  (void)key;
+  return false;
 }
 
 // ---- access callbacks (one per characteristic; dispatched via .arg id) -------
@@ -494,18 +480,9 @@ static int gatt_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt
       if (vlen < 2) return 0;
       uint16_t op = v[0] | ((uint16_t)v[1] << 8);
       evt_t e = {}; e.topic = TOPIC_COMMAND;
-      if (op == CMD_DEAUTH_FIRE) {
-        if (vlen < 16) return 0;                 // full deauth_cmd_t target (16 B), byte-exact
-        e.u.deauth.op = op;
-        memcpy(e.u.deauth.bssid,  v + 2, 6);
-        memcpy(e.u.deauth.client, v + 8, 6);
-        e.u.deauth.channel = v[14];
-        e.u.deauth.count   = v[15];
-      } else {
-        e.u.command.op = op;
-        if (vlen >= 6)  memcpy(&e.u.command.a, v + 2, 4);
-        if (vlen >= 10) memcpy(&e.u.command.b, v + 6, 4);
-      }
+      e.u.command.op = op;
+      if (vlen >= 6)  memcpy(&e.u.command.a, v + 2, 4);
+      if (vlen >= 10) memcpy(&e.u.command.b, v + 6, 4);
       bus_publish(TOPIC_COMMAND, &e);
       return 0;
     }
@@ -517,16 +494,7 @@ static int gatt_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt
         return 0;
       }
       int32_t val; memcpy(&val, v + 2, 4);
-      if (key == CFG_USB_MODE) {
-        uint32_t prev = config_get_u32(CFG_USB_MODE, 0);
-        config_set_u32(CFG_USB_MODE, (uint32_t)val);
-        if ((uint32_t)val != prev) {
-          ESP_LOGW(TAG, "usb.mode %u->%u; rebooting to re-enumerate USB", (unsigned)prev, (unsigned)val);
-          schedule_usbmode_reboot();
-        }
-      } else {
-        config_set_u32((config_key_t)key, (uint32_t)val);
-      }
+      config_set_u32((config_key_t)key, (uint32_t)val);
       return 0;
     }
     case A_NETSCAN_TGT: {
@@ -742,10 +710,33 @@ static int gap_event(struct ble_gap_event* event, void* arg) {
         s_conn_mtu = 0; s_conn_ms = now_ms();
         s_resync_started = false; s_resync = false; s_scan_subscribed = false;
         s_sdq_drain = true;                  // flush any SD-queued messages to this phone
+        {
+          struct ble_gap_conn_desc d;
+          if (ble_gap_conn_find(event->connect.conn_handle, &d) == 0)
+            ESP_LOGW(TAG, "connect: own_type=%d peer_id_type=%d peer_id=%02x:%02x:%02x:%02x:%02x:%02x bonded=%d enc=%d",
+                     d.our_id_addr.type, d.peer_id_addr.type,
+                     d.peer_id_addr.val[5], d.peer_id_addr.val[4], d.peer_id_addr.val[3],
+                     d.peer_id_addr.val[2], d.peer_id_addr.val[1], d.peer_id_addr.val[0],
+                     d.sec_state.bonded, d.sec_state.encrypted);
+        }
       } else {
         start_advertising();                 // failed connection → keep advertising
       }
       return 0;
+
+    case BLE_GAP_EVENT_ENC_CHANGE: {
+      // Diagnostic: did the link encrypt, and was it via a RESTORED bond (bonded=1, no re-pair) or
+      // a fresh pairing? status=0 + bonded=1 on a reconnect = NVS bond reuse working.
+      struct ble_gap_conn_desc d;
+      int frc = ble_gap_conn_find(event->enc_change.conn_handle, &d);
+      ESP_LOGW(TAG, "enc_change: status=%d encrypted=%d authenticated=%d bonded=%d key_size=%d",
+               event->enc_change.status,
+               frc == 0 ? d.sec_state.encrypted : -1,
+               frc == 0 ? d.sec_state.authenticated : -1,
+               frc == 0 ? d.sec_state.bonded : -1,
+               frc == 0 ? d.sec_state.key_size : -1);
+      return 0;
+    }
 
     case BLE_GAP_EVENT_DISCONNECT:
       s_connected = false; s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
@@ -768,6 +759,20 @@ static int gap_event(struct ble_gap_event* event, void* arg) {
         if (s_scan_subscribed) s_conn_ms = now_ms();       // count the fallback from "listening"
       }
       return 0;
+
+    case BLE_GAP_EVENT_REPEAT_PAIRING: {
+      // The peer already has a bond stored here but is pairing again — e.g. the phone forgot its
+      // side (app reinstall / "forget device") while our NVS bond persisted. Without handling this,
+      // NimBLE SILENTLY REFUSES the re-pair, so the link never encrypts and every WRITE_ENC control
+      // write (config/command/creds) is dropped while reads + notifications still work — the link
+      // "looks" connected but nothing you set takes. Delete the stale bond and let the fresh pairing
+      // proceed so a returning phone can always re-establish an encrypted link.
+      struct ble_gap_conn_desc desc;
+      if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0)
+        ble_store_util_delete_peer(&desc.peer_id_addr);
+      ESP_LOGW(TAG, "repeat pairing — dropped stale bond, retrying");
+      return BLE_GAP_REPEAT_PAIRING_RETRY;
+    }
 
     default:
       return 0;

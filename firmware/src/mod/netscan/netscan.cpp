@@ -32,7 +32,7 @@
 
 // ---- BENCH ONLY: prove the full connect→DHCP→scan→publish path without a phone. Fills a
 // target + auto-fires one scan a few seconds after boot. MUST stay commented out in any
-// shipped build — and never commit real credentials. (Same discipline as deauth's bench.)
+// shipped build — and never commit real credentials.
 // #define NETSCAN_BENCH_SSID "your-ap"
 // #define NETSCAN_BENCH_PASS "your-pass"
 

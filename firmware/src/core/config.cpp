@@ -13,8 +13,6 @@ static const char* nvs_key(config_key_t k) {
     case CFG_HOME_CHANNEL:     return "home_ch";
     case CFG_POWER_MODE:       return "pwr_mode";
     case CFG_SCAN_INTENSITY:   return "scan_int";
-    case CFG_DEAUTH_TEST_MODE: return "deauth_tm";
-    case CFG_USB_MODE:         return "usb_mode";
     case CFG_MAX_RELAY_DEPTH:  return "relay_dep";
     case CFG_VPET_STATS:       return "vpet_st";
     case CFG_CSI_ENABLED:      return "csi_en";
@@ -22,7 +20,6 @@ static const char* nvs_key(config_key_t k) {
     case CFG_PCAP_CHANNEL:     return "pcap_ch";
     case CFG_NETSCAN_ENABLED:  return "netscan_en";
     case CFG_NETSCAN_OPEN_ONLY:return "netscan_oo";
-    case CFG_USBEE_ARMED:     return "usbee_arm";
     default:                   return "unknown";
   }
 }

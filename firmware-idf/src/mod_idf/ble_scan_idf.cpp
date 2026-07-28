@@ -93,6 +93,29 @@ static void ble_anom_emit(uint8_t subtype, const uint8_t* mac, int8_t rssi) {
            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], rssi);
 }
 
+// Cheap Bluetooth serial/UART modules whose *stock* advertised name is a plausible card-skimmer
+// signature. HC-03/05/06 are Bluetooth **Classic** (BR/EDR) SPP modules — the classic skimmer
+// default — and a BLE-only scanner physically cannot see a real one (see tools/bee_classic_beacon
+// for the proof); they're kept only for the rare BLE-named clone. HC-08 / HMSoft / BT05 / MLT-BT05
+// / JDY-08 are the CC254x BLE UART bridges (HM-10 and its clones) a *BLE* skimmer would more
+// likely use. Honesty caveats baked in: only HC-08 has any documented field tie to a real skimmer
+// (Krebs, 2019), the rest are "plausible cheap BLE UART part" — and every one of these names is
+// ALSO the factory default on countless hobby modules. So a match is a POSSIBLE skimmer module,
+// not a confirmed one (the app headline says "SKIMMER MODULE?" for exactly this reason), and we
+// deliberately match only the exact stock name — a deployed skimmer usually keeps the default,
+// a real product almost always renames. Low-confidence heuristic by design.
+static bool ble_name_is_skimmer_module(const uint8_t* name, uint8_t len) {
+  static const char* const kNames[] = {
+      "HC-03", "HC-05", "HC-06",                          // classic SPP (default skimmer name)
+      "HC-08", "HMSoft", "BT05", "MLT-BT05", "JDY-08",    // BLE CC254x UART bridges / HM-10 clones
+  };
+  for (const char* n : kNames) {
+    const size_t nl = strlen(n);
+    if (len == nl && !memcmp(name, n, nl)) return true;
+  }
+  return false;
+}
+
 // Inspect one parsed advertisement for the sniffer signatures.
 static void classify_ble(const struct ble_hs_adv_fields* f, const uint8_t* mac, int8_t rssi) {
   if (f->mfg_data && f->mfg_data_len >= 2) {
@@ -113,10 +136,8 @@ static void classify_ble(const struct ble_hs_adv_fields* f, const uint8_t* mac, 
     uint16_t v = ble_uuid_u16(&f->uuids16[i].u);
     if (v == 0x3081 || v == 0x3082 || v == 0x3083) { ble_anom_emit(ANOM_BLE_FLIPPER, mac, rssi); break; }
   }
-  if (f->name && f->name_len == 5) {
-    if (!memcmp(f->name, "HC-03", 5) || !memcmp(f->name, "HC-05", 5) || !memcmp(f->name, "HC-06", 5))
-      ble_anom_emit(ANOM_BLE_SKIMMER, mac, rssi);
-  }
+  if (f->name && f->name_len && ble_name_is_skimmer_module(f->name, f->name_len))
+    ble_anom_emit(ANOM_BLE_SKIMMER, mac, rssi);
 }
 
 static void handle_report(const struct ble_gap_disc_desc* d) {

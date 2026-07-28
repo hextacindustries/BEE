@@ -61,15 +61,13 @@ static void wifi_bring_up(void) {
 // The one place that touches mode/channel/promiscuous. Only re-applies on change.
 static void apply(radio_mode_t mode, uint8_t ch) {
   if (mode == s_cur_mode && ch == s_cur_ch) return;
-  // Promiscuous must be on for raw 802.11 injection too (esp_wifi_80211_tx), so RAWTX
-  // shares the promiscuous data-plane with PROMISC — deauth transmits inside its slice.
-  bool want_promisc = (mode == RADIO_WIFI_PROMISC || mode == RADIO_WIFI_RAWTX);
-  bool have_promisc = (s_cur_mode == RADIO_WIFI_PROMISC || s_cur_mode == RADIO_WIFI_RAWTX);
+  bool want_promisc = (mode == RADIO_WIFI_PROMISC);
+  bool have_promisc = (s_cur_mode == RADIO_WIFI_PROMISC);
   if (want_promisc != have_promisc)
     esp_wifi_set_promiscuous(want_promisc);
   // In connected STA mode the WiFi stack owns the channel — it locks to the AP on
   // association. Forcing esp_wifi_set_channel by hand there tears the link down, so only
-  // the non-connected modes (mesh / promiscuous / raw-TX) set the channel manually.
+  // the non-connected modes (mesh / promiscuous) set the channel manually.
   if (mode != RADIO_WIFI_STA && ch != s_cur_ch)
     esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
   s_cur_mode = mode;
@@ -91,7 +89,7 @@ static bool pick(radio_mode_t want, lease_t* out) {
   return found;
 }
 
-// Highest-priority in-use WiFi consumer (any of PROMISC/STA/RAWTX).
+// Highest-priority in-use WiFi consumer (any of PROMISC/STA).
 static bool pick_wifi(lease_t* out) {
   bool found = false;
   taskENTER_CRITICAL(&s_mux);
@@ -99,7 +97,7 @@ static bool pick_wifi(lease_t* out) {
   for (int i = 0; i < MAX_LEASES; i++) {
     if (!s_leases[i].used) continue;
     radio_mode_t m = s_leases[i].mode;
-    if (m != RADIO_WIFI_PROMISC && m != RADIO_WIFI_STA && m != RADIO_WIFI_RAWTX) continue;
+    if (m != RADIO_WIFI_PROMISC && m != RADIO_WIFI_STA) continue;
     if (best < 0 || s_leases[i].priority > s_leases[best].priority) best = i;
   }
   if (best >= 0) { *out = s_leases[best]; found = true; }
