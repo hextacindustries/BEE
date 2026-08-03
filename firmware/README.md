@@ -133,6 +133,20 @@ offensive-capability removal; those values are left unused so the wire vocabular
 | `CMD_NETSCAN_STOP`  | `0x0031` | — | Abort an in-progress scan, disconnect, resume mesh. | — |
 | `CMD_CLEAR_APS` | `0x0050` | — | Clear WiFi history (TLV_AP records). | — |
 | `CMD_CLEAR_BLE` | `0x0051` | — | Clear BLE history (TLV_BLE records). | — |
+| `CMD_SET_NAME` | `0x0060` | `{len:u8, utf8[len≤20]}` | Set/rename this BEE (the swarm-visible operator name). Persists to NVS, becomes the GAP adv name, propagates over gossip (`TLV_NAME`). | owner-only (WRITE_ENC bond) |
+| `CMD_RELEASE` | `0x0061` | — | Unbond this BEE: delete the bond, clear owner/name, revert to UNCLAIMED (advertises `BEE-<code>` again). | owner-only (WRITE_ENC bond) |
+
+**Claim / naming.** A BEE is in one of two persisted states. **UNCLAIMED** (factory / after
+release): advertises `BEE-<code>` where `code` is a 6-digit number generated once and kept in
+NVS; pairing is MITM passkey (`DISPLAY_ONLY`) with `code` injected as the passkey, so the phone
+must enter the code shown in the name. The first phone to pair latches as the exclusive **owner**
+(matched on its BLE identity address). **CLAIMED**: advertises the operator `name` (e.g. `Buzzby`,
+assigned by the app from its wordlist on first bond); any non-owner central is disconnected at
+GAP connect. The owner renames via `CMD_SET_NAME` or reverts to UNCLAIMED via `CMD_RELEASE`. The
+code is **not** a strong secret (it is visible in the adv name) — the real barrier is bond
+exclusivity / trust-on-first-use. Claim state mirrors to microSD `/claim.bin`; dropping a
+`/RELEASE` marker on the card forces UNCLAIMED at the next boot (a local physical-access
+recovery, never honored over the air).
 
 ### Config characteristic — `BEE00102` (read/write)
 
@@ -173,7 +187,7 @@ future gated key.
 
 | Characteristic | UUID | Payload |
 |----------------|------|---------|
-| ScanStream | `BEE00201` | Chunked TLV scan records (`§7.2`: 6-byte header + TLV area). Peer records carry a `TLV_ORIGIN` (0x20) attribution marker + peer MOOD records; local records default to origin 0. **TLV_AP and TLV_BLE now carry trailing age/active fields:** `TLV_AP` ends with `age_s(u16 LE) active(u8)`; `TLV_BLE` ends with `name_len(u8) name[name_len] age_s(u16 LE) active(u8)`. **Forward-compatible:** a decoder that stops at the old length defaults `age_s=0, active=1, name=∅`. **Encoder sentinel:** `now_ms==0` encodes `age_s=0, active=1` (gossip uses this; phone-link passes real clock). |
+| ScanStream | `BEE00201` | Chunked TLV scan records (`§7.2`: 6-byte header + TLV area). Peer records carry a `TLV_ORIGIN` (0x20) attribution marker + peer MOOD records; local records default to origin 0. Peer operator names ride a `TLV_NAME` (0x21) record: `node_id(u16 LE) name_len(u8) name[name_len≤20]`. **TLV_AP and TLV_BLE now carry trailing age/active fields:** `TLV_AP` ends with `age_s(u16 LE) active(u8)`; `TLV_BLE` ends with `name_len(u8) name[name_len] age_s(u16 LE) active(u8)`. **Forward-compatible:** a decoder that stops at the old length defaults `age_s=0, active=1, name=∅`. **Encoder sentinel:** `now_ms==0` encodes `age_s=0, active=1` (gossip uses this; phone-link passes real clock). |
 | Status | `BEE00103` | `{mode:u8, channel:u8}` |
 | NetscanStatus | `BEE00105` | `{state:u8, reason:u8, hosts:u16, ports:u16, ip[4], ssid_len:u8, ssid}` — netscan run progress/outcome (connecting→scanning→done/failed) so the phone can show whether a scan joined and what it found |
 | Metrics | `BEE00302` | `{uptime_s:u32, free_heap:u32, bus_drops:u32}` |
