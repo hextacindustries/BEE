@@ -629,6 +629,12 @@ static const ble_uuid16_t u_chr_battery = BLE_UUID16_INIT(0x2A19);
 // WRITE = WRITE | WRITE_ENC on every control write: NimBLE refuses the write (and triggers
 // pairing) until the link is encrypted, so commands/config/creds never cross plaintext.
 #define F_WENC (BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC)
+// READ = READ | READ_ENC on every data read. Once a BEE is CLAIMED only the bonded owner holds an
+// encrypted link, so scan/status/telemetry/identity reads fail CLOSED for anyone else — fixed and
+// independent of the async owner-exclusivity disconnect (which can race an ATT read). While
+// UNCLAIMED a central must pair (enter the code) to read too: the code gates reads as well as
+// control. Transparent to the Queen app, which always bonds before it reads.
+#define F_RENC (BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC)
 
 // Per-service characteristic tables. In C, a compound literal at file scope has static storage;
 // in C++ it has automatic storage even inside a static initializer (GCC 14 -Werror=dangling-
@@ -637,13 +643,13 @@ static const struct ble_gatt_chr_def s_chrs_control[] = {
   { .uuid = &u_chr_command.u,      .access_cb = gatt_access, .arg = (void*)A_COMMAND,
     .flags = F_WENC },
   { .uuid = &u_chr_config.u,       .access_cb = gatt_access, .arg = (void*)A_CONFIG,
-    .flags = BLE_GATT_CHR_F_READ | F_WENC },
+    .flags = F_RENC | F_WENC },
   { .uuid = &u_chr_netscan_tgt.u,  .access_cb = gatt_access, .arg = (void*)A_NETSCAN_TGT,
     .flags = F_WENC },
   { .uuid = &u_chr_status.u,       .access_cb = gatt_access, .arg = (void*)A_STATUS,
-    .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .val_handle = &h_status },
+    .flags = F_RENC | BLE_GATT_CHR_F_NOTIFY, .val_handle = &h_status },
   { .uuid = &u_chr_netscan_stat.u, .access_cb = gatt_access, .arg = (void*)A_NETSCAN_STAT,
-    .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .val_handle = &h_netscan_stat },
+    .flags = F_RENC | BLE_GATT_CHR_F_NOTIFY, .val_handle = &h_netscan_stat },
   { 0 },
 };
 static const struct ble_gatt_chr_def s_chrs_scandata[] = {
@@ -655,24 +661,25 @@ static const struct ble_gatt_chr_def s_chrs_scandata[] = {
 };
 static const struct ble_gatt_chr_def s_chrs_telemetry[] = {
   { .uuid = &u_chr_battery.u,      .access_cb = gatt_access, .arg = (void*)A_BATTERY,
-    .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .val_handle = &h_battery },
+    .flags = F_RENC | BLE_GATT_CHR_F_NOTIFY, .val_handle = &h_battery },
   { .uuid = &u_chr_metrics.u,      .access_cb = gatt_access, .arg = (void*)A_METRICS,
-    .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .val_handle = &h_metrics },
+    .flags = F_RENC | BLE_GATT_CHR_F_NOTIFY, .val_handle = &h_metrics },
   { 0 },
 };
 static const struct ble_gatt_chr_def s_chrs_vpet[] = {
   { .uuid = &u_chr_vpet_stats.u,   .access_cb = gatt_access, .arg = (void*)A_VPET_STATS,
-    .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .val_handle = &h_vpet_stats },
+    .flags = F_RENC | BLE_GATT_CHR_F_NOTIFY, .val_handle = &h_vpet_stats },
   { .uuid = &u_chr_vpet_int.u,     .access_cb = gatt_access, .arg = (void*)A_VPET_INT,
     .flags = F_WENC },
   { 0 },
 };
-// Messaging service (§7 / MVP #8): Identity is an open READ (a public key + node_id — meant to be
-// shared as a QR); AddFriend + SendMsg are WRITE_ENC (control writes need the bonded, encrypted
-// link, same rail as commands); MsgStream notifies decrypted inbound text.
+// Messaging service (§7 / MVP #8): Identity READ (a public key + node_id, shown by the owner's app
+// as a QR) is now READ_ENC like the other reads — the pubkey isn't secret, but under the claim
+// model only the bonded owner reads its BEE. AddFriend + SendMsg are WRITE_ENC (control writes need
+// the bonded, encrypted link, same rail as commands); MsgStream notifies decrypted inbound text.
 static const struct ble_gatt_chr_def s_chrs_messaging[] = {
   { .uuid = &u_chr_identity.u,     .access_cb = gatt_access, .arg = (void*)A_IDENTITY,
-    .flags = BLE_GATT_CHR_F_READ },
+    .flags = F_RENC },
   { .uuid = &u_chr_addfriend.u,    .access_cb = gatt_access, .arg = (void*)A_ADDFRIEND,
     .flags = F_WENC },
   { .uuid = &u_chr_removefriend.u, .access_cb = gatt_access, .arg = (void*)A_REMOVEFRIEND,
@@ -785,13 +792,16 @@ static int gap_event(struct ble_gap_event* event, void* arg) {
                      d.peer_id_addr.val[5], d.peer_id_addr.val[4], d.peer_id_addr.val[3],
                      d.peer_id_addr.val[2], d.peer_id_addr.val[1], d.peer_id_addr.val[0],
                      d.sec_state.bonded, d.sec_state.encrypted);
-            // Owner exclusivity: once CLAIMED only the owner may stay connected — a non-owner is
-            // dropped immediately (can't even read scan data). A returning owner's bond resolves
-            // their identity at connect, so it matches; a stranger's address won't. UNCLAIMED lets
-            // anyone connect (to claim). Re-checked on ENC_CHANGE once an RPA resolves to identity.
-            uint8_t addr[7]; pack_id_addr(&d.peer_id_addr, addr);
-            if (claim_get()->claimed && !claim_is_owner(addr)) {
-              ESP_LOGW(TAG, "non-owner connect while claimed — terminating");
+            // Owner exclusivity: while CLAIMED, only the bonded owner may hold the connection.
+            // Gate on the BOND, not an address match: a returning owner is already bonded (NimBLE
+            // knows its stored keys at connect, even for an RPA), so it is never wrongly dropped —
+            // the address-at-connect check risked exactly that when host-side resolution hadn't run.
+            // Any UNBONDED central while CLAIMED is a stranger: drop it (it also can't read anything
+            // now that reads are READ_ENC — this just frees the single connection slot). UNCLAIMED
+            // lets anyone connect to claim. A non-owner that somehow holds a stale bond is caught on
+            // ENC_CHANGE (owner check + bond delete).
+            if (claim_get()->claimed && !d.sec_state.bonded) {
+              ESP_LOGW(TAG, "unbonded central while claimed — terminating (owner exclusivity)");
               ble_gap_terminate(event->connect.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
             }
           }
@@ -820,7 +830,8 @@ static int gap_event(struct ble_gap_event* event, void* arg) {
         if (!claim_get()->claimed) {
           if (claim_latch_owner(addr)) ESP_LOGW(TAG, "claim latched — this phone is now the owner");
         } else if (!claim_is_owner(addr)) {
-          ESP_LOGW(TAG, "non-owner authenticated while claimed — terminating");
+          ESP_LOGW(TAG, "non-owner authenticated while claimed — terminating + dropping its bond");
+          ble_store_util_delete_peer(&d.peer_id_addr);   // else a repeat pairer churns NVS/bond slots
           ble_gap_terminate(event->enc_change.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
         }
       }
