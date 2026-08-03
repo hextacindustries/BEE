@@ -99,6 +99,27 @@ const _ink = _bg; // FAB foreground on the amber "Scan" button
   }
 }
 
+// Mood → Queen pose art. 6 firmware moods over 5 pose files: fierce & agitated
+// share the angry pose (both are the "provoked" read); the rest map 1:1. When the
+// BEE is in stasis (dormant), she sleeps regardless of the last mood byte.
+String _queenPose(VpetMood? m, {bool stasis = false}) {
+  if (stasis) return 'assets/pose_sleepy_sleepy.png';
+  switch (m) {
+    case VpetMood.fierce:
+    case VpetMood.agitated:
+      return 'assets/pose_neutral_angry.png';
+    case VpetMood.alert:
+      return 'assets/pose_neutral_neutral.png';
+    case VpetMood.curious:
+      return 'assets/pose_think_think.png';
+    case VpetMood.calm:
+      return 'assets/pose_neutral_happy.png';
+    case VpetMood.dormant:
+    case null:
+      return 'assets/pose_sleepy_sleepy.png';
+  }
+}
+
 // ---- rename dialog (phone-local nickname) -----------------------------------
 Future<void> _renameBee(BuildContext context, String id, String? current) async {
   final controller = TextEditingController(text: current ?? '');
@@ -243,10 +264,38 @@ class QueenApp extends StatelessWidget {
       theme: ThemeData(
         useMaterial3: true,
         colorScheme: scheme,
-        scaffoldBackgroundColor: _bg,
+        // Transparent so the app-wide background art (see builder) shows through
+        // every route; panels/cards keep their own opaque fills for legibility.
+        scaffoldBackgroundColor: Colors.transparent,
         fontFamily: 'monospace', // terminal feel without vendoring a font
       ),
+      builder: (context, child) => _AppBackground(child: child ?? const SizedBox()),
       home: const HomeScreen(),
+    );
+  }
+}
+
+// App-wide background art. Sits behind every route (wired via MaterialApp.builder):
+// the full-bleed background.png under a dark scrim tuned so the terminal-style panels
+// and text stay readable while the art still reads through. _bg is the base fill so
+// nothing flashes untinted before the image decodes.
+class _AppBackground extends StatelessWidget {
+  const _AppBackground({required this.child});
+  final Widget child;
+  @override
+  Widget build(BuildContext context) {
+    return DecoratedBox(
+      decoration: const BoxDecoration(color: _bg),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          Image.asset('assets/background.png',
+              fit: BoxFit.cover, filterQuality: FilterQuality.medium),
+          // scrim: keeps the dense SWARM/NET/CHAT screens legible over the art
+          ColoredBox(color: _bg.withValues(alpha: 0.70)),
+          child,
+        ],
+      ),
     );
   }
 }
@@ -406,7 +455,7 @@ class _ConnectedShellState extends State<_ConnectedShell> {
       _ => _NetworkScreen(),
     };
     return Scaffold(
-      backgroundColor: _bg,
+      backgroundColor: Colors.transparent,
       body: SafeArea(
         child: Stack(
           children: [
@@ -704,7 +753,7 @@ class _HiveScreenState extends State<_HiveScreen>
           child: AnimatedBuilder(
             animation: Listenable.merge([_pulse, _heart]),
             builder: (context, _) =>
-                _hiveScene(m.color, v?.stasis == true, peers, _pulse.value),
+                _hiveScene(m.color, v?.mood, v?.stasis == true, peers, _pulse.value),
           ),
         ),
         const SizedBox(height: 8),
@@ -790,10 +839,10 @@ class _HiveScreenState extends State<_HiveScreen>
             ], stops: const [0.1, 1.0]),
           ),
           alignment: Alignment.center,
-          child: Image.asset('assets/jooubachi.png',
+          child: Image.asset(_queenPose(null),
               width: 142,
               height: 142,
-              filterQuality: FilterQuality.none,
+              filterQuality: FilterQuality.medium,
               fit: BoxFit.contain),
         ),
         const SizedBox(height: 12),
@@ -848,7 +897,7 @@ class _HiveScreenState extends State<_HiveScreen>
   // The hive tableau. Centre = the Queen (this phone). One bright foreground node =
   // the BLE-linked BEE (its own mood colour). Dimmer background nodes = mesh-only
   // peers, arranged on a wider orbit and faded by how long since we last heard them.
-  Widget _hiveScene(Color linkedMood, bool stasis, List<PeerState> peers, double pulse) {
+  Widget _hiveScene(Color linkedMood, VpetMood? mood, bool stasis, List<PeerState> peers, double pulse) {
     final queenGlow = stasis ? _slate : linkedMood;
     final heart = _heart.value; // 0..1 one-shot
     final n = peers.length;
@@ -940,10 +989,10 @@ class _HiveScreenState extends State<_HiveScreen>
                   ], stops: const [0.1, 1.0]),
                 ),
                 alignment: Alignment.center,
-                child: Image.asset('assets/jooubachi.png',
+                child: Image.asset(_queenPose(mood, stasis: stasis),
                     width: 142,
                     height: 142,
-                    filterQuality: FilterQuality.none,
+                    filterQuality: FilterQuality.medium,
                     fit: BoxFit.contain),
               ),
             ),
@@ -1242,7 +1291,7 @@ class _AlertsDashboardState extends State<_AlertsDashboard> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: _bg,
+      backgroundColor: Colors.transparent,
       appBar: AppBar(
         backgroundColor: _panelDark,
         foregroundColor: _amber,
@@ -1755,7 +1804,7 @@ class _NetworkScreen extends StatelessWidget {
 // [pinKind] selects which pin-store bucket backs the Pinned section (ObsKind.wifiAp for the
 // WiFi tab, ObsKind.bleDev for BLE) — per the resolved model, WiFi STAs are never shown as
 // pinned even if somehow pinned, only APs.
-class SectionedObsList extends StatelessWidget {
+class SectionedObsList extends StatefulWidget {
   final List<Observation> items;
   final ObsKind pinKind;
   final String empty;
@@ -1795,19 +1844,30 @@ class SectionedObsList extends StatelessWidget {
   }
 
   @override
-  Widget build(BuildContext context) {
-    final pins = bee.pinnedFor(pinKind);
-    final pinnedKeys = pins.map((p) => p.key).toSet();
-    final byKey = {for (final o in items) _key(o): o};
+  State<SectionedObsList> createState() => _SectionedObsListState();
+}
 
-    final active = items.where((o) => o.active && !pinnedKeys.contains(_key(o))).toList()
-      ..sort((a, b) => b.rssi.compareTo(a.rssi));
+class _SectionedObsListState extends State<SectionedObsList> {
+  bool _seenCollapsed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final items = widget.items;
+    final pins = bee.pinnedFor(widget.pinKind);
+    final pinnedKeys = pins.map((p) => p.key).toSet();
+    final byKey = {for (final o in items) SectionedObsList._key(o): o};
+
+    final active =
+        items.where((o) => o.active && !pinnedKeys.contains(SectionedObsList._key(o))).toList()
+          ..sort((a, b) => b.rssi.compareTo(a.rssi));
     final seenEpoch = DateTime.fromMillisecondsSinceEpoch(0);
-    final seen = items.where((o) => !o.active && !pinnedKeys.contains(_key(o))).toList()
-      ..sort((a, b) => (bee.seenAt(_key(b)) ?? seenEpoch).compareTo(bee.seenAt(_key(a)) ?? seenEpoch));
+    final seen =
+        items.where((o) => !o.active && !pinnedKeys.contains(SectionedObsList._key(o))).toList()
+          ..sort((a, b) => (bee.seenAt(SectionedObsList._key(b)) ?? seenEpoch)
+              .compareTo(bee.seenAt(SectionedObsList._key(a)) ?? seenEpoch));
 
     final body = (pins.isEmpty && active.isEmpty && seen.isEmpty)
-        ? Center(child: Text(empty, style: const TextStyle(color: Colors.white38)))
+        ? Center(child: Text(widget.empty, style: const TextStyle(color: Colors.white38)))
         : ListView(
             padding: const EdgeInsets.symmetric(vertical: 4),
             children: [
@@ -1815,7 +1875,7 @@ class SectionedObsList extends StatelessWidget {
                 _sectionHeader('📌 PINNED'),
                 for (final p in pins)
                   _ObsTile(
-                    byKey[p.key] ?? _fromPinned(p),
+                    byKey[p.key] ?? SectionedObsList._fromPinned(p),
                     pinned: true,
                     active: byKey[p.key]?.active ?? false,
                     lastSeen: byKey.containsKey(p.key)
@@ -1826,12 +1886,18 @@ class SectionedObsList extends StatelessWidget {
               if (active.isNotEmpty) ...[
                 _sectionHeader('● ACTIVE'),
                 for (final o in active)
-                  _ObsTile(o, pinned: false, active: true, lastSeen: bee.seenAt(_key(o))),
+                  _ObsTile(o,
+                      pinned: false, active: true, lastSeen: bee.seenAt(SectionedObsList._key(o))),
               ],
               if (seen.isNotEmpty) ...[
-                _sectionHeader('○ SEEN'),
-                for (final o in seen)
-                  _ObsTile(o, pinned: false, active: false, lastSeen: bee.seenAt(_key(o))),
+                _collapsibleHeader('○ SEEN', seen.length, _seenCollapsed,
+                    () => setState(() => _seenCollapsed = !_seenCollapsed)),
+                if (!_seenCollapsed)
+                  for (final o in seen)
+                    _ObsTile(o,
+                        pinned: false,
+                        active: false,
+                        lastSeen: bee.seenAt(SectionedObsList._key(o))),
               ],
             ],
           );
@@ -1842,8 +1908,9 @@ class SectionedObsList extends StatelessWidget {
           alignment: Alignment.centerRight,
           child: IconButton(
             icon: const Icon(Icons.delete_sweep, size: 20, color: _muted),
-            tooltip: clearTitle,
-            onPressed: () => _confirmClearObs(context, clearTitle, clearBody, onClear),
+            tooltip: widget.clearTitle,
+            onPressed: () =>
+                _confirmClearObs(context, widget.clearTitle, widget.clearBody, widget.onClear),
           ),
         ),
         Expanded(child: body),
@@ -1857,6 +1924,28 @@ Widget _sectionHeader(String label) => Padding(
       child: Text(label,
           style: const TextStyle(
               fontSize: 11, fontWeight: FontWeight.w700, letterSpacing: 0.6, color: _muted)),
+    );
+
+// A section header the user can tap to collapse/expand its list (used for the long "Seen"
+// list). The label Text is kept standalone so tests/lookups still match on it exactly; the
+// chevron + count ride alongside it.
+Widget _collapsibleHeader(String label, int count, bool collapsed, VoidCallback onTap) =>
+    InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(11, 10, 14, 4),
+        child: Row(
+          children: [
+            Icon(collapsed ? Icons.chevron_right : Icons.expand_more, size: 18, color: _muted),
+            const SizedBox(width: 3),
+            Text(label,
+                style: const TextStyle(
+                    fontSize: 11, fontWeight: FontWeight.w700, letterSpacing: 0.6, color: _muted)),
+            const SizedBox(width: 6),
+            Text('$count', style: const TextStyle(fontSize: 11, color: _dim)),
+          ],
+        ),
+      ),
     );
 
 Future<void> _confirmClearObs(
@@ -2760,7 +2849,7 @@ class _ConversationPageState extends State<_ConversationPage> {
         final msgs = bee.thread(widget.nodeId);
         _scrollToEnd();
         return Scaffold(
-          backgroundColor: _bg,
+          backgroundColor: Colors.transparent,
           appBar: AppBar(
             backgroundColor: _panelDark,
             title: Column(

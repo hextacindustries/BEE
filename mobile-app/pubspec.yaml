@@ -74,6 +74,12 @@ flutter:
   assets:
     - assets/jooubachi.png
     - assets/hachi.png
+    - assets/background.png
+    - assets/pose_neutral_neutral.png
+    - assets/pose_neutral_happy.png
+    - assets/pose_neutral_angry.png
+    - assets/pose_sleepy_sleepy.png
+    - assets/pose_think_think.png
 
   # The VPET/SWARM screens want a terminal-mono feel (mockup used JetBrains Mono). We use
   # the platform monospace family rather than vendoring a ttf — no asset-licensing burden for
