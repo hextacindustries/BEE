@@ -15,6 +15,7 @@ typedef enum {
   TOPIC_COMMAND     = 1u << 3,  // control op from the phone (ble_bridge)
   TOPIC_STATUS      = 1u << 4,  // module/system status
   TOPIC_BLOB        = 1u << 5,  // PSRAM blob handle published (PCAP/CSI bulk)
+  TOPIC_NAME        = 1u << 6,  // swarm operator name (self on change, or a peer via gossip)
 } topic_t;
 
 // ---- Canonical observation (ARCHITECTURE §2.1). kind is 1 byte, not a wide enum,
@@ -80,6 +81,9 @@ static_assert(sizeof(bee_observation_t) <= 52, "observation record too large");
 // ---- Small non-observation payloads ----------------------------------------
 typedef struct { uint16_t key; int32_t value; } config_evt_t;   // which key changed
 typedef struct { uint16_t op;  int32_t a, b;  } command_evt_t;  // phone control op
+// Swarm operator name (TOPIC_NAME). node_id 0 = this BEE's own name (published on a
+// SetName change); node_id != 0 = a peer's name republished from a gossip TLV_NAME.
+typedef struct { uint16_t node_id; char name[21]; } name_evt_t;  // 23 B
 
 // Phone control ops carried in command_evt_t.op (TOPIC_COMMAND). The 0x0020 (deauth fire) and
 // 0x0040/0x0041 (USBEE run/stop) ops were retired with the offensive-capability removal; their
@@ -90,6 +94,8 @@ typedef enum : uint16_t {
   CMD_NETSCAN_STOP  = 0x0031,   // abort an in-progress scan, disconnect, resume mesh
   CMD_CLEAR_APS     = 0x0050,   // wipe WiFi history (bridge AP cache + wifi_enum table)
   CMD_CLEAR_BLE     = 0x0051,   // wipe BLE history (bridge BLE cache + ble_scan table)
+  CMD_SET_NAME      = 0x0060,   // owner sets/renames this BEE (WRITE_ENC); payload {len:u8, utf8[len≤20]}
+  CMD_RELEASE       = 0x0061,   // owner unbonds this BEE (WRITE_ENC); reverts to UNCLAIMED (BEE-<code>)
 } command_op_t;
 
 // ---- Netscan status (mod/netscan → ble_bridge → phone) ----------------------
@@ -166,6 +172,7 @@ typedef struct {
     config_evt_t      config;
     command_evt_t     command;
     vpet_evt_t        vpet;
+    name_evt_t        name;
     netscan_status_t  ns_status;
     blob_handle_t     blob;
     uint8_t           raw[52];
