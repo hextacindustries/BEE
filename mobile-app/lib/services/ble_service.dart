@@ -15,6 +15,7 @@ import '../protocol/chunk.dart';
 import '../protocol/wire.dart';
 import '../protocol/msg.dart';
 import '../models/observation.dart';
+import '../bee_names.dart';
 import 'shadow_alerts.dart';
 import '../feature_flags.dart';
 
@@ -109,6 +110,16 @@ class BleService extends ChangeNotifier {
   BluetoothDevice? _device;
   String _connectedAdvName = '';
   String? get connectedId => _device?.remoteId.str;
+
+  // Set when the last connect attempt failed in a way we can explain — currently 'claimed'
+  // (the BEE is owned by another phone and dropped us). Null on success / plain failure.
+  // Cleared at the start of each connect(); the UI reads + clears it after showing a banner.
+  String? _lastConnectError;
+  String? get lastConnectError => _lastConnectError;
+  void clearConnectError() {
+    _lastConnectError = null;
+    notifyListeners();
+  }
 
   // ---- phone-local nicknames ({remoteId -> name}) ---------------------------
   // Names live on this phone only. Cross-Queen/device-stored identity needs BLE
@@ -404,8 +415,9 @@ class BleService extends ChangeNotifier {
     _connSub?.cancel();
     _connSub = null;
 
+    _lastConnectError = null;
     try {
-      await _establish(device);
+      final newlyBonded = await _establish(device);
       _setLink(LinkState.connected);
       // Background delivery: a shadow alert only reaches the operator if Android hasn't
       // deprioritized the app, which it will within minutes of backgrounding unless a
@@ -421,15 +433,53 @@ class BleService extends ChangeNotifier {
           unawaited(ShadowAlerts.instance.stopBackgroundService());
         }
       });
+      // Claim/naming (fire-and-forget so it never blocks the UI reaching 'connected').
+      unawaited(_postConnectClaim(device, newlyBonded, advName));
     } catch (e) {
       debugPrint('connect failed: $e');
+      // Owner exclusivity: a BEE claimed by ANOTHER phone terminates our link during bring-up.
+      // Heuristic — the BEE advertises a claimed name (not BEE-<code>) and we hold no bond, yet
+      // the link wouldn't establish → surface it so the UI can explain rather than just "failed".
+      if (advName.isNotEmpty && !_looksUnclaimed(advName)) {
+        final bonded =
+            (await device.bondState.first) == BluetoothBondState.bonded;
+        if (!bonded) _lastConnectError = 'claimed';
+      }
       if (_link == LinkState.connecting) _setLink(LinkState.disconnected);
     }
   }
 
+  // After a successful connect: if we just freshly bonded an UNCLAIMED BEE (adv name BEE-<code>),
+  // we are now its exclusive owner — assign it a swarm name from the wordlist so it stops being
+  // a bare code. Already-named BEEs (returning owner, or renamed) are left untouched to avoid
+  // clobbering; if such a BEE advertises a name we don't know locally yet, adopt it for display.
+  Future<void> _postConnectClaim(
+      BluetoothDevice device, bool newlyBonded, String advName) async {
+    final id = device.remoteId.str;
+    try {
+      if (newlyBonded && _looksUnclaimed(advName)) {
+        final name = pickBeeName(_nicknames.values.toSet());
+        await setName(name);
+      } else if (!_looksUnclaimed(advName) &&
+          advName.isNotEmpty &&
+          (_nicknames[id] == null || _nicknames[id]!.isEmpty)) {
+        await setNickname(id, advName); // learn the BEE's hardware name for display
+      }
+    } catch (e) {
+      debugPrint('post-connect claim/name: $e');
+    }
+  }
+
+  // A BEE still advertising a factory code (BEE-<6 digits>) is UNCLAIMED. Anything else is a
+  // claimed operator name. (Legacy MAC-hex names like BEE-A3F2 contain letters → also "claimed"
+  // -shaped, which is harmless: we simply don't auto-rename them.)
+  bool _looksUnclaimed(String advName) =>
+      RegExp(r'^BEE-\d{6}$').hasMatch(advName.trim());
+
   // Bring the link up, ENSURE it's bonded/encrypted, then discover + wire. Throws on failure so
   // connect() lands 'disconnected' honestly instead of a half-open link.
-  Future<void> _establish(BluetoothDevice device) async {
+  // Returns whether a fresh bond was created during this bring-up (see _ensureBonded).
+  Future<bool> _establish(BluetoothDevice device) async {
     // Android commonly fails the FIRST post-idle connection (GATT status 133) or drops the ACL
     // mid-bond — and the failure usually lands AFTER the raw connect(), in requestMtu/discoverServices.
     // The old code retried only device.connect(), so a single hiccup in those later steps aborted the
@@ -440,6 +490,7 @@ class BleService extends ChangeNotifier {
     for (int attempt = 1; attempt <= 3; attempt++) {
       try {
         await device.connect(timeout: const Duration(seconds: 15));
+        bool newlyBonded = false;
         // Larger MTU = fewer chunks per scan batch (firmware asks for 247).
         if (defaultTargetPlatform == TargetPlatform.android) {
           try {
@@ -447,7 +498,7 @@ class BleService extends ChangeNotifier {
           } catch (e) {
             throw Exception('requestMtu: $e');
           }
-          await _ensureBonded(device); // throws its own labelled message on failure
+          newlyBonded = await _ensureBonded(device); // throws its own labelled message on failure
         }
         final List<BluetoothService> services;
         try {
@@ -456,7 +507,7 @@ class BleService extends ChangeNotifier {
           throw Exception('discoverServices: $e');
         }
         await _wireNotifications(services);
-        return; // link fully up
+        return newlyBonded; // link fully up
       } catch (e) {
         lastErr = e;
         debugPrint('establish attempt $attempt: $e');
@@ -481,11 +532,15 @@ class BleService extends ChangeNotifier {
   // set takes). We must NOT pretend success on timeout: land a real bond or throw. Repeated app
   // reinstalls clear the phone's bond while the BEE keeps its keys → a stale mismatch that connects
   // but can't encrypt; so if bonding won't complete, drop the phone-side bond and pair fresh.
-  Future<void> _ensureBonded(BluetoothDevice device) async {
-    if (await device.bondState.first == BluetoothBondState.bonded) return;
+  // Returns true if this call created a FRESH bond (the claim path — with the MITM-passkey
+  // firmware the OS shows a PIN dialog and the user enters the code from the BEE's name), false
+  // if the link was already bonded (a returning owner). connect() uses that to decide whether to
+  // auto-assign a name to a just-claimed BEE.
+  Future<bool> _ensureBonded(BluetoothDevice device) async {
+    if (await device.bondState.first == BluetoothBondState.bonded) return false;
     for (var attempt = 0; attempt < 2; attempt++) {
       try {
-        await device.createBond(); // silent Just Works; may surface an OS "Pair?" prompt
+        await device.createBond(); // MITM passkey now: OS shows a PIN dialog (enter BEE-<code>)
       } catch (e) {
         debugPrint('createBond: $e'); // already bonding / racing — the wait below decides
       }
@@ -495,7 +550,7 @@ class BleService extends ChangeNotifier {
           .first
           .timeout(const Duration(seconds: 25),
               onTimeout: () => BluetoothBondState.none);
-      if (st == BluetoothBondState.bonded) return;
+      if (st == BluetoothBondState.bonded) return true;
       // Bond failed / was refused (often a stale mismatch): clear it and pair fresh once more.
       try {
         await device.removeBond();
@@ -736,6 +791,38 @@ class BleService extends ChangeNotifier {
   // ---- writes (the app's control surface) -----------------------------------
   Future<void> sendCommand(BeeCommand cmd, {int? a, int? b}) async {
     await _command?.write(buildCommand(cmd, a: a, b: b), withoutResponse: false);
+  }
+
+  /// Assign/rename the connected BEE at the hardware level (CMD_SET_NAME, WRITE_ENC → owner
+  /// only). The BEE persists it, advertises it, and gossips it to the swarm. We also mirror it
+  /// into the phone-local name store so the UI reflects it immediately. Name is clamped to 20
+  /// UTF-8 bytes by buildSetName. Throws if the write fails (e.g. link not the owner bond).
+  Future<void> setName(String name) async {
+    final c = _command;
+    final id = _device?.remoteId.str;
+    if (c == null || id == null) return;
+    await c.write(buildSetName(name), withoutResponse: false);
+    await setNickname(id, name); // reflect the new hardware name in the UI
+  }
+
+  /// Release the connected BEE: unbond it at the hardware level (CMD_RELEASE reverts it to
+  /// UNCLAIMED and deletes its bond), then drop the phone-side bond and forget the local name so
+  /// the BEE can be reclaimed by anyone. Best-effort per step so a later failure still cleans up.
+  Future<void> releaseBee() async {
+    final device = _device;
+    final id = device?.remoteId.str;
+    try {
+      await sendCommand(BeeCommand.release);
+    } catch (e) {
+      debugPrint('release command: $e');
+    }
+    try {
+      await device?.removeBond();
+    } catch (e) {
+      debugPrint('removeBond on release: $e');
+    }
+    if (id != null) await setNickname(id, null); // forget the local name
+    await disconnect();
   }
 
   /// Write a config key. Rejects any gated key locally too — ble_bridge would refuse it

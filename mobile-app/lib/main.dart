@@ -100,18 +100,35 @@ const _ink = _bg; // FAB foreground on the amber "Scan" button
   }
 }
 
-// ---- rename dialog (phone-local nickname) -----------------------------------
+// ---- rename dialog ----------------------------------------------------------
+// Renaming the CONNECTED BEE writes a hardware name (CMD_SET_NAME): persisted on the BEE,
+// advertised, and gossiped swarm-wide (≤20 bytes). Renaming any other (offline) BEE only sets a
+// phone-local nickname. Clearing removes the local nickname; it does not blank a hardware name.
 Future<void> _renameBee(BuildContext context, String id, String? current) async {
+  final isConnected = id == bee.connectedId;
   final controller = TextEditingController(text: current ?? '');
   final result = await showDialog<String>(
     context: context,
     builder: (ctx) => AlertDialog(
       title: const Text('Rename BEE'),
-      content: TextField(
-        controller: controller,
-        autofocus: true,
-        decoration: const InputDecoration(hintText: 'e.g. Hive Alpha'),
-        onSubmitted: (v) => Navigator.pop(ctx, v),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          TextField(
+            controller: controller,
+            autofocus: true,
+            maxLength: 20,
+            decoration: const InputDecoration(hintText: 'e.g. Hive Alpha'),
+            onSubmitted: (v) => Navigator.pop(ctx, v),
+          ),
+          Text(
+            isConnected
+                ? 'Names this BEE for the whole swarm (stored on the device).'
+                : 'Sets a name on this phone only (BEE not connected).',
+            style: Theme.of(ctx).textTheme.bodySmall,
+          ),
+        ],
       ),
       actions: [
         TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
@@ -123,7 +140,41 @@ Future<void> _renameBee(BuildContext context, String id, String? current) async 
       ],
     ),
   );
-  if (result != null) await bee.setNickname(id, result);
+  if (result == null) return;
+  final trimmed = result.trim();
+  if (isConnected && trimmed.isNotEmpty) {
+    try {
+      await bee.setName(trimmed); // hardware name (also mirrors into the local store)
+    } catch (e) {
+      await bee.setNickname(id, result); // hardware write failed → keep a local nickname
+    }
+  } else {
+    await bee.setNickname(id, result);
+  }
+}
+
+// ---- release (unclaim) confirmation -----------------------------------------
+// Releasing unbonds the BEE at the hardware level: it reverts to UNCLAIMED (advertises
+// BEE-<code>), drops its bond, and can be reclaimed by anyone with the code. Irreversible from
+// the app once done, hence the confirm.
+Future<void> _confirmRelease(BuildContext context) async {
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('Release this BEE?'),
+      content: const Text(
+          'It reverts to UNCLAIMED (BEE-<code>) and unbonds from this phone. '
+          'Anyone with the code can then claim it. You can re-claim it yourself the same way.'),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+        FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: _red),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Release')),
+      ],
+    ),
+  );
+  if (ok == true) await bee.releaseBee();
 }
 
 // Pick a WiFi AP as a netscan target: confirm (collect the SSID for a hidden AP and/or a
@@ -360,6 +411,33 @@ class _BeePickerPanel extends StatelessWidget {
               ],
             ),
           ),
+          if (!connecting && bee.lastConnectError == 'claimed')
+            Container(
+              margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: _red.withValues(alpha: 0.12),
+                border: Border.all(color: _red.withValues(alpha: 0.5)),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.lock, size: 16, color: _red),
+                  const SizedBox(width: 8),
+                  const Expanded(
+                    child: Text(
+                      'That BEE is claimed by another device. Release it there, or use the '
+                      'microSD /RELEASE recovery.',
+                      style: TextStyle(color: _text, fontSize: 11.5),
+                    ),
+                  ),
+                  GestureDetector(
+                    onTap: bee.clearConnectError,
+                    child: const Icon(Icons.close, size: 15, color: _muted),
+                  ),
+                ],
+              ),
+            ),
           Expanded(
             child: connecting
                 ? Center(
@@ -3203,6 +3281,17 @@ class _SettingsScreenState extends State<_SettingsScreen> {
               ),
             ),
           ],
+        ),
+        const SizedBox(height: 10),
+        SizedBox(
+          width: double.infinity,
+          child: OutlinedButton.icon(
+            style: OutlinedButton.styleFrom(foregroundColor: _red),
+            onPressed:
+                bee.connectedId == null ? null : () => _confirmRelease(context),
+            icon: const Icon(Icons.lock_open, size: 18),
+            label: const Text('Release BEE (unclaim)'),
+          ),
         ),
       ],
     ));
