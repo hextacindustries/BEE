@@ -4,18 +4,27 @@
 // it. Names are ≤20 UTF-8 bytes to stay within the adv-name / TLV_NAME bound.
 import 'dart:math';
 
-/// ~60 BEE / hive / tactical-flavored names. Kept unique and ≤20 bytes each. Order is not
-/// significant (the picker chooses at random among the unused ones).
+/// 60 genuinely bee-themed names — every one traces to a bee, wasp, the hive, honey/wax,
+/// forage, a bee species, or a bee's job. The soldier-bee jobs (Scout, Sentry, Forager, Drone)
+/// carry the tactical edge honestly; the aggressive ones (Stinger, Dronefang, Buzzsaw, Hornet)
+/// carry the menace. Unique, ≤20 bytes each. Order is not significant (the picker is random).
 const List<String> kBeeNames = [
-  'Buzzby', 'Stinger', 'Dronefang', 'Waxwing', 'Combsworth', 'Queenie',
-  'Nectar', 'Pollen', 'Hivemind', 'Beezle', 'Honeycomb', 'Apis', 'Drizzle',
-  'Buzzsaw', 'Vespa', 'Royal', 'Swarmy', 'Bumble', 'Zzzip', 'Beacon',
-  'Waxseal', 'Combtooth', 'Sable', 'Amber', 'Goldie', 'Wintermute', 'Jetstream',
-  'Hornet', 'Waspish', 'Yellowjack', 'Mandible', 'Thorax', 'Chitin', 'Ocelli',
-  'Forager', 'Scout', 'Sentry', 'Warden', 'Reaper', 'Vigil', 'Talon',
-  'Ripcord', 'Overwatch', 'Nightwing', 'Ironbee', 'Cinder', 'Ember', 'Ash',
-  'Vertex', 'Apex', 'Zephyr', 'Cobalt', 'Onyx', 'Static', 'Relay',
-  'Beeline', 'Waggle', 'Meadow', 'Clover', 'Thistle',
+  // playful / classic bee
+  'Buzzby', 'Beezle', 'Bumble', 'Swarmy', 'Zzzip', 'Stripes', 'Buzzsaw', 'Queenie',
+  // aggressive: stingers, fangs, wasps
+  'Stinger', 'Dronefang', 'Hornet', 'Waspish', 'Yellowjack', 'Vespa', 'Ironbee',
+  // anatomy
+  'Mandible', 'Thorax', 'Chitin', 'Ocelli', 'Proboscis', 'Antenna', 'Waxwing',
+  // species / genus
+  'Apis', 'Mellifera', 'Bombus', 'Carpenter', 'Mason', 'Leafcutter', 'Digger',
+  // hive / wax / honey
+  'Hivemind', 'Honeycomb', 'Combsworth', 'Combtooth', 'Waxseal', 'Beeswax',
+  'Propolis', 'Apiary', 'Skep', 'Royal', 'Amber', 'Goldie', 'Honeydew', 'Nectar',
+  // roles (the tactical crew — real jobs in the hive)
+  'Forager', 'Scout', 'Sentry', 'Guardbee', 'Nursebee', 'Fanner', 'Drone', 'Broodling',
+  // forage / flowers / behavior
+  'Pollen', 'Beeline', 'Waggle', 'Meadow', 'Clover', 'Thistle', 'Bramble', 'Foxglove',
+  'Blossom',
 ];
 
 /// Return a name not in [taken]. When the whole list is exhausted, appends a numeric suffix
