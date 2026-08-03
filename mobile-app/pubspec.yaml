@@ -81,10 +81,19 @@ flutter:
     - assets/pose_sleepy_sleepy.png
     - assets/pose_think_think.png
 
-  # The VPET/SWARM screens want a terminal-mono feel (mockup used JetBrains Mono). We use
-  # the platform monospace family rather than vendoring a ttf — no asset-licensing burden for
-  # the open-source giveaway. To pin JetBrains Mono later, drop the OFL ttf in assets/fonts/
-  # and declare a `fonts:` family here.
+  # The hive UI (Claude Design "BEE Queen" comp) is set in JetBrains Mono, vendored below.
+  # JetBrains Mono is SIL OFL 1.1 — free to bundle and redistribute with the app.
+  fonts:
+    - family: JetBrainsMono
+      fonts:
+        - asset: assets/fonts/JetBrainsMono-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/JetBrainsMono-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/JetBrainsMono-Bold.ttf
+          weight: 700
+        - asset: assets/fonts/JetBrainsMono-ExtraBold.ttf
+          weight: 800
 
   # An image asset can refer to one or more resolution-specific "variants", see
   # https://flutter.dev/to/resolution-aware-images

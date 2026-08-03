@@ -23,6 +23,8 @@ import 'protocol/msg.dart';
 import 'models/observation.dart';
 import 'screens/shadow_screen.dart';
 import 'feature_flags.dart';
+import 'theme/bee_theme.dart';
+import 'queen_mood.dart';
 
 // Phone-local prefs key for the SETTINGS "DISCREET ALERTS" toggle. Read at startup (below) and
 // written in _SettingsScreenState so the operator's chosen posture survives an app restart
@@ -65,7 +67,6 @@ final bee = BleService();
 
 // ---- palette (mockup: JetBrains-Mono terminal look) -------------------------
 const _bg = Color(0xFF0A0B08);
-const _vpetBg = Color(0xFF120C04);
 const _amber = Color(0xFFF0B90B);
 const _text = Color(0xFFE9E6D6);
 const _muted = Color(0xFF6B7263);
@@ -96,27 +97,6 @@ const _ink = _bg; // FAB foreground on the amber "Scan" button
     case VpetMood.dormant:
     case null:
       return (color: _slate, label: 'DORMANT');
-  }
-}
-
-// Mood → Queen pose art. 6 firmware moods over 5 pose files: fierce & agitated
-// share the angry pose (both are the "provoked" read); the rest map 1:1. When the
-// BEE is in stasis (dormant), she sleeps regardless of the last mood byte.
-String _queenPose(VpetMood? m, {bool stasis = false}) {
-  if (stasis) return 'assets/pose_sleepy_sleepy.png';
-  switch (m) {
-    case VpetMood.fierce:
-    case VpetMood.agitated:
-      return 'assets/pose_neutral_angry.png';
-    case VpetMood.alert:
-      return 'assets/pose_neutral_neutral.png';
-    case VpetMood.curious:
-      return 'assets/pose_think_think.png';
-    case VpetMood.calm:
-      return 'assets/pose_neutral_happy.png';
-    case VpetMood.dormant:
-    case null:
-      return 'assets/pose_sleepy_sleepy.png';
   }
 }
 
@@ -250,49 +230,78 @@ Future<void> _netscanPicker(BuildContext context, Observation ap) async {
   ));
 }
 
+// The global theme selection (palette / softness / backdrop density). Mirrors the
+// global `bee` model pattern; see lib/theme/bee_theme.dart. The HIVE screen + shared
+// chrome read it; other tabs migrate to it in a later pass.
+final beeTheme = BeeThemeController();
+
 class QueenApp extends StatelessWidget {
   const QueenApp({super.key});
   @override
   Widget build(BuildContext context) {
-    final scheme = ColorScheme.fromSeed(
-      seedColor: _amber,
-      brightness: Brightness.dark,
-    ).copyWith(surface: _bg);
-    return MaterialApp(
-      title: 'BEE Queen',
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        useMaterial3: true,
-        colorScheme: scheme,
-        // Transparent so the app-wide background art (see builder) shows through
-        // every route; panels/cards keep their own opaque fills for legibility.
-        scaffoldBackgroundColor: Colors.transparent,
-        fontFamily: 'monospace', // terminal feel without vendoring a font
+    // Rebuild the whole MaterialApp when the palette changes so the seeded
+    // ColorScheme (Material buttons/dialogs) tracks the active accent too.
+    return BeeTheme(
+      controller: beeTheme,
+      child: ListenableBuilder(
+        listenable: beeTheme,
+        builder: (context, _) {
+          final p = beeTheme.palette;
+          final scheme = ColorScheme.fromSeed(
+            seedColor: p.accent,
+            brightness: Brightness.dark,
+          ).copyWith(surface: p.bg);
+          return MaterialApp(
+            title: 'BEE Queen',
+            debugShowCheckedModeBanner: false,
+            theme: ThemeData(
+              useMaterial3: true,
+              colorScheme: scheme,
+              // Transparent so the app-wide backdrop (see builder) shows through
+              // every route; panels/cards keep their own opaque fills.
+              scaffoldBackgroundColor: Colors.transparent,
+              fontFamily: 'JetBrainsMono',
+            ),
+            builder: (context, child) =>
+                _AppBackground(child: child ?? const SizedBox()),
+            home: const HomeScreen(),
+          );
+        },
       ),
-      builder: (context, child) => _AppBackground(child: child ?? const SizedBox()),
-      home: const HomeScreen(),
     );
   }
 }
 
-// App-wide background art. Sits behind every route (wired via MaterialApp.builder):
-// the full-bleed background.png under a dark scrim tuned so the terminal-style panels
-// and text stay readable while the art still reads through. _bg is the base fill so
-// nothing flashes untinted before the image decodes.
+// App-wide honeycomb backdrop (comp: the two fixed layers behind every screen).
+// Base palette fill, then background.png at the selected density, then a vertical
+// scrim (top → 42% → bottom) that keeps text legible while the comb reads through.
 class _AppBackground extends StatelessWidget {
   const _AppBackground({required this.child});
   final Widget child;
   @override
   Widget build(BuildContext context) {
+    final t = BeeTheme.of(context);
+    final p = t.palette;
     return DecoratedBox(
-      decoration: const BoxDecoration(color: _bg),
+      decoration: BoxDecoration(color: p.bg),
       child: Stack(
         fit: StackFit.expand,
         children: [
-          Image.asset('assets/background.png',
-              fit: BoxFit.cover, filterQuality: FilterQuality.medium),
-          // scrim: keeps the dense SWARM/NET/CHAT screens legible over the art
-          ColoredBox(color: _bg.withValues(alpha: 0.70)),
+          Opacity(
+            opacity: t.combOpacity,
+            child: Image.asset('assets/background.png',
+                fit: BoxFit.cover, filterQuality: FilterQuality.medium),
+          ),
+          DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [p.scrimTop, p.scrimMid, p.scrimBot],
+                stops: const [0.0, 0.42, 1.0],
+              ),
+            ),
+          ),
           child,
         ],
       ),
@@ -530,9 +539,10 @@ class _BottomNav extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = BeeTheme.of(context).palette;
     Widget item(String label, int i, {bool live = true}) {
       final active = live && i == index;
-      final color = active ? _amber : _muted;
+      final color = active ? p.accent : p.muted;
       return Expanded(
         child: InkWell(
           onTap: live ? () => onLive(i) : onOffline,
@@ -559,9 +569,9 @@ class _BottomNav extends StatelessWidget {
 
     return Container(
       height: 58,
-      decoration: const BoxDecoration(
-        color: _panelDark,
-        border: Border(top: BorderSide(color: Color(0xFF1C1F14))),
+      decoration: BoxDecoration(
+        color: p.navBg,
+        border: Border(top: BorderSide(color: p.border)),
       ),
       child: Row(
         children: [
@@ -578,11 +588,12 @@ class _LinkedPill extends StatelessWidget {
   _LinkedPill();
   @override
   Widget build(BuildContext context) {
+    final p = BeeTheme.of(context).palette;
     final n = bee.peers.length;
     return Container(
       decoration: BoxDecoration(
         color: Colors.black.withValues(alpha: 0.35),
-        border: Border.all(color: const Color(0xFF33381F)),
+        border: Border.all(color: p.border),
         borderRadius: BorderRadius.circular(20),
       ),
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
@@ -593,11 +604,11 @@ class _LinkedPill extends StatelessWidget {
               width: 7,
               height: 7,
               decoration: BoxDecoration(
-                  color: n > 0 ? _green : _muted, shape: BoxShape.circle)),
+                  color: n > 0 ? p.green : p.muted, shape: BoxShape.circle)),
           const SizedBox(width: 6),
           Text(n > 0 ? '$n LINKED' : 'SOLO',
-              style: const TextStyle(
-                  fontSize: 10, letterSpacing: 0.5, color: Color(0xFFC8CDB8))),
+              style: TextStyle(
+                  fontSize: 10, letterSpacing: 0.5, color: p.text)),
         ],
       ),
     );
@@ -607,6 +618,7 @@ class _LinkedPill extends StatelessWidget {
 // Shared screen header: title (tap to rename this BEE), subtitle, trailing pill + disconnect.
 Widget _screenHeader(BuildContext context,
     {required String title, required String subtitle, bool renamable = false}) {
+  final p = BeeTheme.of(context).palette;
   return Row(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
@@ -622,15 +634,15 @@ Widget _screenHeader(BuildContext context,
               Text(title,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
+                  style: TextStyle(
                       fontSize: 18,
                       fontWeight: FontWeight.w800,
                       letterSpacing: 1,
-                      color: _amber)),
+                      color: p.accent)),
               const SizedBox(height: 2),
               Text(subtitle,
-                  style: const TextStyle(
-                      fontSize: 9.5, letterSpacing: 1.5, color: _dim)),
+                  style: TextStyle(
+                      fontSize: 9.5, letterSpacing: 1.5, color: p.dim)),
             ],
           ),
         ),
@@ -639,7 +651,7 @@ Widget _screenHeader(BuildContext context,
       _LinkedPill(),
       IconButton(
         icon: const Icon(Icons.bluetooth_disabled, size: 18),
-        color: _muted,
+        color: p.muted,
         tooltip: 'Disconnect',
         onPressed: bee.disconnect,
       ),
@@ -664,31 +676,84 @@ class _HiveScreenState extends State<_HiveScreen>
   late final AnimationController _pulse =
       AnimationController(vsync: this, duration: const Duration(seconds: 2))
         ..repeat(reverse: true);
-  // one-shot heart burst + bounce when the Queen is petted
+  // gentle idle bob for the Queen (comp: beeBob)
+  late final AnimationController _bob = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 3600))
+    ..repeat(reverse: true);
+  // a second, slightly faster bob for the linked BEE + peers, so they float on
+  // their own rhythm instead of moving in lockstep with the Queen
+  late final AnimationController _bob2 = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 2700))
+    ..repeat(reverse: true);
+  // one-shot heart burst + bounce when the Queen is petted (happy only)
   late final AnimationController _heart =
       AnimationController(vsync: this, duration: const Duration(milliseconds: 650));
-  DateTime? _lastPet;
-  Timer? _petTimer;
 
-  bool get _petCooling =>
-      _lastPet != null &&
-      DateTime.now().difference(_lastPet!) < const Duration(seconds: 3);
+  // Her expression is derived app-side from petting + network events (see
+  // queen_mood.dart) — not the firmware vpet mood.
+  final QueenMoodTracker _mood = QueenMoodTracker();
 
-  Future<void> _pet() async {
-    if (_petCooling) return;
-    _heart.forward(from: 0);
-    await bee.petBee();
-    setState(() => _lastPet = DateTime.now());
-    _petTimer?.cancel();
-    _petTimer = Timer(const Duration(seconds: 3),
-        () => mounted ? setState(() {}) : null);
+  // Petting is purely expressive now: happy on a pet, angry if you overdo it
+  // (the tracker ignores pets while she's sulking). No server-side Bond bump.
+  void _pet() {
+    final r = _mood.pet(DateTime.now());
+    if (r == PetResult.happy) _heart.forward(from: 0);
+    setState(() {}); // reflect the pose change immediately
+  }
+
+  // A stable per-observation identity ("kind:mac") for spotting new devices.
+  String _obsKey(Observation o) => '${o.kind.index}:${o.mac.join(",")}';
+
+  // Which discovery caption a new observation earns: APs are "networks",
+  // BLE/Wi-Fi clients are "devices"; ports/CSI/shadow/anomaly don't blip here
+  // (anomalies drive the separate held-threat pose).
+  DiscoveryKind? _discoveryKind(ObsKind kind) {
+    switch (kind) {
+      case ObsKind.wifiAp:
+        return DiscoveryKind.network;
+      case ObsKind.wifiSta:
+      case ObsKind.bleDev:
+        return DiscoveryKind.device;
+      case ObsKind.port:
+      case ObsKind.csiEvent:
+      case ObsKind.anomaly:
+      case ObsKind.shadow:
+        return null;
+    }
+  }
+
+  // A signature over the current threats that changes when an anomaly appears
+  // or intensifies — drives the held "thinking" pose.
+  int _anomalySignature() {
+    var sig = 0;
+    for (final o in bee.observations) {
+      if (o.kind != ObsKind.anomaly) continue;
+      sig = sig * 31 + o.mac.fold<int>(7, (a, b) => a * 31 + b);
+      sig = sig * 31 + o.flags + (o.anomSources ?? 0) * 17;
+    }
+    return sig;
+  }
+
+  // Warm the image cache for every pose once, so the first swap to a given
+  // expression is instant (no decode-gap blank). gaplessPlayback on the Image
+  // holds the prior frame; precaching removes the gap entirely.
+  bool _posesCached = false;
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_posesCached) return;
+    _posesCached = true;
+    for (final pose in QueenPose.values) {
+      precacheImage(AssetImage(queenPoseAsset(pose)), context);
+    }
   }
 
   @override
   void dispose() {
     _pulse.dispose();
+    _bob.dispose();
+    _bob2.dispose();
     _heart.dispose();
-    _petTimer?.cancel();
     super.dispose();
   }
 
@@ -719,83 +784,257 @@ class _HiveScreenState extends State<_HiveScreen>
         } else {
           _scanKick = false;
         }
-        return Container(
-          color: _vpetBg,
-          child: Stack(
-            children: [
-              const Positioned.fill(child: _VpetBackdrop()),
-              connected ? _connectedColumn(context) : _disconnectedColumn(context),
-            ],
-          ),
-        );
+        // Feed the mood tracker the live network picture (threats + new devices).
+        if (connected) {
+          _mood.observe(
+            obsKeys: bee.observations.map(_obsKey).toSet(),
+            anomalySignature: _anomalySignature(),
+            now: DateTime.now(),
+            // key is "kind.index:mac" — recover the kind to caption it
+            classify: (key) => _discoveryKind(
+                ObsKind.values[int.parse(key.split(':').first)]),
+          );
+        }
+        // Transparent over the app-wide honeycomb backdrop (see _AppBackground).
+        return connected
+            ? _connectedColumn(context)
+            : _disconnectedColumn(context);
       },
     );
   }
 
-  // Queen + the linked BEE having its audience + mesh peers below (the original HIVE view).
+  // Connected HIVE: header · the Queen hero (mood-driven pose, bob + pet-heart,
+  // linked BEE + mesh peers beneath her) · a short state caption. No stats.
   Widget _connectedColumn(BuildContext context) {
-    final v = bee.vpet;
-    final m = _moodInfo(v?.mood);
+    final p = BeeTheme.of(context).palette;
     final peers = bee.peers;
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 8, 0),
+          padding: const EdgeInsets.fromLTRB(16, 14, 8, 0),
           child: _screenHeader(context,
               title: 'HIVE',
-              subtitle:
-                  'LINKED BEE · ${peers.isEmpty ? "SOLO" : "${peers.length} PEER${peers.length == 1 ? "" : "S"}"}',
+              subtitle: peers.isEmpty
+                  ? 'QUEEN + SOLO LINK'
+                  : 'QUEEN + ${peers.length} IN SWARM',
               renamable: false),
         ),
-        const SizedBox(height: 12),
-        // Queen at centre · linked BEE foreground · mesh peers background — the focal point
+        // Queen + linked BEE centered in the space under the header; scrolls
+        // only if the group ever outgrows the viewport (short screens / peers).
         Expanded(
-          child: AnimatedBuilder(
-            animation: Listenable.merge([_pulse, _heart]),
-            builder: (context, _) =>
-                _hiveScene(m.color, v?.mood, v?.stasis == true, peers, _pulse.value),
+          child: LayoutBuilder(
+            builder: (context, constraints) => SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(vertical: 16),
+              child: ConstrainedBox(
+                // -172 (vs the 32 of vertical padding) centers the group then
+                // nudges it up ~70px, as requested.
+                constraints:
+                    BoxConstraints(minHeight: constraints.maxHeight - 172),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    // Recomputed each frame so timed moods (happy / angry /
+                    // discovery blip) decay smoothly. One AnimatedBuilder
+                    // drives pulse+bob+heart.
+                    AnimatedBuilder(
+                      animation:
+                          Listenable.merge([_pulse, _bob, _bob2, _heart]),
+                      builder: (context, _) {
+                        final s =
+                            _mood.stateAt(DateTime.now(), connected: true);
+                        return Column(
+                          children: [
+                            _queenHero(p, s.pose, peers),
+                            const SizedBox(height: 10),
+                            Text(queenCaption(s.pose, s.reason),
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                    fontSize: 13,
+                                    letterSpacing: 0.5,
+                                    color: _captionColor(p, s.pose))),
+                          ],
+                        );
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            ),
           ),
         ),
-        const SizedBox(height: 8),
-        // mood label + why (directly under the Queen scene)
-        Text(v?.stasis == true ? 'DORMANT' : m.label,
-            style: TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.w800,
-                letterSpacing: 1,
-                color: v?.stasis == true ? _slate : m.color)),
-        const SizedBox(height: 3),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 24),
-          child: Text(v?.why ?? 'waiting for vpet stats…',
-              textAlign: TextAlign.center,
-              style: const TextStyle(fontSize: 10, color: Color(0xFF8A9578))),
-        ),
-        const SizedBox(height: 12),
-        // the four stats anchored at the base as a 2×2 meter grid (each maps 1:1 to a driver)
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          child: Column(
+      ],
+    );
+  }
+
+  // Her caption + halo pick up a light state tint.
+  Color _captionColor(BeePalette p, QueenPose pose) {
+    switch (pose) {
+      case QueenPose.happy:
+        return p.orange;
+      case QueenPose.angry:
+        return p.red;
+      case QueenPose.thinking:
+        return p.accent;
+      case QueenPose.sleepy:
+        return p.slate;
+      case QueenPose.neutral:
+        return p.muted;
+    }
+  }
+
+  Color _haloColor(BeePalette p, QueenPose pose) {
+    switch (pose) {
+      case QueenPose.happy:
+        return p.orange;
+      case QueenPose.angry:
+        return p.red;
+      case QueenPose.sleepy:
+        return p.slate;
+      case QueenPose.thinking:
+      case QueenPose.neutral:
+        return p.accent;
+    }
+  }
+
+  // The Queen hero + her linked BEE + drifting mesh peers, all bobbing gently.
+  Widget _queenHero(BeePalette p, QueenPose pose, List<PeerState> peers) {
+    final pulse = _pulse.value; // 0..1 reversing
+    final bob = _bob.value; // 0..1 reversing — the Queen
+    final bob2 = _bob2.value; // 0..1 reversing, own rhythm — linked BEE + peers
+    final heart = _heart.value; // 0..1 one-shot
+    final haloBase = _haloColor(p, pose);
+    final petBounce = 1.0 + 0.06 * math.sin(math.pi * heart.clamp(0.0, 1.0));
+
+    final queen = GestureDetector(
+      onTap: _pet,
+      child: Transform.scale(
+        scale: petBounce,
+        child: SizedBox(
+          width: 365,
+          height: 382,
+          child: Stack(
+            clipBehavior: Clip.none,
+            alignment: Alignment.bottomCenter,
             children: [
-              Row(children: [
-                Expanded(child: _statMeterCell('FORAGE', v?.forage, _green)),
-                Expanded(child: _statMeterCell('ALERT', v?.alertness, _amber)),
-              ]),
-              Row(children: [
-                Expanded(child: _statMeterCell('BOND', v?.bond, _orange)),
-                Expanded(child: _statMeterCell('RESON', v?.resonance, _blue)),
-              ]),
+              // pulsing halo
+              Positioned(
+                bottom: 26,
+                child: Opacity(
+                  opacity: 0.55 + 0.40 * pulse,
+                  child: Transform.scale(
+                    scale: 0.92 + 0.16 * pulse,
+                    child: Container(
+                      width: 319,
+                      height: 319,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        gradient: RadialGradient(
+                          colors: [
+                            haloBase.withValues(alpha: 0.30),
+                            Colors.transparent,
+                          ],
+                          stops: const [0.0, 0.68],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              // the Queen, bobbing
+              Transform.translate(
+                offset: Offset(0, -7 * bob),
+                child: Image.asset(queenPoseAsset(pose),
+                    height: 360,
+                    gaplessPlayback: true,
+                    filterQuality: FilterQuality.medium,
+                    fit: BoxFit.contain),
+              ),
+              // pet heart: rises + fades above her
+              if (heart > 0 && heart < 1)
+                Positioned(
+                  top: -6 - 72 * heart,
+                  child: Opacity(
+                    opacity: (1 - heart).clamp(0.0, 1.0),
+                    child: Text('♥',
+                        style: TextStyle(fontSize: 40, color: p.orange)),
+                  ),
+                ),
             ],
           ),
         ),
-        const SizedBox(height: 10),
-        // care = tap the Queen herself (anti-farmed server-side; this is just a hint)
-        Text(_petCooling ? 'resting…  ♥' : 'tap the Queen to pet her',
-            style: TextStyle(
-                fontSize: 9,
-                letterSpacing: 0.5,
-                color: _petCooling ? _orange : const Color(0xFF6E7860))),
-        const SizedBox(height: 16),
+      ),
+    );
+
+    // linked BEE node — bright, accent halo, taps through to RECON (scans + control)
+    final linked = GestureDetector(
+      onTap: widget.onOpenTasks,
+      behavior: HitTestBehavior.opaque,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Transform.translate(
+            offset: Offset(0, -5 * bob2),
+            child: _beeNode(size: 54, mood: p.accent, glow: 18),
+          ),
+          const SizedBox(height: 4),
+          Text('tap · scans + control',
+              style: TextStyle(
+                  fontSize: 8, letterSpacing: 0.5, color: p.muted)),
+        ],
+      ),
+    );
+
+    // mesh-only peers, drifting in a row, faded by how long since last heard
+    final peerNodes = <Widget>[];
+    for (var i = 0; i < peers.length && i < 6; i++) {
+      final peer = peers[i];
+      final age = peer.ageSeconds;
+      final op =
+          age <= 12 ? 1.0 : (1.0 - (age - 12) / 23 * 0.85).clamp(0.15, 1.0);
+      final pm = _moodInfo(peer.vpet?.mood);
+      // alternate the two rhythms so neighbours don't drift in unison
+      final pbob = i.isEven ? bob2 : bob;
+      peerNodes.add(Opacity(
+        opacity: op.toDouble(),
+        child: Transform.translate(
+          offset: Offset(0, -4 * pbob),
+          child: _beeNode(size: 26, mood: p.mood(pm.label), glow: 5),
+        ),
+      ));
+    }
+
+    return Column(
+      children: [
+        const SizedBox(height: 8),
+        queen,
+        GestureDetector(
+          onTap: bee.connectedId != null
+              ? () => _renameBee(
+                  context, bee.connectedId!, bee.nicknameFor(bee.connectedId!))
+              : null,
+          child: Text(bee.connectedLabel,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 1,
+                  color: p.accent)),
+        ),
+        const SizedBox(height: 12),
+        linked,
+        if (peerNodes.isNotEmpty) ...[
+          const SizedBox(height: 18),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              for (var i = 0; i < peerNodes.length; i++) ...[
+                if (i > 0) const SizedBox(width: 20),
+                peerNodes[i],
+              ],
+            ],
+          ),
+        ],
       ],
     );
   }
@@ -811,8 +1050,8 @@ class _HiveScreenState extends State<_HiveScreen>
         ),
         Expanded(
           child: AnimatedBuilder(
-            animation: _pulse,
-            builder: (context, _) => _idleQueen(_pulse.value),
+            animation: Listenable.merge([_pulse, _bob]),
+            builder: (context, _) => _idleQueen(context),
           ),
         ),
         SizedBox(
@@ -824,192 +1063,61 @@ class _HiveScreenState extends State<_HiveScreen>
   }
 
   // The Queen waiting for an audience — dim slate halo, no petting (no linked BEE to bond with).
-  Widget _idleQueen(double pulse) {
-    return Column(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        Container(
-          width: 176,
-          height: 176,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            gradient: RadialGradient(colors: [
-              _slate.withValues(alpha: 0.20 + 0.10 * pulse),
-              Colors.transparent,
-            ], stops: const [0.1, 1.0]),
-          ),
-          alignment: Alignment.center,
-          child: Image.asset(_queenPose(null),
-              width: 142,
-              height: 142,
-              filterQuality: FilterQuality.medium,
-              fit: BoxFit.contain),
-        ),
-        const SizedBox(height: 12),
-        const Text('Pick a BEE to connect to the swarm',
-            style: TextStyle(fontSize: 12, color: Color(0xFF8A9578))),
-      ],
-    );
-  }
-
-  // One stat as a compact horizontal cell — label · value · thin color-coded meter bar —
-  // for the 2×2 grid at the base of the connected HIVE view (spec layout B).
-  Widget _statMeterCell(String label, int? value, Color color) {
-    final v = value ?? 0;
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
-      child: Row(
-        children: [
-          SizedBox(
-            width: 48,
-            child: Text(label,
-                style: const TextStyle(
-                    fontSize: 8, letterSpacing: 0.5, color: _dim)),
-          ),
-          SizedBox(
-            width: 30, // fits a 3-digit value (100) on one line — do not shrink
-            child: Text('$v',
-                textAlign: TextAlign.right,
-                maxLines: 1,
-                style: TextStyle(
-                    fontSize: 12, fontWeight: FontWeight.w800, color: color)),
-          ),
-          const SizedBox(width: 6),
-          Expanded(
-            child: Container(
-              height: 4,
-              decoration: BoxDecoration(
-                  color: _border, borderRadius: BorderRadius.circular(2)),
-              child: FractionallySizedBox(
-                alignment: Alignment.centerLeft,
-                widthFactor: (v / 100).clamp(0, 1).toDouble(),
-                child: Container(
-                    decoration: BoxDecoration(
-                        color: color, borderRadius: BorderRadius.circular(2))),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  // The hive tableau. Centre = the Queen (this phone). One bright foreground node =
-  // the BLE-linked BEE (its own mood colour). Dimmer background nodes = mesh-only
-  // peers, arranged on a wider orbit and faded by how long since we last heard them.
-  Widget _hiveScene(Color linkedMood, VpetMood? mood, bool stasis, List<PeerState> peers, double pulse) {
-    final queenGlow = stasis ? _slate : linkedMood;
-    final heart = _heart.value; // 0..1 one-shot
-    final n = peers.length;
-    final bg = <Widget>[]; // mesh-only peers, gathered along the bottom of the hive
-    for (var i = 0; i < n && i < 12; i++) {
-      final p = peers[i];
-      // The rest of the swarm sits low, spread across the bottom in a shallow arc
-      // (fractional/Align space stays in-bounds; a Stack hard-clips overflow). A
-      // lone peer sits bottom-centre; more peers fan out to either side.
-      final t = n == 1 ? 0.5 : i / (n - 1); // 0..1 across the row
-      final ax = n == 1 ? 0.0 : (-0.72 + 1.44 * t);
-      final ay = 0.86 - 0.08 * math.sin(math.pi * t); // gentle upward bow in middle
-      final pm = _moodInfo(p.vpet?.mood);
-      final age = p.ageSeconds;
-      // Fade toward nothing as a peer goes quiet, then it's reaped from the list
-      // entirely (see BleService.peerExpiry) so it stops rendering — not just dims.
-      final op = age <= 12 ? 1.0 : (1.0 - (age - 12) / 23 * 0.85).clamp(0.15, 1.0);
-      bg.add(Align(
-        alignment: Alignment(ax.clamp(-0.82, 0.82).toDouble(), ay),
-        child: Opacity(
-          opacity: op.toDouble(),
-          // Ambient only: smaller = further away (mesh-only, heard over gossip).
-          // Not pokeable — per-peer detail lives on the SWARM tab.
-          child: _beeNode(size: 28, mood: pm.color, glow: 5),
-        ),
-      ));
-    }
-    // the one BLE-linked BEE — the bright foreground node near screen centre,
-    // looking up at the Queen as if speaking to her. Tap it to open its tasks page.
-    final linkedColor = stasis ? _slate : linkedMood;
-    final linked = Align(
-      alignment: const Alignment(0, 0.06),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          // name sits with the BEE, not up in the header — tap to rename
-          GestureDetector(
-            onTap: bee.connectedId != null
-                ? () => _renameBee(context, bee.connectedId!,
-                    bee.nicknameFor(bee.connectedId!))
-                : null,
-            child: Text(bee.connectedLabel,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: 1,
-                    color: _amber)),
-          ),
-          const SizedBox(height: 5),
-          _beeNode(
-            size: 56,
-            mood: linkedColor,
-            glow: 12 + 8 * pulse,
-            onTap: widget.onOpenTasks,
-          ),
-          const SizedBox(height: 3),
-          const Text('tap · scans + control',
-              style: TextStyle(
-                  fontSize: 8, letterSpacing: 0.5, color: Color(0xFF6E7860))),
-        ],
-      ),
-    );
-    // pet bounce: brief scale pop on the front half of the heart animation
-    final bounce = 1.0 + 0.10 * math.sin(math.pi * heart.clamp(0.0, 1.0));
-    return Stack(
-      clipBehavior: Clip.none,
-      alignment: Alignment.center,
-      children: [
-        ...bg,
-        // Queen: the phone. Sits high and centred (she'll wander later); the linked
-        // BEE below looks up at her. Transparent-bg avatar over a mood-tinted halo.
-        // Tap her to pet (care → the linked BEE's Bond, anti-farmed server-side).
-        Align(
-          alignment: const Alignment(0, -0.66),
-          child: GestureDetector(
-            onTap: _petCooling ? null : _pet,
-            child: Transform.scale(
-              scale: bounce,
-              child: Container(
-                width: 176,
-                height: 176,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  gradient: RadialGradient(colors: [
-                    queenGlow.withValues(alpha: 0.28 + 0.12 * pulse),
-                    Colors.transparent,
-                  ], stops: const [0.1, 1.0]),
+  Widget _idleQueen(BuildContext context) {
+    final p = BeeTheme.of(context).palette;
+    final pulse = _pulse.value;
+    final bob = _bob.value;
+    // scaleDown so the hero never overflows the (variable) space above the picker
+    return Center(
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+        SizedBox(
+          width: 220,
+          height: 236,
+          child: Stack(
+            clipBehavior: Clip.none,
+            alignment: Alignment.bottomCenter,
+            children: [
+              Positioned(
+                bottom: 14,
+                child: Opacity(
+                  opacity: 0.45 + 0.30 * pulse,
+                  child: Transform.scale(
+                    scale: 0.92 + 0.14 * pulse,
+                    child: Container(
+                      width: 196,
+                      height: 196,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        gradient: RadialGradient(colors: [
+                          p.slate.withValues(alpha: 0.24),
+                          Colors.transparent,
+                        ], stops: const [0.0, 0.68]),
+                      ),
+                    ),
+                  ),
                 ),
-                alignment: Alignment.center,
-                child: Image.asset(_queenPose(mood, stasis: stasis),
-                    width: 142,
-                    height: 142,
+              ),
+              Transform.translate(
+                offset: Offset(0, -6 * bob),
+                child: Image.asset(queenPoseAsset(QueenPose.sleepy),
+                    height: 224,
+                    gaplessPlayback: true,
                     filterQuality: FilterQuality.medium,
                     fit: BoxFit.contain),
               ),
-            ),
+            ],
           ),
         ),
-        linked,
-        // floating heart on pet: rises and fades, just above her head
-        if (heart > 0 && heart < 1)
-          Align(
-            alignment: Alignment(0, -0.86 - 0.12 * heart),
-            child: Opacity(
-              opacity: (1 - heart).clamp(0.0, 1.0),
-              child: Text('♥',
-                  style: TextStyle(fontSize: 30, color: _orange)),
-            ),
-          ),
-      ],
+            const SizedBox(height: 12),
+            Text('Pick a BEE to connect to the swarm',
+                style: TextStyle(fontSize: 12, color: p.muted)),
+          ],
+        ),
+      ),
     );
   }
 
@@ -1043,23 +1151,6 @@ class _HiveScreenState extends State<_HiveScreen>
             height: size * 0.86,
             filterQuality: FilterQuality.none,
             fit: BoxFit.contain),
-      ),
-    );
-  }
-}
-
-// pixel-grid glow backdrop for the HIVE screen
-class _VpetBackdrop extends StatelessWidget {
-  const _VpetBackdrop();
-  @override
-  Widget build(BuildContext context) {
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        gradient: RadialGradient(
-          center: const Alignment(0, -0.15),
-          radius: 0.9,
-          colors: [_amber.withValues(alpha: 0.09), Colors.transparent],
-        ),
       ),
     );
   }
@@ -3016,6 +3107,9 @@ class _SettingsScreenState extends State<_SettingsScreen> {
                 _sectionLabel('DEVICE & CONNECTION'),
                 _deviceCard(context),
                 const SizedBox(height: 18),
+                _sectionLabel('APPEARANCE'),
+                _appearanceCard(context),
+                const SizedBox(height: 18),
                 // CYT ROLLBACK (DEFCON): the DISCREET ALERTS toggle only gates shadow alert
                 // delivery, which is hidden — so the whole ALERTS section is hidden with it.
                 if (kShadowEnabled) ...[
@@ -3110,6 +3204,83 @@ class _SettingsScreenState extends State<_SettingsScreen> {
             ),
           ],
         ),
+      ],
+    ));
+  }
+
+  // ---- §1a Appearance: the hive theme (palette / softness / backdrop) --------
+  // Reads/writes the global `beeTheme`; QueenApp rebuilds the whole tree on change.
+  Widget _appearanceCard(BuildContext context) {
+    final active = beeTheme.palette;
+    Widget chip(String label, bool on, VoidCallback onTap, {Color? swatch}) {
+      final accent = active.accent;
+      return GestureDetector(
+        onTap: onTap,
+        child: Container(
+          margin: const EdgeInsets.only(right: 8, bottom: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          decoration: BoxDecoration(
+            color: on ? accent.withValues(alpha: 0.15) : Colors.transparent,
+            border: Border.all(color: on ? accent : _border),
+            borderRadius: BorderRadius.circular(20),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (swatch != null) ...[
+                Container(
+                    width: 11,
+                    height: 11,
+                    decoration: BoxDecoration(
+                        color: swatch, shape: BoxShape.circle)),
+                const SizedBox(width: 7),
+              ],
+              Text(label,
+                  style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: on ? accent : _muted)),
+            ],
+          ),
+        ),
+      );
+    }
+
+    Widget label(String s) => Padding(
+          padding: const EdgeInsets.only(bottom: 6, top: 2),
+          child: Text(s,
+              style: const TextStyle(
+                  fontSize: 9.5, letterSpacing: 1, color: _muted)),
+        );
+
+    return _card(Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        label('PALETTE'),
+        Wrap(children: [
+          for (final pal in beePalettes)
+            chip(pal.name, pal.name == active.name,
+                () => beeTheme.palette = pal,
+                swatch: pal.accent),
+        ]),
+        const SizedBox(height: 8),
+        label('CORNERS'),
+        Wrap(children: [
+          chip('Sharp', beeTheme.softness == BeeSoftness.sharp,
+              () => beeTheme.softness = BeeSoftness.sharp),
+          chip('Soft', beeTheme.softness == BeeSoftness.soft,
+              () => beeTheme.softness = BeeSoftness.soft),
+        ]),
+        const SizedBox(height: 8),
+        label('HONEYCOMB BACKDROP'),
+        Wrap(children: [
+          chip('Subtle', beeTheme.comb == CombDensity.subtle,
+              () => beeTheme.comb = CombDensity.subtle),
+          chip('Full ambient', beeTheme.comb == CombDensity.fullAmbient,
+              () => beeTheme.comb = CombDensity.fullAmbient),
+          chip('Hero only', beeTheme.comb == CombDensity.heroHomeOnly,
+              () => beeTheme.comb = CombDensity.heroHomeOnly),
+        ]),
       ],
     ));
   }
