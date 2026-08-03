@@ -8,29 +8,61 @@
 
 static const char* TAG  = "claim";
 static const char* NS   = "claim";   // NVS namespace (its own, like identity's "bee_id")
-static const char* K_ST = "st";      // single blob: the whole claim_state_t
+static const char* K_ST = "st";      // single blob: [magic:4 LE][ver:1][claim_state_t]
 
 #define CLAIM_MIRROR  STORAGE_MOUNT_POINT "/claim.bin"
 #define CLAIM_RELEASE STORAGE_MOUNT_POINT "/RELEASE"
 
+// Versioned persistence envelope. Both NVS and the SD mirror store a 5-byte header
+// (magic + schema version) ahead of the raw claim_state_t. Without this, any future field
+// added to claim_state_t would change the blob length, read as "not loaded", and silently
+// re-mint the code (mass-unclaim + passkey rotation on an OTA). With it, a version bump is an
+// explicit, migratable event: bump CLAIM_VER and add a migration arm in unpack_blob.
+static const uint32_t CLAIM_MAGIC = 0x314D4C43u;  // "CLM1"
+static const uint8_t  CLAIM_VER   = 1;
+#define CLAIM_HDR  5                               // magic(4) + ver(1)
+#define CLAIM_BLOB (CLAIM_HDR + (int)sizeof(claim_state_t))
+
 static claim_state_t s_state;
 static bool          s_ready;
 
-// NVS is authoritative. The struct is stored whole (fixed size on this target); a short/absent
-// blob (first boot / corrupt) reads as "not loaded" and we mint a fresh code.
+static void pack_blob(uint8_t* out) {              // out must be >= CLAIM_BLOB bytes
+  out[0] = (uint8_t)(CLAIM_MAGIC);       out[1] = (uint8_t)(CLAIM_MAGIC >> 8);
+  out[2] = (uint8_t)(CLAIM_MAGIC >> 16); out[3] = (uint8_t)(CLAIM_MAGIC >> 24);
+  out[4] = CLAIM_VER;
+  memcpy(out + CLAIM_HDR, &s_state, sizeof(s_state));
+}
+
+// Validate the envelope and load s_state. Rejects a wrong length/magic/version (first boot,
+// corruption, or an un-migrated schema) so the caller mints a fresh code instead of trusting
+// a mismatched layout.
+static bool unpack_blob(const uint8_t* buf, size_t len) {
+  if (len != (size_t)CLAIM_BLOB) return false;
+  uint32_t magic = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) |
+                   ((uint32_t)buf[2] << 16) | ((uint32_t)buf[3] << 24);
+  if (magic != CLAIM_MAGIC || buf[4] != CLAIM_VER) return false;  // future: per-version migrate
+  memcpy(&s_state, buf + CLAIM_HDR, sizeof(s_state));
+  return true;
+}
+
+// NVS is authoritative. A short/absent/wrong-version blob (first boot / corrupt / future schema)
+// reads as "not loaded" and we mint a fresh code.
 static bool nvs_load(void) {
   nvs_handle_t h;
   if (nvs_open(NS, NVS_READONLY, &h) != ESP_OK) return false;
-  size_t len = sizeof(s_state);
-  esp_err_t e = nvs_get_blob(h, K_ST, &s_state, &len);
+  uint8_t buf[CLAIM_BLOB];
+  size_t len = sizeof(buf);
+  esp_err_t e = nvs_get_blob(h, K_ST, buf, &len);
   nvs_close(h);
-  return e == ESP_OK && len == sizeof(s_state);
+  return e == ESP_OK && unpack_blob(buf, len);
 }
 
 static bool nvs_save(void) {
   nvs_handle_t h;
   if (nvs_open(NS, NVS_READWRITE, &h) != ESP_OK) return false;
-  bool ok = nvs_set_blob(h, K_ST, &s_state, sizeof(s_state)) == ESP_OK &&
+  uint8_t buf[CLAIM_BLOB];
+  pack_blob(buf);
+  bool ok = nvs_set_blob(h, K_ST, buf, sizeof(buf)) == ESP_OK &&
             nvs_commit(h) == ESP_OK;
   nvs_close(h);
   if (!ok) ESP_LOGE(TAG, "NVS persist failed");
@@ -38,12 +70,14 @@ static bool nvs_save(void) {
 }
 
 // Best-effort SD mirror. The card may be absent — NVS stays authoritative, so a mirror
-// failure is only logged, never fatal.
+// failure is only logged, never fatal. Same versioned envelope as NVS.
 static void sd_mirror(void) {
   if (!storage_ready()) return;
   FILE* f = fopen(CLAIM_MIRROR, "wb");
   if (!f) { ESP_LOGW(TAG, "SD mirror open failed"); return; }
-  fwrite(&s_state, 1, sizeof(s_state), f);
+  uint8_t buf[CLAIM_BLOB];
+  pack_blob(buf);
+  fwrite(buf, 1, sizeof(buf), f);
   fclose(f);
 }
 
