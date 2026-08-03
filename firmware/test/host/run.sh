@@ -19,6 +19,7 @@ if [ -z "$GXX" ]; then echo "ERROR: no g++ found (PATH or WinLibs)"; exit 127; f
 # verified by the firmware build, not here. The TLV serializer (proto/tlv.cpp) is host-safe.
 PURE=$(ls "$SRC"/mod/persist/*.cpp 2>/dev/null | grep -v '/persist\.cpp$' || true)
 [ -f "$SRC/proto/tlv.cpp" ] && PURE="$PURE $SRC/proto/tlv.cpp"
+[ -f "$SRC/core/claim_core.cpp" ] && PURE="$PURE $SRC/core/claim_core.cpp"
 
 echo "using: $GXX"
 STATUS=0
@@ -40,6 +41,13 @@ if [ -f "$HERE/test_tlv_name.cpp" ]; then
     "$HERE/test_tlv_name.cpp" $PURE \
     -o "$HERE/test_tlv_name.exe"
   "$HERE/test_tlv_name.exe" || STATUS=1
+fi
+
+if [ -f "$HERE/test_claim.cpp" ]; then
+  "$GXX" -std=gnu++17 -Wall -Wextra -I "$SRC" -I "$HERE" \
+    "$HERE/test_claim.cpp" $PURE \
+    -o "$HERE/test_claim.exe"
+  "$HERE/test_claim.exe" || STATUS=1
 fi
 
 exit $STATUS
