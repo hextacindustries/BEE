@@ -188,3 +188,17 @@ Everything below is v1 scope; this is ordering, not cut lines.
 - Stronger challenge-response or rotating codes.
 - Multi-owner / delegated access.
 - Transferring a claim between phones without a full release + re-claim.
+
+## Accepted residuals (DEFCON build)
+
+- **NOTIFY streams are not encryption-gated for subscription.** The value READs on
+  config/status/telemetry/identity are `READ_ENC` (fail-closed for non-owners), but NimBLE's
+  `READ_ENC` flag does not cover notifications, and the auto-created CCCD does not require
+  encryption to subscribe. So `scanstream` (scan data) and `msgstream`/`msgstatus` (message
+  text/status) rely for non-owner exclusivity on the connect-time unbonded-drop
+  (`ble_bridge_idf.cpp`: terminate any unbonded central while CLAIMED). That drop fires in the
+  GAP CONNECT event, before a central can complete a CCCD subscribe (which needs a post-connect
+  ATT write), so in practice a non-owner is dropped before any notification can flow. Accepted for
+  DEFCON as the same async-race class the READ_ENC change closed for reads; **verify on hardware**
+  that the connect drop wins the race. Full fix (future): gate CCCD subscription behind encryption
+  (secured CCCD / min-key-size) for parity with reads.
