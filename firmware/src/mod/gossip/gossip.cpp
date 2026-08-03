@@ -271,7 +271,11 @@ static void gossip_task(void*) {
                                                        //   listens + relays; phone GATT unaffected)
       if (e.topic == TOPIC_OBSERVATION) queue_local(&e.u.obs);
       else if (e.topic == TOPIC_VPET)   queue_local_vpet(&e.u.vpet);
-      else if (e.topic == TOPIC_NAME)   { queue_local_name(); s_last_name_ms = millis(); }
+      // TOPIC_NAME: emit our OWN name only (origin 0, from a CMD_SET_NAME). The origin!=0 guard
+      // above already excludes peer names — re-assert it here so this can never self-emit on a
+      // received peer name (bus self-delivery would otherwise loop: peer-name RX → self-emit →
+      // neighbors → …). Peer names spread via the frame relay, never this reactive path.
+      else if (e.topic == TOPIC_NAME && e.origin_id == 0) { queue_local_name(); s_last_name_ms = millis(); }
     }
 
     // Directed messages (ble_bridge sealed them): emit each promptly as its own MT_MSG frame,
