@@ -141,8 +141,11 @@ release): advertises `BEE-<code>` where `code` is a 6-digit number generated onc
 NVS; pairing is MITM passkey (`DISPLAY_ONLY`) with `code` injected as the passkey, so the phone
 must enter the code shown in the name. The first phone to pair latches as the exclusive **owner**
 (matched on its BLE identity address). **CLAIMED**: advertises the operator `name` (e.g. `Buzzby`,
-assigned by the app from its wordlist on first bond); any non-owner central is disconnected at
-GAP connect. The owner renames via `CMD_SET_NAME` or reverts to UNCLAIMED via `CMD_RELEASE`. The
+assigned by the app from its wordlist on first bond); reads are `READ_ENC` and control writes are
+`WRITE_ENC`, so a non-owner (unencrypted/unbonded) can neither read scan data nor control the BEE,
+and on pairing (`ENC_CHANGE`) a non-owner is disconnected + unbonded. (Exclusivity is enforced at
+encryption, not by dropping the connection at GAP-connect — that would lock the owner out of
+re-pairing after a bond loss.) The owner renames via `CMD_SET_NAME` or reverts via `CMD_RELEASE`. The
 code is **not** a strong secret (it is visible in the adv name) — the real barrier is bond
 exclusivity / trust-on-first-use. Claim state mirrors to microSD `/claim.bin`; dropping a
 `/RELEASE` marker on the card forces UNCLAIMED at the next boot (a local physical-access

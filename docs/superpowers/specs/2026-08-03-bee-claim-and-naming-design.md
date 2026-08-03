@@ -48,8 +48,15 @@ A BEE is in exactly one of two persisted states.
 ### CLAIMED (bonded to one phone)
 - Stores `owner` (peer identity address), `claimed = true`, and `name`.
 - Advertises GAP name = `name` (e.g. `Buzzby`).
-- **Exclusivity:** on every new GAP connection, if the peer ≠ `owner`, disconnect
-  immediately. Only the owner can read or control.
+- **Exclusivity (enforced at encryption, not at connect):** all reads are `READ_ENC` and all
+  control writes are `WRITE_ENC`, so an unencrypted (= unbonded, = non-owner) central can neither
+  read scan data nor control the BEE. On pairing completion (`ENC_CHANGE`) the resolved peer
+  identity is checked: a non-owner is disconnected and its bond deleted; the owner proceeds.
+  *Note:* exclusivity is deliberately NOT enforced by dropping the connection at GAP-connect —
+  an unbonded central is indistinguishable from a stranger there, so a connect-time drop would
+  also lock the legitimate owner out of re-pairing after a bond loss (reinstall/OS reset). The
+  residual is that a non-owner may open (but do nothing with) the connection until it tries to
+  pair.
 - Stays until the owner renames it (`SetName`) or releases it (`Release` / SD).
 
 ## The code
