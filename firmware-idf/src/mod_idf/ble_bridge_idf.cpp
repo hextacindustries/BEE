@@ -813,26 +813,21 @@ static int gap_event(struct ble_gap_event* event, void* arg) {
         s_sdq_drain = true;                  // flush any SD-queued messages to this phone
         {
           struct ble_gap_conn_desc d;
-          if (ble_gap_conn_find(event->connect.conn_handle, &d) == 0) {
+          if (ble_gap_conn_find(event->connect.conn_handle, &d) == 0)
             ESP_LOGW(TAG, "connect: own_type=%d peer_id_type=%d peer_id=%02x:%02x:%02x:%02x:%02x:%02x bonded=%d enc=%d",
                      d.our_id_addr.type, d.peer_id_addr.type,
                      d.peer_id_addr.val[5], d.peer_id_addr.val[4], d.peer_id_addr.val[3],
                      d.peer_id_addr.val[2], d.peer_id_addr.val[1], d.peer_id_addr.val[0],
                      d.sec_state.bonded, d.sec_state.encrypted);
-            // Owner exclusivity: while CLAIMED, only the bonded owner may hold the connection.
-            // Gate on the BOND, not an address match: a returning owner is already bonded (NimBLE
-            // knows its stored keys at connect, even for an RPA), so it is never wrongly dropped —
-            // the address-at-connect check risked exactly that when host-side resolution hadn't run.
-            // Any UNBONDED central while CLAIMED is a stranger: drop it (it also can't read anything
-            // now that reads are READ_ENC — this just frees the single connection slot). UNCLAIMED
-            // lets anyone connect to claim. A non-owner that somehow holds a stale bond is caught on
-            // ENC_CHANGE (owner check + bond delete).
-            if (claim_get()->claimed && !d.sec_state.bonded) {
-              ESP_LOGW(TAG, "unbonded central while claimed — terminating (owner exclusivity)");
-              ble_gap_terminate(event->connect.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
-            }
-          }
         }
+        // Owner exclusivity is enforced at ENC_CHANGE (below), NOT here. An unbonded central is
+        // indistinguishable from a stranger at connect — and a legitimate owner who lost its bond
+        // (app reinstall / OS reset / a failed bond that the phone cleared) reconnects UNBONDED to
+        // re-pair. Terminating unbonded centrals here therefore locks the owner OUT of re-pairing
+        // (it can never reach pairing). Reads/writes are already fail-closed for a non-owner
+        // (READ_ENC / WRITE_ENC), so an unbonded central that just connects can see nothing; once it
+        // pairs, ENC_CHANGE checks ownership and drops + unbonds a non-owner. Squatting the single
+        // connection slot without pairing is the only residual, an acceptable non-issue.
       } else {
         start_advertising();                 // failed connection → keep advertising
       }
