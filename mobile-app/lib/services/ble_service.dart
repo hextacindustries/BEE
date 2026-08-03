@@ -462,7 +462,12 @@ class BleService extends ChangeNotifier {
     final id = device.remoteId.str;
     try {
       if (newlyBonded && _looksUnclaimed(advName)) {
-        final name = pickBeeName(_nicknames.values.toSet());
+        // Give the swarm a moment to relay its members' names to us (the BEE's resync replay +
+        // gossip arrive on the scan stream just after we subscribe) so the pick can steer around
+        // a name already in use nearby. Best-effort — see swarmKnownNames().
+        await Future.delayed(const Duration(seconds: 2));
+        if (_link != LinkState.connected) return; // dropped during the grace window
+        final name = pickBeeName(swarmKnownNames());
         await setName(name);
       } else if (!_looksUnclaimed(advName) &&
           advName.isNotEmpty &&
@@ -472,6 +477,21 @@ class BleService extends ChangeNotifier {
     } catch (e) {
       debugPrint('post-connect claim/name: $e');
     }
+  }
+
+  /// Every BEE name this phone currently knows: swarm peers heard over the mesh (TLV_NAME records
+  /// relayed by the connected BEE) plus this phone's own claimed/nicknamed BEEs. Used to steer
+  /// auto-naming away from a name already in use so a fresh claim doesn't collide. Best-effort by
+  /// nature — a peer we haven't heard yet, or an identical name living in a separate mesh that
+  /// later merges with ours, is invisible here and can still collide.
+  Set<String> swarmKnownNames() {
+    final names = <String>{};
+    for (final p in _peers.values) {
+      final n = p.name;
+      if (n != null && n.isNotEmpty) names.add(n);
+    }
+    names.addAll(_nicknames.values.where((n) => n.isNotEmpty));
+    return names;
   }
 
   // A BEE still advertising a factory code (BEE-<6 digits>) is UNCLAIMED. Anything else is a
