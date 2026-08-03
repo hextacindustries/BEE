@@ -103,6 +103,24 @@ typedef struct { bool used; uint16_t origin; bee_observation_t obs; } cache_ent_
 static cache_ent_t* s_cache_ap;
 static cache_ent_t* s_cache_ble;
 static cache_ent_t* s_cache_misc;
+
+// Peer operator names (TLV_NAME) learned from gossip, keyed by origin node id — small (peers are
+// few), SRAM-resident, upserted. Replayed to a phone on (re)sync so swarm names show immediately.
+#define NAME_CACHE_CAP 16
+typedef struct { bool used; uint16_t origin; char name[21]; } name_ent_t;
+static name_ent_t s_names[NAME_CACHE_CAP];
+static void name_cache_put(uint16_t origin, const char* name) {
+  int free_slot = -1;
+  for (int i = 0; i < NAME_CACHE_CAP; i++) {
+    if (s_names[i].used && s_names[i].origin == origin) { free_slot = i; break; }
+    if (!s_names[i].used && free_slot < 0) free_slot = i;
+  }
+  if (free_slot < 0) free_slot = 0;      // table full (>16 named peers) → evict slot 0; rare
+  s_names[free_slot].used = true;
+  s_names[free_slot].origin = origin;
+  strncpy(s_names[free_slot].name, name, sizeof(s_names[free_slot].name) - 1);
+  s_names[free_slot].name[sizeof(s_names[free_slot].name) - 1] = 0;
+}
 static volatile bool     s_resync;
 static uint32_t          s_resync_cur, s_resync_total;
 
@@ -133,9 +151,6 @@ static void cache_wipe(cache_ent_t* tab, uint32_t cap) { if (tab) memset(tab, 0,
 // owned by ble_task (core 1). Set here, wiped there — same pattern as *_request_clear().
 static volatile bool s_wipe_ap_req = false;
 static volatile bool s_wipe_ble_req = false;
-// Set by CMD_SET_NAME (host task), consumed by the gossip broadcaster (Task 12) to emit a
-// fresh self TLV_NAME to the swarm. Declared here so the handler and broadcaster share it.
-static volatile bool s_name_dirty = false;
 static void cache_into(cache_ent_t* tab, uint32_t cap, uint16_t origin, const bee_observation_t* o) {
   if (!tab) return;
   uint32_t start = obs_hash(origin, o) & (cap - 1);
@@ -217,6 +232,13 @@ static void add_vpet(uint16_t origin, const vpet_evt_t* v) {
   uint16_t room = tlv_room();
   uint16_t w = tlv_encode_vpet(v, s_payload + s_plen, room - s_plen);
   if (w == 0) { flush_chunk(); ensure_origin(origin); w = tlv_encode_vpet(v, s_payload + s_plen, room - s_plen); }
+  s_plen += w;
+}
+static void add_name(uint16_t origin, const char* name) {
+  ensure_origin(origin);
+  uint16_t room = tlv_room();
+  uint16_t w = tlv_encode_name(origin, name, s_payload + s_plen, room - s_plen);
+  if (w == 0) { flush_chunk(); ensure_origin(origin); w = tlv_encode_name(origin, name, s_payload + s_plen, room - s_plen); }
   s_plen += w;
 }
 
@@ -529,7 +551,12 @@ static int gatt_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt
         char nm[21]; memcpy(nm, v + 3, nl); nm[nl] = 0;
         claim_set_name(nm);
         start_advertising();                          // refresh GAP/adv name to the new name
-        s_name_dirty = true;                          // Task 12: broadcaster emits self TLV_NAME
+        { // tell gossip to broadcast the new self-name to the swarm (origin 0 = us)
+          evt_t ne = {}; ne.topic = TOPIC_NAME; ne.origin_id = 0;
+          ne.u.name.node_id = identity_node_id();
+          strncpy(ne.u.name.name, claim_get()->name, sizeof(ne.u.name.name) - 1);
+          bus_publish(TOPIC_NAME, &ne);
+        }
         return 0;
       }
       if (op == CMD_RELEASE) {                         // owner unbonds this BEE → UNCLAIMED
@@ -895,6 +922,12 @@ static int gap_event(struct ble_gap_event* event, void* arg) {
 
 struct cache_view { cache_ent_t* tab; uint32_t cap; };
 static void resync_step(void) {
+  // Start of a (re)sync pass: replay cached peer names first so swarm names show immediately on
+  // connect instead of waiting for the next ~30 s name beacon. Few entries → fits ahead of obs.
+  if (s_resync_cur == 0) {
+    for (int i = 0; i < NAME_CACHE_CAP; i++)
+      if (s_names[i].used) add_name(s_names[i].origin, s_names[i].name);
+  }
   const cache_view views[3] = {
     { s_cache_ap, CACHE_AP_CAP }, { s_cache_ble, CACHE_BLE_CAP }, { s_cache_misc, CACHE_MISC_CAP },
   };
@@ -931,6 +964,9 @@ static void ble_task(void*) {
     if (xQueueReceive(s_sub, &e, pdMS_TO_TICKS(100)) == pdTRUE) {
       if (e.topic & TOPIC_OBSERVATION) { cache_put(e.origin_id, &e.u.obs); add_obs(e.origin_id, &e.u.obs); }
       else if (e.topic & TOPIC_VPET)   { if (e.origin_id == 0) notify_vpet(&e.u.vpet); else add_vpet(e.origin_id, &e.u.vpet); }
+      else if (e.topic & TOPIC_NAME)   { // peer name from gossip (origin!=0); our own (origin 0) needs no relay
+        if (e.origin_id != 0) { name_cache_put(e.origin_id, e.u.name.name); add_name(e.origin_id, e.u.name.name); }
+      }
       else if (e.topic & TOPIC_STATUS) notify_netscan_status(&e.u.ns_status);
     }
 
@@ -967,7 +1003,7 @@ static void ble_task(void*) {
 static void on_ready(void) { start_advertising(); }
 
 static bool ble_init(void) {
-  s_sub = bus_subscribe(TOPIC_OBSERVATION | TOPIC_VPET | TOPIC_STATUS, 64);
+  s_sub = bus_subscribe(TOPIC_OBSERVATION | TOPIC_VPET | TOPIC_STATUS | TOPIC_NAME, 64);
   if (!s_sub) { ESP_LOGE(TAG, "bus_subscribe failed"); return false; }
 
   s_cache_ap   = (cache_ent_t*)heap_caps_calloc(CACHE_AP_CAP,   sizeof(cache_ent_t), MALLOC_CAP_SPIRAM);

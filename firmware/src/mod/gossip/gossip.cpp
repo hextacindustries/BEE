@@ -14,6 +14,7 @@
 #include "core/module.h"
 #include "core/bus.h"
 #include "core/config.h"
+#include "core/claim.h"
 #include "core/espnow_io.h"
 #include "core/msg_box.h"
 #include "core/swarm_roster.h"
@@ -41,6 +42,8 @@ static const char* TAG = "gossip";
 #define DEFAULT_TTL    2
 #define TX_PAYLOAD_MAX 200          // 9 hdr + 200 + 28 crypto = 237 ≤ 250
 #define FLUSH_MS       500
+#define NAME_BEACON_MS 30000        // re-emit our own TLV_NAME this often so a late-joining peer
+                                    //   learns it without waiting for the next rename
 
 // ---- seen-cache: direct-mapped (origin,seq)→slot in PSRAM (§4.3). Collisions evict
 // (approximate LRU); a rare evicted entry only risks reprocessing a duplicate, which the
@@ -69,6 +72,7 @@ static uint32_t      s_beacon_ms = BEACON_MS_NORMAL;  // Stealth Mode: 0 = Dark 
 static uint8_t  s_pl[TX_PAYLOAD_MAX];
 static uint16_t s_pl_len;
 static uint32_t s_last_flush;
+static uint32_t s_last_name_ms;   // last self-TLV_NAME emission (NAME_BEACON_MS cadence)
 
 // counters (status())
 static uint32_t s_tx, s_rx_obs, s_rx_mood, s_rx_msg, s_dup, s_relay, s_authfail;
@@ -132,6 +136,14 @@ static void queue_local(const bee_observation_t* o) {
 static void queue_local_vpet(const vpet_evt_t* v) {
   uint8_t rec[8];
   queue_bytes(rec, tlv_encode_vpet(v, rec, sizeof(rec)));
+}
+// Emit this BEE's own operator name (TLV_NAME) so the whole swarm learns it. Only a CLAIMED,
+// named BEE has a name to share; UNCLAIMED ones stay nameless (the phone shows BEE-<code>).
+static void queue_local_name(void) {
+  const claim_state_t* c = claim_get();
+  if (!c->claimed || c->name[0] == 0) return;
+  uint8_t rec[24];
+  queue_bytes(rec, tlv_encode_name(s_my_id, c->name, rec, sizeof(rec)));
 }
 
 static void handle_rx(const espnow_frame_t* f) {
@@ -199,6 +211,21 @@ static void handle_rx(const espnow_frame_t* f) {
       s_rx_mood++;
       continue;
     }
+    if (pl[off] == TLV_NAME) {
+      uint16_t node; char nm[21]; bool produced;
+      uint16_t used = tlv_decode_name(pl + off, pl_len - off, &node, nm, &produced);
+      if (used == 0) break;
+      off += used;
+      if (!produced) continue;
+      // Hand the peer's name to the local bus: ble_bridge forwards it to the connected phone.
+      // (Multi-hop propagation is the frame relay below, exactly like observations.)
+      evt_t e = {};
+      e.topic = TOPIC_NAME; e.origin_id = origin; e.seq = seq;
+      e.u.name.node_id = node;
+      memcpy(e.u.name.name, nm, sizeof(e.u.name.name));
+      bus_publish(TOPIC_NAME, &e);
+      continue;
+    }
     bee_observation_t o; bool produced;
     uint16_t used = tlv_decode_obs(pl + off, pl_len - off, &o, &produced);
     if (used == 0) break;
@@ -244,6 +271,7 @@ static void gossip_task(void*) {
                                                        //   listens + relays; phone GATT unaffected)
       if (e.topic == TOPIC_OBSERVATION) queue_local(&e.u.obs);
       else if (e.topic == TOPIC_VPET)   queue_local_vpet(&e.u.vpet);
+      else if (e.topic == TOPIC_NAME)   { queue_local_name(); s_last_name_ms = millis(); }
     }
 
     // Directed messages (ble_bridge sealed them): emit each promptly as its own MT_MSG frame,
@@ -254,6 +282,11 @@ static void gossip_task(void*) {
     while (msg_box_tx_pop(mf, sizeof(mf), &mflen)) flush_msg(mf, mflen);
 
     uint32_t now = millis();
+    // Slow self-name beacon (gated by Stealth like other originated chatter).
+    if (s_beacon_ms != 0 && now - s_last_name_ms > NAME_BEACON_MS) {
+      s_last_name_ms = now;
+      queue_local_name();
+    }
     if (s_pl_len && now - s_last_flush > FLUSH_MS) { flush_tx(); s_last_flush = now; }
   }
 }
@@ -261,7 +294,7 @@ static void gossip_task(void*) {
 static bool gossip_init(void) {
   s_seen = (uint32_t*)heap_caps_calloc(SEEN_CAP, sizeof(uint32_t), MALLOC_CAP_SPIRAM);
   if (!s_seen) { ESP_LOGE(TAG, "seen-cache PSRAM alloc failed"); return false; }
-  s_sub = bus_subscribe(TOPIC_OBSERVATION | TOPIC_VPET | TOPIC_CONFIG, 64);
+  s_sub = bus_subscribe(TOPIC_OBSERVATION | TOPIC_VPET | TOPIC_CONFIG | TOPIC_NAME, 64);
   if (!s_sub) { ESP_LOGE(TAG, "bus_subscribe failed"); return false; }
   if (!crypto_init()) ESP_LOGW(TAG, "crypto unavailable → plaintext gossip");
   if (!espnow_io_init()) { ESP_LOGE(TAG, "espnow_io init failed"); return false; }
