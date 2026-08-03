@@ -487,10 +487,14 @@ class BleService extends ChangeNotifier {
     // and disconnect() between attempts so Android hands us a fresh GATT client rather than the stale
     // 133 one. The labelled boundary stays in the final error so the picker banner names what failed.
     Object? lastErr;
+    // A fresh bond can land on an attempt that then fails later in the bring-up (Android throws a
+    // transient setNotifyValue GATT_REQUEST_NOT_SUPPORTED on the CCCD write right after bonding).
+    // The bond PERSISTS, so the retry's _ensureBonded returns false — losing the "we just claimed
+    // this" signal. Track it across ALL attempts so auto-naming still fires after such a retry.
+    bool bondedThisCall = false;
     for (int attempt = 1; attempt <= 3; attempt++) {
       try {
         await device.connect(timeout: const Duration(seconds: 15));
-        bool newlyBonded = false;
         // Larger MTU = fewer chunks per scan batch (firmware asks for 247).
         if (defaultTargetPlatform == TargetPlatform.android) {
           try {
@@ -498,7 +502,7 @@ class BleService extends ChangeNotifier {
           } catch (e) {
             throw Exception('requestMtu: $e');
           }
-          newlyBonded = await _ensureBonded(device); // throws its own labelled message on failure
+          if (await _ensureBonded(device)) bondedThisCall = true; // throws its own message on failure
         }
         final List<BluetoothService> services;
         try {
@@ -507,7 +511,7 @@ class BleService extends ChangeNotifier {
           throw Exception('discoverServices: $e');
         }
         await _wireNotifications(services);
-        return newlyBonded; // link fully up
+        return bondedThisCall; // link fully up
       } catch (e) {
         lastErr = e;
         debugPrint('establish attempt $attempt: $e');
