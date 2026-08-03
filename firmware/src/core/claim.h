@@ -22,3 +22,12 @@ void claim_set_name(const char* name);
 
 // Revert to UNCLAIMED (clear claimed/owner/name; keep the code) and persist.
 void claim_release(void);
+
+// True iff CLAIMED and addr (BLE identity: [0]=addr_type, [1..6]=address) is the latched
+// owner. Convenience over claim_core_is_owner(claim_get(), addr).
+bool claim_is_owner(const uint8_t addr[7]);
+
+// Format the advertised GAP name for the current state into out (always NUL-terminated):
+// the operator name when CLAIMED and named, else "BEE-<code>". Single source of truth for
+// both ble_host's initial name and ble_bridge's per-advertise re-derive.
+void claim_gap_name(char* out, unsigned cap);

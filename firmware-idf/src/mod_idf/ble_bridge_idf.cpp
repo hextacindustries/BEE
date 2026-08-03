@@ -45,6 +45,12 @@ static const char* TAG = "ble";
 
 static inline uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
+// Pack a NimBLE identity address into the claim owner format ([0]=addr_type, [1..6]=address).
+static inline void pack_id_addr(const ble_addr_t* a, uint8_t out[7]) {
+  out[0] = a->type;
+  memcpy(out + 1, a->val, 6);
+}
+
 // ---- connection / link state ------------------------------------------------
 static QueueHandle_t     s_sub;
 static TaskHandle_t      s_task;
@@ -698,6 +704,13 @@ static void fill_uuids(void) {
 static int gap_event(struct ble_gap_event* event, void* arg);
 
 static void start_advertising(void) {
+  // Re-derive the GAP name from claim state on every (re)advertise so UNCLAIMED (BEE-<code>)
+  // ↔ CLAIMED (operator name) transitions — claim, SetName, Release — update the advertised
+  // name live without a reboot.
+  char namebuf[24];
+  claim_gap_name(namebuf, sizeof namebuf);
+  ble_svc_gap_device_name_set(namebuf);
+
   // The 31-byte adv budget can't hold the name AND a 128-bit service UUID (18 B each), so
   // NimBLE-Arduino auto-overflowed into the scan response; raw NimBLE does not. Split it by
   // hand: NAME in the adv packet, the Control service UUID in the SCAN RESPONSE. The Queen
@@ -742,12 +755,22 @@ static int gap_event(struct ble_gap_event* event, void* arg) {
         s_sdq_drain = true;                  // flush any SD-queued messages to this phone
         {
           struct ble_gap_conn_desc d;
-          if (ble_gap_conn_find(event->connect.conn_handle, &d) == 0)
+          if (ble_gap_conn_find(event->connect.conn_handle, &d) == 0) {
             ESP_LOGW(TAG, "connect: own_type=%d peer_id_type=%d peer_id=%02x:%02x:%02x:%02x:%02x:%02x bonded=%d enc=%d",
                      d.our_id_addr.type, d.peer_id_addr.type,
                      d.peer_id_addr.val[5], d.peer_id_addr.val[4], d.peer_id_addr.val[3],
                      d.peer_id_addr.val[2], d.peer_id_addr.val[1], d.peer_id_addr.val[0],
                      d.sec_state.bonded, d.sec_state.encrypted);
+            // Owner exclusivity: once CLAIMED only the owner may stay connected — a non-owner is
+            // dropped immediately (can't even read scan data). A returning owner's bond resolves
+            // their identity at connect, so it matches; a stranger's address won't. UNCLAIMED lets
+            // anyone connect (to claim). Re-checked on ENC_CHANGE once an RPA resolves to identity.
+            uint8_t addr[7]; pack_id_addr(&d.peer_id_addr, addr);
+            if (claim_get()->claimed && !claim_is_owner(addr)) {
+              ESP_LOGW(TAG, "non-owner connect while claimed — terminating");
+              ble_gap_terminate(event->connect.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+            }
+          }
         }
       } else {
         start_advertising();                 // failed connection → keep advertising
@@ -765,6 +788,18 @@ static int gap_event(struct ble_gap_event* event, void* arg) {
                frc == 0 ? d.sec_state.authenticated : -1,
                frc == 0 ? d.sec_state.bonded : -1,
                frc == 0 ? d.sec_state.key_size : -1);
+      // Claim latch / owner enforcement at authenticated identity (peer_id_addr is resolved by
+      // now, even for an RPA). First successful pairing while UNCLAIMED latches this peer as the
+      // exclusive owner (trust-on-first-use). If already CLAIMED and this is not the owner, drop.
+      if (event->enc_change.status == 0 && frc == 0) {
+        uint8_t addr[7]; pack_id_addr(&d.peer_id_addr, addr);
+        if (!claim_get()->claimed) {
+          if (claim_latch_owner(addr)) ESP_LOGW(TAG, "claim latched — this phone is now the owner");
+        } else if (!claim_is_owner(addr)) {
+          ESP_LOGW(TAG, "non-owner authenticated while claimed — terminating");
+          ble_gap_terminate(event->enc_change.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        }
+      }
       return 0;
     }
 

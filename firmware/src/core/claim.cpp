@@ -105,3 +105,12 @@ void claim_release(void) {
   persist();
   ESP_LOGW(TAG, "released — back to UNCLAIMED (BEE-%s)", s_state.code);
 }
+
+bool claim_is_owner(const uint8_t addr[7]) {
+  return claim_core_is_owner(&s_state, addr);
+}
+
+void claim_gap_name(char* out, unsigned cap) {
+  if (s_state.claimed && s_state.name[0]) snprintf(out, cap, "%s", s_state.name);
+  else                                    snprintf(out, cap, "BEE-%s", s_state.code);
+}

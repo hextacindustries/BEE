@@ -11,6 +11,7 @@
 #include "host/util/util.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
+#include "core/claim.h"
 
 extern "C" void ble_store_config_init(void);   // provided by the NimBLE store/config component
 
@@ -96,12 +97,12 @@ bool ble_host_ensure_init(void) {
   ble_svc_gap_init();
   ble_svc_gatt_init();
 
-  // Per-unit identity "BEE-XXXXXX" from the last 3 BT-MAC bytes (= the advertising address the
-  // phone sees). GAP name; ble_bridge also puts it in the adv payload.
-  uint8_t mac[6] = {0};
-  esp_read_mac(mac, ESP_MAC_BT);
-  char name[16];
-  snprintf(name, sizeof name, "BEE-%02X%02X%02X", mac[3], mac[4], mac[5]);
+  // Initial GAP name from claim state: "BEE-<code>" while UNCLAIMED (the code doubles as the
+  // pairing passkey), or the operator name once CLAIMED. claim_init() ran in boot before this,
+  // so the state is ready. ble_bridge's start_advertising() re-derives on every (re)advertise
+  // so claim/name/release transitions update the advertised name live.
+  char name[24];
+  claim_gap_name(name, sizeof name);
   ble_svc_gap_device_name_set(name);
 
   ble_store_config_init();           // NVS-backed bond persistence (returning Queen skips re-pair)
