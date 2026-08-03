@@ -8,6 +8,7 @@
 #include "esp_timer.h"
 #include "esp_system.h"
 #include "core/bus.h"
+#include "core/claim.h"
 #include "core/config.h"
 #include "core/identity.h"
 #include "core/msg_box.h"
@@ -32,6 +33,7 @@ extern "C" void app_main(void) {
   radio_init(config_home_channel());
   swarm_roster_init();     // seed our own MAC so sensing modules never report ourselves
   storage_init();          // mount + auto-prep the microSD (/pcaps); degrades if absent
+  claim_init();            // load-or-mint claim state (code/owner/name); honors SD /RELEASE. After storage, before BLE advertises.
   registry_init_all();     // init() each feature; false = disabled cleanly
   radio_start();           // superframe task begins on Core 0
   registry_start_all();
