@@ -96,6 +96,14 @@ static cache_ent_t* s_cache_misc;
 static volatile bool     s_resync;
 static uint32_t          s_resync_cur, s_resync_total;
 
+// Periodic presence re-sweep: after the one-shot connect resync, re-replay the
+// cache every SWEEP_MS so APs/devices that have gone quiet get re-pushed with a
+// stale age (active=0) and migrate ●ACTIVE → ○SEEN in the app. Without this the
+// live stream only ever carries freshly-heard (active=1) records, so the split
+// would freeze at connect-time. Present entries re-assert active=1 (app dedups).
+#define SWEEP_MS 30000
+static uint32_t          s_last_sweep_ms;
+
 static uint32_t obs_hash(uint16_t origin, const bee_observation_t* o) {
   uint32_t h = 2166136261u;
   h ^= origin;  h *= 16777619u;
@@ -855,6 +863,13 @@ static void ble_task(void*) {
     if (s_connected && s_scan_subscribed && !s_resync_started &&
         (s_conn_mtu != 0 || (now - s_conn_ms) > 3000)) {
       s_resync_started = true; s_resync = true; s_resync_cur = 0;
+      s_last_sweep_ms = now;                       // arm the periodic re-sweep off the first replay
+    }
+    // Periodic presence re-sweep (see SWEEP_MS): re-replay the cache so APs that
+    // went quiet get re-pushed as active=0 and drift ●ACTIVE → ○SEEN live.
+    if (s_connected && s_scan_subscribed && !s_resync &&
+        (now - s_last_sweep_ms) > SWEEP_MS) {
+      s_last_sweep_ms = now; s_resync = true; s_resync_cur = 0;
     }
     if (s_resync && s_connected) resync_step();
     if (now - last_flush > 200) { flush_chunk(); last_flush = now; }
