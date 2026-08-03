@@ -191,7 +191,10 @@ Future<void> _netscanPicker(BuildContext context, Observation ap) async {
   final named = ap.ssid?.isNotEmpty ?? false;
   final hidden = !named || ap.isHidden;
   final ssidCtl = TextEditingController(text: named ? ap.ssid : '');
-  final passCtl = TextEditingController();
+  // Prefill the passphrase from this session's cache so re-scanning a named AP doesn't
+  // re-prompt. Hidden APs have no SSID yet, so there's nothing to look up until it's typed.
+  final passCtl =
+      TextEditingController(text: named ? (bee.netscanPassFor(ap.ssid!) ?? '') : '');
   final showPass = hidden || ap.isEncrypted;
   final security = ap.isEncrypted ? '🔒 secured' : (hidden ? 'hidden' : 'open');
   var obscure = true;
@@ -273,6 +276,7 @@ Future<void> _netscanPicker(BuildContext context, Observation ap) async {
         const SnackBar(content: Text('Passphrase required for a secured network.')));
     return;
   }
+  bee.rememberNetscanPass(ssid, pass); // prefill this SSID next time (session only)
   final ok = await bee.startNetscanOn(ssid, pass, preset: preset);
   messenger.showSnackBar(SnackBar(
     content: Text(ok

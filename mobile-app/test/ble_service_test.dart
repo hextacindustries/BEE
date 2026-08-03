@@ -114,6 +114,27 @@ void main() {
     expect(bee.observations.where((o) => o.kind == ObsKind.wifiAp).length, 0);
   });
 
+  group('netscan passphrase cache (session-only)', () {
+    test('remembers a passphrase per SSID and returns it', () {
+      bee.rememberNetscanPass('HomeNet', 'hunter2');
+      expect(bee.netscanPassFor('HomeNet'), 'hunter2');
+      expect(bee.netscanPassFor('Unknown'), isNull);
+    });
+
+    test('a blank passphrase clears the remembered entry', () {
+      bee.rememberNetscanPass('HomeNet', 'hunter2');
+      bee.rememberNetscanPass('HomeNet', '');
+      expect(bee.netscanPassFor('HomeNet'), isNull);
+    });
+
+    test('is session-only: a fresh BleService starts empty (nothing on disk)', () async {
+      bee.rememberNetscanPass('HomeNet', 'hunter2');
+      final restarted = BleService();
+      await pumpEventQueue();
+      expect(restarted.netscanPassFor('HomeNet'), isNull);
+    });
+  });
+
   test('a pin survives a simulated app restart (shared_preferences round-trip)', () async {
     final ap = Observation(kind: ObsKind.wifiAp, mac: Uint8List.fromList([1, 2, 3, 4, 5, 6]), ssid: 'a');
     bee.ingest(ap);

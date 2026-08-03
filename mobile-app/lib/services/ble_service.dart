@@ -151,6 +151,24 @@ class BleService extends ChangeNotifier {
     return (nick != null && nick.isNotEmpty) ? '$nick (BEE-$code)' : 'BEE-$code';
   }
 
+  // ---- session-only netscan passphrase cache ({ssid -> passphrase}) ---------
+  // In-memory ONLY — Wi-Fi passphrases are never written to disk. Lets the netscan picker
+  // prefill a network's passphrase so re-scanning the same AP doesn't re-prompt for it.
+  // Cleared when the app process dies (a fresh BleService starts empty).
+  final Map<String, String> _netscanPass = {};
+
+  String? netscanPassFor(String ssid) => _netscanPass[ssid.trim()];
+
+  void rememberNetscanPass(String ssid, String pass) {
+    final s = ssid.trim();
+    if (s.isEmpty) return;
+    if (pass.isEmpty) {
+      _netscanPass.remove(s);
+    } else {
+      _netscanPass[s] = pass;
+    }
+  }
+
   Future<void> setNickname(String id, String? name) async {
     final prefs = await SharedPreferences.getInstance();
     final trimmed = name?.trim() ?? '';
