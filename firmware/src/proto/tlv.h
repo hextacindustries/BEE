@@ -28,6 +28,9 @@ typedef enum : uint8_t {
                       //   scan-stream area belong to this origin until the next marker.
                       //   Absent = origin 0 (this BEE). A decoder that ignores 0x20 still
                       //   parses (forward-compatible). ble_bridge-only today; harmless on mesh.
+  TLV_NAME = 0x21,    // node_id(u16) name_len(u8) name[..≤20] — swarm-visible operator name.
+                      //   Rides gossip so a claimed BEE's friendly name reaches every peer
+                      //   and every connected phone. name_len clamped to 20 on encode/decode.
 } tlv_type_t;
 
 // Append one observation as a TLV record at buf (cap = bytes free there). Returns
@@ -56,3 +59,12 @@ uint16_t tlv_decode_vpet(const uint8_t* buf, uint16_t avail, vpet_evt_t* v, bool
 // records being forwarded changes. value = origin_id(u16, little-endian). Returns bytes
 // written, or 0 if it would not fit (caller flushes + retries, same contract as _obs).
 uint16_t tlv_encode_origin(uint16_t origin_id, uint8_t* buf, uint16_t cap);
+
+// Swarm operator name (TLV_NAME): value = node_id(u16 LE) name_len(u8) name[name_len].
+// name is clamped to 20 bytes on encode. Returns bytes written, or 0 if it would not fit
+// (same flush-and-retry contract as _obs). Decode is the inverse: fills *node_id and a
+// NUL-terminated name[21] (≤20 bytes), returns bytes consumed (0 = truncated/garbage → stop),
+// *produced true only when a well-formed name was read (framed-but-short → consumed, skipped).
+uint16_t tlv_encode_name(uint16_t node_id, const char* name, uint8_t* buf, uint16_t cap);
+uint16_t tlv_decode_name(const uint8_t* buf, uint16_t avail, uint16_t* node_id,
+                         char name[21], bool* produced);

@@ -35,4 +35,11 @@ if [ -f "$HERE/test_tlv_recon.cpp" ]; then
   "$HERE/test_tlv_recon.exe" || STATUS=1
 fi
 
+if [ -f "$HERE/test_tlv_name.cpp" ]; then
+  "$GXX" -std=gnu++17 -Wall -Wextra -I "$SRC" -I "$HERE" \
+    "$HERE/test_tlv_name.cpp" $PURE \
+    -o "$HERE/test_tlv_name.exe"
+  "$HERE/test_tlv_name.exe" || STATUS=1
+fi
+
 exit $STATUS

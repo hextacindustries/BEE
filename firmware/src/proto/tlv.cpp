@@ -172,6 +172,33 @@ uint16_t tlv_encode_origin(uint16_t origin_id, uint8_t* buf, uint16_t cap) {
   return put(buf, cap, TLV_ORIGIN, val, sizeof(val));
 }
 
+uint16_t tlv_encode_name(uint16_t node_id, const char* name, uint8_t* buf, uint16_t cap) {
+  uint8_t nl = (uint8_t)strnlen(name, 20);
+  uint8_t val[23];                                   // node(2) + name_len(1) + name(≤20)
+  val[0] = (uint8_t)(node_id & 0xFF);
+  val[1] = (uint8_t)(node_id >> 8);
+  val[2] = nl;
+  memcpy(val + 3, name, nl);
+  return put(buf, cap, TLV_NAME, val, (uint8_t)(3 + nl));
+}
+
+uint16_t tlv_decode_name(const uint8_t* buf, uint16_t avail, uint16_t* node_id,
+                         char name[21], bool* produced) {
+  *produced = false;
+  if (avail < 2) return 0;
+  uint8_t type = buf[0], len = buf[1];
+  if ((uint16_t)2 + len > avail) return 0;           // truncated → stop the parse
+  if (type != TLV_NAME || len < 3) return 2 + len;   // not a name / no room for header → skip
+  const uint8_t* v = buf + 2;
+  uint8_t nl = v[2]; if (nl > 20) nl = 20;
+  if ((uint16_t)3 + nl > len) return 2 + len;        // framed-but-short → skip cleanly
+  *node_id = rd16(v);
+  memcpy(name, v + 3, nl);
+  name[nl] = 0;
+  *produced = true;
+  return 2 + len;
+}
+
 uint16_t tlv_decode_vpet(const uint8_t* buf, uint16_t avail, vpet_evt_t* v, bool* produced) {
   *produced = false;
   if (avail < 2) return 0;
