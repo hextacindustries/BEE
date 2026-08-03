@@ -77,15 +77,18 @@ bool ble_host_ensure_init(void) {
   if (s_inited) return true;
   if (nimble_port_init() != ESP_OK) { ESP_LOGE(TAG, "nimble_port_init failed"); return false; }
 
-  // Link security: LE Secure Connections + bonding, Just Works (NoInputNoOutput) — encrypted
-  // but not MITM-authenticated, exactly as the dual-stack build. Distribute enc+id keys so
-  // bonds persist. WRITE_ENC characteristics trigger pairing on first control write.
+  // Link security: LE Secure Connections + bonding, MITM passkey (DisplayOnly). The BEE
+  // "displays" the passkey by injecting its persisted 6-digit claim code (the same code shown
+  // in the UNCLAIMED adv name) on BLE_GAP_EVENT_PASSKEY_ACTION — so the phone's OS PIN dialog
+  // must be answered with that code to bond. This is the connection-claim gate (design §Pairing
+  // switch); the real barrier remains bond exclusivity (trust-on-first-use), the code is not a
+  // strong secret. Distribute enc+id keys so bonds persist; WRITE_ENC chars trigger pairing.
   ble_hs_cfg.reset_cb        = on_reset;
   ble_hs_cfg.sync_cb         = on_sync;
   ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
-  ble_hs_cfg.sm_io_cap       = BLE_HS_IO_NO_INPUT_OUTPUT;
+  ble_hs_cfg.sm_io_cap       = BLE_HS_IO_DISPLAY_ONLY;
   ble_hs_cfg.sm_bonding      = 1;
-  ble_hs_cfg.sm_mitm         = 0;
+  ble_hs_cfg.sm_mitm         = 1;
   ble_hs_cfg.sm_sc           = 1;
   ble_hs_cfg.sm_our_key_dist   = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
   ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;

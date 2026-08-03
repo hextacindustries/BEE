@@ -18,6 +18,7 @@
 #include "host/ble_gap.h"
 #include "host/ble_gatt.h"
 #include "host/ble_store.h"   // ble_store_util_delete_peer (repeat-pairing recovery)
+#include "host/ble_sm.h"      // ble_sm_inject_io (passkey display injection)
 #include "services/gap/ble_svc_gap.h"
 #include "os/os_mbuf.h"
 #include "mod_idf/ble_host.h"
@@ -29,6 +30,7 @@
 #include "core/identity.h"
 #include "core/msg_box.h"
 #include "core/storage.h"
+#include "core/claim.h"
 #include "proto/tlv.h"
 #include "proto/crypto.h"
 #include "proto/msg.h"
@@ -785,6 +787,20 @@ static int gap_event(struct ble_gap_event* event, void* arg) {
       if (event->subscribe.attr_handle == h_scanstream) {
         s_scan_subscribed = event->subscribe.cur_notify;   // phone enabled ScanStream notifications
         if (s_scan_subscribed) s_conn_ms = now_ms();       // count the fallback from "listening"
+      }
+      return 0;
+
+    case BLE_GAP_EVENT_PASSKEY_ACTION:
+      // MITM passkey pairing (DisplayOnly): the phone's OS PIN dialog asks for the code the
+      // BEE "displays". We have no screen — the code is instead shown in the UNCLAIMED adv name
+      // (BEE-<code>) — so we inject the persisted claim code as the displayed passkey. The
+      // central must enter that same code for the bond to complete.
+      if (event->passkey.params.action == BLE_SM_IOACT_DISP) {
+        struct ble_sm_io io = {};
+        io.action  = BLE_SM_IOACT_DISP;
+        io.passkey = (uint32_t)atoi(claim_get()->code);
+        int rc = ble_sm_inject_io(event->passkey.conn_handle, &io);
+        ESP_LOGI(TAG, "passkey display injected (rc=%d)", rc);
       }
       return 0;
 
