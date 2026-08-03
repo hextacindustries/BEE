@@ -51,6 +51,8 @@ static inline void pack_id_addr(const ble_addr_t* a, uint8_t out[7]) {
   memcpy(out + 1, a->val, 6);
 }
 
+static void start_advertising(void);   // defined below; used by the SetName/Release handlers
+
 // ---- connection / link state ------------------------------------------------
 static QueueHandle_t     s_sub;
 static TaskHandle_t      s_task;
@@ -131,6 +133,9 @@ static void cache_wipe(cache_ent_t* tab, uint32_t cap) { if (tab) memset(tab, 0,
 // owned by ble_task (core 1). Set here, wiped there — same pattern as *_request_clear().
 static volatile bool s_wipe_ap_req = false;
 static volatile bool s_wipe_ble_req = false;
+// Set by CMD_SET_NAME (host task), consumed by the gossip broadcaster (Task 12) to emit a
+// fresh self TLV_NAME to the swarm. Declared here so the handler and broadcaster share it.
+static volatile bool s_name_dirty = false;
 static void cache_into(cache_ent_t* tab, uint32_t cap, uint16_t origin, const bee_observation_t* o) {
   if (!tab) return;
   uint32_t start = obs_hash(origin, o) & (cap - 1);
@@ -515,6 +520,25 @@ static int gatt_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt
       uint16_t op = v[0] | ((uint16_t)v[1] << 8);
       if (op == CMD_CLEAR_APS) { s_wipe_ap_req = true; wifi_enum_request_clear(); return 0; }
       if (op == CMD_CLEAR_BLE) { s_wipe_ble_req = true; ble_scan_request_clear(); return 0; }
+      // Owner-only ops. The Command char is WRITE_ENC, so reaching here means the writer holds
+      // the encrypted owner bond (a non-owner is terminated before it can write) — no extra check.
+      if (op == CMD_SET_NAME) {                       // {op:u16, len:u8, utf8[len≤20]}
+        uint8_t nl = (vlen >= 3) ? v[2] : 0;
+        if (nl > 20) nl = 20;
+        if ((uint16_t)3 + nl > vlen) return 0;        // malformed frame → ignore
+        char nm[21]; memcpy(nm, v + 3, nl); nm[nl] = 0;
+        claim_set_name(nm);
+        start_advertising();                          // refresh GAP/adv name to the new name
+        s_name_dirty = true;                          // Task 12: broadcaster emits self TLV_NAME
+        return 0;
+      }
+      if (op == CMD_RELEASE) {                         // owner unbonds this BEE → UNCLAIMED
+        struct ble_gap_conn_desc d;
+        if (ble_gap_conn_find(conn, &d) == 0) ble_store_util_delete_peer(&d.peer_id_addr);
+        claim_release();
+        start_advertising();                          // back to advertising BEE-<code>
+        return 0;
+      }
       evt_t e = {}; e.topic = TOPIC_COMMAND;
       e.u.command.op = op;
       if (vlen >= 6)  memcpy(&e.u.command.a, v + 2, 4);
