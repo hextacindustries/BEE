@@ -52,6 +52,6 @@ ChunkResult? parseChunk(Uint8List frame) {
     seq: seq,
     totalChunks: total,
     crcOk: crcOk,
-    batch: crcOk ? decodeTlvArea(area) : const TlvBatch([], []),
+    batch: crcOk ? decodeTlvArea(area) : const TlvBatch([], [], []),
   );
 }

@@ -1,6 +1,7 @@
 // TLV decoder — the inverse of firmware/src/proto/tlv.cpp (tlv_decode_obs / _vpet).
 // A record is type(1) len(1) value(len); values little-endian. THAT FILE IS
 // AUTHORITATIVE — this must decode it byte-for-byte.
+import 'dart:convert';
 import 'dart:typed_data';
 import '../models/observation.dart';
 
@@ -17,6 +18,14 @@ class TlvType {
   static const mood = 0x10;
   static const stat = 0x11; // reserved
   static const origin = 0x20; // origin_id(u16) attribution marker (ble_bridge scan stream)
+  static const name = 0x21; // node_id(u16) name_len(u8) name[..≤20] — swarm operator name
+}
+
+/// A decoded TLV_NAME record: a swarm peer's (or this BEE's) operator name.
+class TlvName {
+  final int nodeId;
+  final String name;
+  const TlvName(this.nodeId, this.name);
 }
 
 /// Result of decoding one record: how many bytes were consumed, and whichever payload
@@ -26,7 +35,8 @@ class TlvRecord {
   final Observation? obs;
   final VpetState? vpet;
   final int? originMarker; // set by a TLV_ORIGIN record: switch the walker's current origin
-  const TlvRecord(this.consumed, {this.obs, this.vpet, this.originMarker});
+  final TlvName? name; // set by a TLV_NAME record: a swarm peer's operator name
+  const TlvRecord(this.consumed, {this.obs, this.vpet, this.originMarker, this.name});
   static const stop = TlvRecord(0);
 }
 
@@ -191,6 +201,18 @@ TlvRecord decodeTlv(Uint8List buf, int off, {int origin = 0}) {
     case TlvType.origin:
       if (len < 2) return TlvRecord(total);
       return TlvRecord(total, originMarker: _u16(buf, v));
+    case TlvType.name:
+      // node_id(u16) name_len(u8) name[name_len]. Mirrors tlv_decode_name: clamp to 20,
+      // short-but-framed → skip cleanly (name null). Not attributed to a scan origin.
+      if (len < 3) return TlvRecord(total);
+      final node = _u16(buf, v);
+      var nl = buf[v + 2];
+      if (nl > 20) nl = 20;
+      if (3 + nl > len) return TlvRecord(total);
+      final nm = utf8.decode(
+          Uint8List.sublistView(buf, v + 3, v + 3 + nl),
+          allowMalformed: true);
+      return TlvRecord(total, name: TlvName(node, nm));
     default:
       return TlvRecord(total); // stat/unknown → skip cleanly
   }
@@ -201,12 +223,14 @@ TlvRecord decodeTlv(Uint8List buf, int off, {int origin = 0}) {
 class TlvBatch {
   final List<Observation> observations;
   final List<VpetState> vpets;
-  const TlvBatch(this.observations, this.vpets);
+  final List<TlvName> names;
+  const TlvBatch(this.observations, this.vpets, this.names);
 }
 
 TlvBatch decodeTlvArea(Uint8List area) {
   final obs = <Observation>[];
   final vpets = <VpetState>[];
+  final names = <TlvName>[];
   var off = 0;
   var origin = 0; // per-area default (0 = this BEE) until a TLV_ORIGIN marker changes it
   while (off < area.length) {
@@ -215,7 +239,8 @@ TlvBatch decodeTlvArea(Uint8List area) {
     if (r.originMarker != null) origin = r.originMarker!;
     if (r.obs != null) obs.add(r.obs!);
     if (r.vpet != null) vpets.add(r.vpet!);
+    if (r.name != null) names.add(r.name!);
     off += r.consumed;
   }
-  return TlvBatch(obs, vpets);
+  return TlvBatch(obs, vpets, names);
 }

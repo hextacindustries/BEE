@@ -14,7 +14,9 @@ enum BeeCommand {
   netscanStart(0x0030),
   netscanStop(0x0031),
   clearAps(0x0050),
-  clearBle(0x0051);
+  clearBle(0x0051),
+  setName(0x0060), // owner sets/renames this BEE — payload via buildSetName (WRITE_ENC)
+  release(0x0061); // owner unbonds this BEE — op-only, via buildCommand (WRITE_ENC)
 
   const BeeCommand(this.op);
   final int op;
@@ -114,6 +116,20 @@ Uint8List buildCommand(BeeCommand cmd, {int? a, int? b}) {
     final d = ByteData(4)..setInt32(0, b, Endian.little);
     bd.add(d.buffer.asUint8List());
   }
+  return bd.toBytes();
+}
+
+/// Build the CMD_SET_NAME payload for BeeGatt.chrCommand: {op:u16, len:u8, utf8[len]}.
+/// The firmware A_COMMAND handler reads len at v[2] and the name at v[3..]. Name is clamped
+/// to 20 UTF-8 bytes to stay within the adv-name / TLV_NAME bound (design §"The name").
+Uint8List buildSetName(String name) {
+  final bytes = utf8.encode(name);
+  final clamped = bytes.length > 20 ? bytes.sublist(0, 20) : bytes;
+  final bd = BytesBuilder();
+  final head = ByteData(2)..setUint16(0, BeeCommand.setName.op, Endian.little);
+  bd.add(head.buffer.asUint8List());
+  bd.addByte(clamped.length);
+  bd.add(clamped);
   return bd.toBytes();
 }
 
