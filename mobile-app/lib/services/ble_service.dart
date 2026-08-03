@@ -27,6 +27,7 @@ enum LinkState { idle, scanning, connecting, connected, disconnected }
 class PeerState {
   final int originId;
   VpetState? vpet; // latest attributed mood, if the peer has beaconed one
+  String? name; // swarm operator name (TLV_NAME), if this peer is claimed + named
   DateTime lastSeen;
   int recordCount; // attributed records seen from this peer (this session)
   final Map<String, Observation> obs = {}; // attributed observations, keyed "kind:mac"
@@ -35,6 +36,9 @@ class PeerState {
 
   /// 4-hex mesh code shown in the UI (e.g. "A524").
   String get code => originId.toRadixString(16).padLeft(4, '0').toUpperCase();
+
+  /// Display label: the operator name if the peer has one, else "BEE-<code>".
+  String get label => (name != null && name!.isNotEmpty) ? name! : 'BEE-$code';
 
   /// Seconds since we last heard this peer — drives dot decay in the UI.
   int get ageSeconds => DateTime.now().difference(lastSeen).inSeconds;
@@ -684,6 +688,15 @@ class BleService extends ChangeNotifier {
         p.lastSeen = DateTime.now();
       } else {
         vpet = v;
+      }
+    }
+    for (final n in res.batch.names) {
+      // A swarm peer's operator name (TLV_NAME). node 0 would be this BEE's own name, which the
+      // app already knows locally, so only attribute peers.
+      if (n.nodeId != 0) {
+        final p = _peers.putIfAbsent(n.nodeId, () => PeerState(n.nodeId));
+        p.name = n.name;
+        p.lastSeen = DateTime.now();
       }
     }
     notifyListeners();

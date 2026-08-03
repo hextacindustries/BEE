@@ -1254,7 +1254,7 @@ class _SwarmScreen extends StatelessWidget {
     for (final p in peers) {
       final pm = _moodInfo(p.vpet?.mood);
       for (final o in p.obs.values.take(4)) {
-        feed.add(_feedLine('BEE-${p.code}', o, pm.color));
+        feed.add(_feedLine(p.label, o, pm.color));
       }
     }
 
@@ -1362,7 +1362,7 @@ class _SwarmScreen extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('BEE-${p.code}',
+                Text(p.label,
                     style: const TextStyle(
                         fontSize: 12.5,
                         fontWeight: FontWeight.w700,
